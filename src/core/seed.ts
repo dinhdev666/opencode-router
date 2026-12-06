@@ -20,7 +20,6 @@ export function seedDefaults(ctx: AppContext): void {
     auto_sync_models: 'true',
     model_sync_interval_ms: '300000',
     log_retention_days: '30',
-    log_store_bodies: 'false',
     model_allow_unknown: 'false',
   })) {
     if (repo.getSetting(key) === null) repo.setSetting(key, value);
@@ -28,10 +27,12 @@ export function seedDefaults(ctx: AppContext): void {
   repo.purgeExpiredSessions();
 }
 
-/** Removes old request logs according to the retention setting. */
+/** Removes old request logs and audit entries according to the retention setting. */
 export function pruneLogs(ctx: AppContext): number {
   const days = Math.max(1, ctx.repo.getInt('log_retention_days', 30));
-  return ctx.repo.deleteLogsBefore(Date.now() - days * 24 * 60 * 60 * 1000);
+  const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+  ctx.repo.deleteAuditBefore(cutoff);
+  return ctx.repo.deleteLogsBefore(cutoff);
 }
 
 export function verifyDashboardPassword(ctx: AppContext, password: string): boolean {

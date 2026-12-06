@@ -29,7 +29,10 @@ export async function registerAdminRoutes(app: FastifyInstance, ctx: AppContext)
             ? error.code
             : ((error as { code?: string }).code ?? (status >= 500 ? 'internal_error' : 'invalid_request'));
         if (status >= 500) {
+          // Driver/stack detail stays server-side; clients get a generic message.
           ctx.logger?.error?.({ err: error, url: request.url }, 'admin request failed');
+          void reply.status(status).send({ error: { message: 'Internal server error', code: 'internal_error' } });
+          return;
         }
         const message = error instanceof Error ? error.message : String(error);
         void reply.status(status).send({ error: { message, code } });

@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  ChevronRight,
   CircleAlert,
   Download,
   Filter,
@@ -22,7 +23,7 @@ import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useReadiness } from '../lib/readiness';
 import { api, extractErrorMessage } from '../lib/api';
-import { useDebounced, useDocumentTitle, useResource } from '../lib/hooks';
+import { useDebounced, useDocumentTitle, useInterval, useResource } from '../lib/hooks';
 import { formatDateTime, formatDuration, formatNumber, formatRelative, formatTokens, surfaceLabel } from '../lib/format';
 import { SURFACES, type Attempt, type LogQuery, type RequestLog, type Surface } from '../lib/types';
 
@@ -36,6 +37,17 @@ const RANGE_MS: Record<Exclude<RangeFilter, 'any'>, number> = {
   '24h': 24 * 60 * 60_000,
   '7d': 7 * 24 * 60 * 60_000,
 };
+
+/** Poll-fallback tail cadence; matches the realtime poll interval. */
+const TAIL_POLL_MS = 5_000;
+/** SSE tail refreshes are coalesced to at most one per second. */
+const TAIL_SSE_REFRESH_MS = 1_000;
+
+/** Resolves a relative range at request time so "15m" keeps sliding with the clock. */
+function withSince(query: LogQuery, range: RangeFilter): LogQuery {
+  if (range === 'any') return query;
+  return { ...query, since: Date.now() - RANGE_MS[range] };
+}
 
 export function LogsPage(): ReactNode {
   useDocumentTitle('Logs · OpenCode Router');
@@ -58,8 +70,12 @@ export function LogsPage(): ReactNode {
   const [pruneDays, setPruneDays] = useState('30');
   const [clearing, setClearing] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [pendingNew, setPendingNew] = useState(0);
+  const tailTimer = useRef<number | null>(null);
+  const lastTailRefresh = useRef(0);
+  const seenFeedKey = useRef('');
 
-  const query = useMemo<LogQuery>(() => {
+  const baseQuery = useMemo<LogQuery>(() => {
     const next: LogQuery = { limit: pageSize, offset: (page - 1) * pageSize };
     if (surface !== 'all') next.surface = surface;
     if (okFilter === 'ok') next.ok = true;
@@ -68,17 +84,13 @@ export function LogsPage(): ReactNode {
     if (model.trim()) next.model = model.trim();
     if (providerId) next.providerId = providerId;
     if (debouncedSearch.trim()) next.search = debouncedSearch.trim();
-    if (range !== 'any') next.since = Date.now() - RANGE_MS[range];
     return next;
-  }, [page, pageSize, surface, okFilter, streamFilter, model, providerId, debouncedSearch, range]);
+  }, [page, pageSize, surface, okFilter, streamFilter, model, providerId, debouncedSearch]);
 
-  const resource = useResource((signal) => api.logs.list(query, signal), [JSON.stringify(query)]);
-
-  const feedKey = realtime.feed[0]?.id ?? '';
-  useEffect(() => {
-    if (liveTail && feedKey) resource.refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [feedKey, liveTail]);
+  const resource = useResource((signal) => api.logs.list(withSince(baseQuery, range), signal), [
+    JSON.stringify(baseQuery),
+    range,
+  ]);
 
   const detail = useResource(
     (signal) => (detailId ? api.logs.get(detailId, signal) : Promise.resolve(null)),
@@ -88,6 +100,72 @@ export function LogsPage(): ReactNode {
 
   const logs = resource.data?.logs ?? [];
   const total = resource.data?.total ?? 0;
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(page, pageCount);
+  const refreshList = resource.refresh;
+
+  // Filters always start from the first page.
+  useEffect(() => {
+    setPage(1);
+  }, [surface, okFilter, streamFilter, range, model, providerId, debouncedSearch]);
+
+  // Never strand the operator on a page that no longer has rows.
+  useEffect(() => {
+    if (!resource.data) return;
+    if (page > pageCount) setPage(pageCount);
+  }, [page, pageCount, resource.data]);
+
+  // Poll fallback: no SSE feed exists, so the tail refreshes on the poll interval.
+  useInterval(() => {
+    if (liveTail) refreshList();
+  }, liveTail && realtime.mode === 'poll' ? TAIL_POLL_MS : null);
+
+  const flushNewRows = (): void => {
+    if (tailTimer.current !== null) {
+      window.clearTimeout(tailTimer.current);
+      tailTimer.current = null;
+    }
+    lastTailRefresh.current = Date.now();
+    setPendingNew(0);
+    refreshList();
+  };
+
+  // SSE mode: count arrivals and coalesce the refresh to at most one per second.
+  useEffect(() => {
+    if (!liveTail || realtime.mode !== 'sse') {
+      seenFeedKey.current = '';
+      setPendingNew(0);
+      if (tailTimer.current !== null) {
+        window.clearTimeout(tailTimer.current);
+        tailTimer.current = null;
+      }
+      return;
+    }
+    const newest = realtime.feed[0]?.id ?? '';
+    if (!newest || newest === seenFeedKey.current) return;
+    // The first observation only sets the baseline: it is not a new request.
+    if (seenFeedKey.current === '') {
+      seenFeedKey.current = newest;
+      return;
+    }
+    seenFeedKey.current = newest;
+    setPendingNew((count) => count + 1);
+    if (tailTimer.current !== null) return;
+    const wait = Math.max(0, TAIL_SSE_REFRESH_MS - (Date.now() - lastTailRefresh.current));
+    tailTimer.current = window.setTimeout(() => {
+      tailTimer.current = null;
+      lastTailRefresh.current = Date.now();
+      setPendingNew(0);
+      refreshList();
+    }, wait);
+  }, [liveTail, realtime.mode, realtime.feed, refreshList]);
+
+  useEffect(
+    () => () => {
+      if (tailTimer.current !== null) window.clearTimeout(tailTimer.current);
+    },
+    [],
+  );
   const activeFilters = [
     surface !== 'all' ? surface : null,
     okFilter !== 'all' ? okFilter : null,
@@ -147,7 +225,7 @@ export function LogsPage(): ReactNode {
       <PageHeader
         eyebrow="Observability"
         title="Logs"
-        description="Every client request with provider attempts, tokens, latency and error codes. Live tail follows the SSE stream."
+        description="Every client request with provider attempts, tokens, latency and error codes. Live tail follows the SSE stream when available and falls back to polled refreshes."
         actions={
           <>
             <Button
@@ -299,7 +377,11 @@ export function LogsPage(): ReactNode {
               checked={liveTail}
               onChange={setLiveTail}
               label="Live tail"
-              description="Refresh as requests arrive"
+              description={
+                realtime.mode === 'poll'
+                  ? `Refresh every ${TAIL_POLL_MS / 1000}s while polling /admin/api/stats`
+                  : 'Refresh as requests arrive (coalesced to 1/s)'
+              }
             />
           </div>
         </div>
@@ -315,10 +397,15 @@ export function LogsPage(): ReactNode {
         bodyClassName="p-0"
         action={
           <div className="flex items-center gap-1.5">
-            <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" aria-hidden />} onClick={() => api.logs.exportFile('json', query)}>
+            {pendingNew > 0 ? (
+              <Button size="sm" variant="secondary" icon={<History className="h-3.5 w-3.5" aria-hidden />} onClick={flushNewRows}>
+                {formatNumber(pendingNew)} new
+              </Button>
+            ) : null}
+            <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" aria-hidden />} onClick={() => api.logs.exportFile('json', withSince(baseQuery, range))}>
               JSON
             </Button>
-            <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" aria-hidden />} onClick={() => api.logs.exportFile('csv', query)}>
+            <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" aria-hidden />} onClick={() => api.logs.exportFile('csv', withSince(baseQuery, range))}>
               CSV
             </Button>
             <Button size="sm" variant="danger" icon={<Trash2 className="h-3.5 w-3.5" aria-hidden />} onClick={() => setClearOpen(true)}>
@@ -394,8 +481,19 @@ export function LogsPage(): ReactNode {
                       <td className="text-right num t-fg">{formatDuration(log.latencyMs)}</td>
                       <td className="text-right num t-muted">{formatTokens(log.totalTokens)}</td>
                       <td className="text-right num t-muted">{formatNumber(log.attempts)}</td>
-                      <td>
-                        <span className="row-actions text-[11px] t-subtle">details</span>
+                      <td className="text-right">
+                        <button
+                          type="button"
+                          className="row-actions btn btn-ghost btn-sm"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setDetailId(log.id);
+                          }}
+                          aria-label={`Open details for request ${log.id}`}
+                        >
+                          details
+                          <ChevronRight className="h-3.5 w-3.5" aria-hidden />
+                        </button>
                       </td>
                     </tr>
                   ))}
@@ -404,7 +502,7 @@ export function LogsPage(): ReactNode {
             </div>
             <div className="px-4 py-3" style={{ borderTop: '1px solid var(--border)' }}>
               <Pagination
-                page={page}
+                page={safePage}
                 pageSize={pageSize}
                 total={total}
                 onPageChange={setPage}
@@ -429,14 +527,14 @@ export function LogsPage(): ReactNode {
           </Button>
         }
       >
-        {detail.loading && !detail.data ? (
-          <SkeletonTable rows={5} cols={2} />
+        {detailId === null ? (
+          <p className="hint">Select a request row to inspect it.</p>
+        ) : detail.data?.log.id === detailId ? (
+          <RequestDetail log={detail.data.log} attempts={detail.data.attempts} />
         ) : detail.error ? (
           <ErrorNote message={detail.error.message} onRetry={detail.refresh} />
-        ) : detail.data ? (
-          <RequestDetail log={detail.data.log} attempts={detail.data.attempts} />
         ) : (
-          <p className="hint">Select a request row to inspect it.</p>
+          <SkeletonTable rows={5} cols={2} />
         )}
       </Drawer>
 

@@ -5,6 +5,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { getActiveRequests } from '../core/context.js';
+import type { StatsOverview } from '../db/repos.js';
 import { formatSseJson } from '../util/sse.js';
 import {
   ADMIN_VERSION,
@@ -29,6 +30,34 @@ export const STATS_WINDOWS: Record<string, WindowConfig> = {
   '7d': { windowMs: 604_800_000, bucketMs: 3_600_000 },
   '30d': { windowMs: 2_592_000_000, bucketMs: 21_600_000 },
 };
+
+/**
+ * The dashboard polls `/stats` every 5 s while SSE clients get a 5 s heartbeat;
+ * `statsOverview` sorts every latency row in the window, so a 2 s TTL keeps that
+ * scan off the hot path without making the KPI cards visibly stale.
+ */
+const STATS_CACHE_TTL_MS = 2_000;
+
+const statsCache = new Map<string, { at: number; overview: StatsOverview }>();
+
+/** Test/ops helper: force the next `/stats` call to hit the database. */
+export function clearStatsCache(): void {
+  statsCache.clear();
+}
+
+/** How long to wait for a `drain` before treating the SSE client as stuck. */
+const DRAIN_TIMEOUT_MS = 15_000;
+/** Per-client cap on frames buffered while `drain` is pending. */
+const EVENTS_QUEUE_LIMIT = 256;
+
+function cachedOverview(ctx: AppContext, key: string, config: WindowConfig): StatsOverview {
+  const now = Date.now();
+  const cached = statsCache.get(key);
+  if (cached && now - cached.at < STATS_CACHE_TTL_MS) return cached.overview;
+  const overview = ctx.repo.statsOverview(config.windowMs, config.bucketMs, getActiveRequests());
+  statsCache.set(key, { at: now, overview });
+  return overview;
+}
 
 function windowFrom(request: FastifyRequest): { key: string; config: WindowConfig } {
   const requested = (queryOf(request).window as string | undefined) ?? '1h';
@@ -78,7 +107,8 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
 
   scope.get('/stats', async (request) => {
     const { key, config } = windowFrom(request);
-    const overview = ctx.repo.statsOverview(config.windowMs, config.bucketMs, getActiveRequests());
+    const overview = cachedOverview(ctx, key, config);
+    // `overview` already carries requestsLast60s/errorsLast60s from statsOverview.
     return { ...overview, health: buildHealth(ctx), window: key };
   });
 
@@ -161,12 +191,70 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
     });
     raw.flushHeaders?.();
 
-    const send = (event: string, payload: unknown): void => {
-      try {
-        raw.write(formatSseJson(event, payload));
-      } catch {
-        /* client went away; cleanup runs on close */
+    // Backpressure: `raw.write()` returning false means the kernel buffer is full
+    // (slow dashboard tab). Keep a bounded per-client queue and resume on `drain`
+    // instead of buffering the whole feed in memory.
+    const queue: string[] = [];
+    let draining = false;
+    let drainTimer: ReturnType<typeof setTimeout> | null = null;
+    let failures = 0;
+    let closed = false;
+    let cleanup: () => void;
+
+    const flushQueue = (): void => {
+      draining = false;
+      while (!closed && queue.length > 0) {
+        const frame = queue.shift()!;
+        if (!writeNow(frame)) return;
       }
+    };
+
+    const onDrain = (): void => {
+      if (closed) return;
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+      failures = 0;
+      flushQueue();
+    };
+
+    const pauseForDrain = (): void => {
+      draining = true;
+      raw.once('drain', onDrain);
+      if (drainTimer) clearTimeout(drainTimer);
+      drainTimer = setTimeout(() => {
+        drainTimer = null;
+        failures += 1;
+        if (failures >= 3) {
+          cleanup();
+          return;
+        }
+        // The client is not reading: drop what we queued so memory stays bounded.
+        queue.length = 0;
+        draining = false;
+      }, DRAIN_TIMEOUT_MS);
+      drainTimer.unref?.();
+    };
+
+    const writeNow = (frame: string): boolean => {
+      try {
+        return raw.write(frame);
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    const send = (event: string, payload: unknown): void => {
+      if (closed) return;
+      const frame = formatSseJson(event, payload);
+      if (draining) {
+        if (queue.length >= EVENTS_QUEUE_LIMIT) queue.shift();
+        queue.push(frame);
+        return;
+      }
+      if (!writeNow(frame)) pauseForDrain();
     };
 
     send('stats', statsHeartbeat(ctx));
@@ -176,11 +264,12 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
     const heartbeat = setInterval(() => send('stats', statsHeartbeat(ctx)), 5_000);
     heartbeat.unref();
 
-    let closed = false;
-    const cleanup = (): void => {
+    cleanup = (): void => {
       if (closed) return;
       closed = true;
       clearInterval(heartbeat);
+      if (drainTimer) clearTimeout(drainTimer);
+      raw.off('drain', onDrain);
       offStart();
       offEnd();
       offProvider();

@@ -1,0 +1,154 @@
+import { describe, expect, it } from 'vitest';
+import {
+  HttpError,
+  asTimestamp,
+  assertPublicProviderUrl,
+  csvEscape,
+  maskApiKey,
+  queryInt,
+  queryTimestamp,
+} from '../src/admin/util.js';
+
+describe('csvEscape', () => {
+  it('prefixes formula triggers with a single quote', () => {
+    expect(csvEscape('=1+1')).toBe("'=1+1");
+    expect(csvEscape('+SUM(A1)')).toBe("'+SUM(A1)");
+    expect(csvEscape('-2')).toBe("'-2");
+    expect(csvEscape('@x')).toBe("'@x");
+    expect(csvEscape('\tcmd')).toBe("'\tcmd");
+    expect(csvEscape('\rcmd')).toBe(`"'\rcmd"`);
+  });
+
+  it('quotes and doubles RFC 4180 specials', () => {
+    expect(csvEscape('a,b')).toBe('"a,b"');
+    expect(csvEscape('say "hi"')).toBe('"say ""hi"""');
+    expect(csvEscape('line1\nline2')).toBe('"line1\nline2"');
+    expect(csvEscape('plain text')).toBe('plain text');
+  });
+
+  it('neutralises injection before quoting', () => {
+    expect(csvEscape('=HYPERLINK("http://evil","x")')).toBe(`"'=HYPERLINK(""http://evil"",""x"")"`);
+  });
+
+  it('renders null/undefined as empty and scalars as text', () => {
+    expect(csvEscape(null)).toBe('');
+    expect(csvEscape(undefined)).toBe('');
+    expect(csvEscape(0)).toBe('0');
+    expect(csvEscape(12)).toBe('12');
+    expect(csvEscape(true)).toBe('true');
+  });
+});
+
+describe('queryTimestamp', () => {
+  it('passes through absent values', () => {
+    expect(queryTimestamp(null, 'since')).toBeNull();
+    expect(queryTimestamp(undefined, 'since')).toBeNull();
+    expect(queryTimestamp('', 'since')).toBeNull();
+  });
+
+  it('parses unix timestamps, numeric strings and ISO dates', () => {
+    expect(queryTimestamp(1_700_000_000_000, 'since')).toBe(1_700_000_000_000);
+    expect(queryTimestamp('1700000000', 'since')).toBe(1_700_000_000);
+    expect(queryTimestamp('2026-01-02T03:04:05Z', 'since')).toBe(Date.parse('2026-01-02T03:04:05Z'));
+  });
+
+  it('throws a 400 HttpError for junk instead of silently dropping the filter', () => {
+    expect(() => queryTimestamp('not-a-date', 'since')).toThrow(HttpError);
+    try {
+      queryTimestamp('not-a-date', 'since');
+    } catch (error) {
+      const httpError = error as HttpError;
+      expect(httpError.statusCode).toBe(400);
+      expect(httpError.code).toBe('invalid_request');
+      expect(httpError.message).toContain('since');
+    }
+  });
+});
+
+describe('queryInt', () => {
+  it('accepts integers inside the range', () => {
+    expect(queryInt(5, 'limit', 1, 500)).toBe(5);
+    expect(queryInt('5', 'limit', 1, 500)).toBe(5);
+  });
+
+  it('rejects fractional and out-of-range values', () => {
+    expect(() => queryInt('2.9', 'limit', 1, 500)).toThrow(HttpError);
+    expect(() => queryInt(0, 'limit', 1, 500)).toThrow(HttpError);
+    expect(() => queryInt(501, 'limit', 1, 500)).toThrow(HttpError);
+    expect(() => queryInt(undefined, 'limit', 1, 500)).toThrow(HttpError);
+    expect(() => queryInt('abc', 'limit', 1, 500)).toThrow(HttpError);
+    expect(() => queryInt('', 'limit', 1, 500)).toThrow(HttpError);
+  });
+});
+
+describe('asTimestamp', () => {
+  it('parses the accepted shapes and returns null for junk', () => {
+    expect(asTimestamp(null)).toBeNull();
+    expect(asTimestamp('')).toBeNull();
+    expect(asTimestamp('   ')).toBeNull();
+    expect(asTimestamp('1700000000')).toBe(1_700_000_000);
+    expect(asTimestamp(1_700_000_000_000)).toBe(1_700_000_000_000);
+    expect(asTimestamp(1_700_000_000.9)).toBe(1_700_000_000);
+    expect(asTimestamp('2026-01-02T03:04:05Z')).toBe(Date.parse('2026-01-02T03:04:05Z'));
+    expect(asTimestamp('not-a-date')).toBeNull();
+    expect(asTimestamp([1])).toBeNull();
+  });
+});
+
+describe('assertPublicProviderUrl', () => {
+  const blocked = [
+    'http://127.0.0.1:20125/v1',
+    'http://127.1.2.3/v1',
+    'http://0.0.0.0:20125/v1',
+    'http://[::1]:20125/v1',
+    'http://10.0.0.5/v1',
+    'http://172.16.5.4/v1',
+    'http://172.31.255.1/v1',
+    'http://192.168.1.1/v1',
+    'http://169.254.169.254/latest/meta-data',
+    'http://localhost:20125/v1',
+    'http://api.localhost/v1',
+    'http://[::ffff:127.0.0.1]/v1',
+    'http://[::ffff:7f00:1]/v1',
+    'http://[fc00::1]/v1',
+    'http://[fe80::1]/v1',
+  ];
+
+  it('rejects loopback, link-local and private hosts by default', () => {
+    for (const url of blocked) {
+      expect(() => assertPublicProviderUrl(url, false), url).toThrow(HttpError);
+    }
+  });
+
+  it('allows public hosts', () => {
+    expect(() => assertPublicProviderUrl('https://api.openai.com/v1', false)).not.toThrow();
+    expect(() => assertPublicProviderUrl('https://openrouter.ai/api/v1', false)).not.toThrow();
+    expect(() => assertPublicProviderUrl('http://8.8.8.8/v1', false)).not.toThrow();
+  });
+
+  it('permits private hosts when allowPrivate=true', () => {
+    expect(() => assertPublicProviderUrl('http://127.0.0.1:9/v1', true)).not.toThrow();
+    expect(() => assertPublicProviderUrl('http://localhost/v1', true)).not.toThrow();
+  });
+
+  it('rejects malformed URLs with a 400', () => {
+    expect(() => assertPublicProviderUrl('not a url', false)).toThrow(HttpError);
+    try {
+      assertPublicProviderUrl('not a url', false);
+    } catch (error) {
+      expect((error as HttpError).statusCode).toBe(400);
+    }
+  });
+});
+
+describe('maskApiKey', () => {
+  it('never exposes the full key', () => {
+    expect(maskApiKey(null)).toBe('');
+    expect(maskApiKey(undefined)).toBe('');
+    expect(maskApiKey('')).toBe('');
+    expect(maskApiKey('short')).toBe('****');
+    expect(maskApiKey('12345678')).toBe('****');
+    expect(maskApiKey('sk-abcdefghijkl')).toBe('sk-a...ijkl');
+    expect(maskApiKey('sk-abcdefghijkl')).not.toContain('bcdefgh');
+  });
+});

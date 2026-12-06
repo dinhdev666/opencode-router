@@ -58,11 +58,14 @@ export function parseSessionCookie(value: string | undefined | null): SessionCoo
   return { sid, expiresAt, signature };
 }
 
-export function isSecureRequest(request: FastifyRequest): boolean {
+export function isSecureRequest(request: FastifyRequest, ctx?: AppContext): boolean {
   if (request.protocol === 'https') return true;
   const forwarded = request.headers['x-forwarded-proto'];
   const value = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-  return typeof value === 'string' && value.split(',')[0]?.trim().toLowerCase() === 'https';
+  if (typeof value === 'string' && value.split(',')[0]?.trim().toLowerCase() === 'https') return true;
+  // A deployment that advertises an https PUBLIC_URL is served over TLS even when
+  // the socket is plain http (TLS terminated in front), so never drop `Secure`.
+  return ctx?.config.publicUrl?.startsWith('https://') ?? false;
 }
 
 export function sessionCookieOptions(ctx: AppContext, request: FastifyRequest, maxAgeSeconds?: number): AdminCookieOptions {
@@ -71,7 +74,7 @@ export function sessionCookieOptions(ctx: AppContext, request: FastifyRequest, m
     sameSite: 'lax',
     path: '/',
     maxAge: maxAgeSeconds ?? Math.floor(ctx.config.sessionTtlMs / 1000),
-    secure: isSecureRequest(request),
+    secure: isSecureRequest(request, ctx),
   };
 }
 
@@ -91,7 +94,7 @@ export function clearSessionCookie(ctx: AppContext, request: FastifyRequest, rep
     httpOnly: true,
     sameSite: 'lax',
     path: '/',
-    secure: isSecureRequest(request),
+    secure: isSecureRequest(request, ctx),
   });
 }
 

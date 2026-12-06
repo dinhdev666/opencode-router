@@ -2,6 +2,7 @@ import { useEffect, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { Button } from './Button';
 import { IconButton } from './Button';
+import { useDialogFocus } from '../../lib/useDialogFocus';
 
 export type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
 
@@ -34,19 +35,20 @@ export function Modal({
   size = 'md',
   busy = false,
 }: ModalProps): ReactNode {
+  const cardRef = useDialogFocus<HTMLDivElement>({
+    open,
+    onClose,
+    escapeEnabled: !busy,
+  });
+
   useEffect(() => {
     if (!open) return;
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && !busy) onClose();
-    };
-    window.addEventListener('keydown', onKey);
     const previous = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
-      window.removeEventListener('keydown', onKey);
       document.body.style.overflow = previous;
     };
-  }, [open, busy, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -55,6 +57,7 @@ export function Modal({
       <div className="backdrop" onClick={() => (busy ? undefined : onClose())} aria-hidden />
       <div className="modal">
         <div
+          ref={cardRef}
           className="modal-card"
           style={{ maxWidth: widthFor[size] }}
           role="dialog"

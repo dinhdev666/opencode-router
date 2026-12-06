@@ -1,6 +1,8 @@
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 
+export type TrustProxySetting = boolean | string | string[];
+
 export interface AppConfig {
   host: string;
   port: number;
@@ -15,6 +17,34 @@ export interface AppConfig {
   sessionTtlMs: number;
   webDistDir: string;
   publicUrl: string | null;
+  /**
+   * Value handed to Fastify's `trustProxy`. Defaults to `false`: without an
+   * explicit opt-in, `request.ip` (and therefore the login brute-force guard and
+   * `client_ip` logs) must not be attacker controlled.
+   */
+  trustProxy: TrustProxySetting;
+  /** Provider probes/sync refuse loopback/link-local/private hosts unless enabled. */
+  providerAllowPrivateHosts: boolean;
+}
+
+function envTrustProxy(): TrustProxySetting {
+  const raw = (process.env.TRUST_PROXY ?? '').trim();
+  if (raw.length === 0) return false;
+  const lower = raw.toLowerCase();
+  if (['false', '0', 'no', 'off'].includes(lower)) return false;
+  if (['true', '1', 'yes', 'on'].includes(lower)) return true;
+  // A bare number (hop count) is accepted by proxy-addr through the string form.
+  const list = raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return list.length > 0 ? list : false;
+}
+
+function envBool(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim().length === 0) return fallback;
+  return ['true', '1', 'yes', 'on'].includes(raw.trim().toLowerCase());
 }
 
 function envInt(name: string, fallback: number): number {
@@ -45,5 +75,7 @@ export function loadConfig(): AppConfig {
       ? resolve(process.env.WEB_DIST_DIR)
       : resolve(process.cwd(), 'web/dist'),
     publicUrl: process.env.PUBLIC_URL ?? null,
+    trustProxy: envTrustProxy(),
+    providerAllowPrivateHosts: envBool('PROVIDER_ALLOW_PRIVATE_HOSTS', false),
   };
 }

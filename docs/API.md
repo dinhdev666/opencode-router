@@ -9,13 +9,15 @@ Authorization: Bearer okr-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 x-api-key: okr-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
-Responses include:
+Response headers:
 
-| Header | Meaning |
-| --- | --- |
-| `x-opencode-router-provider` | id of the provider that served the request |
-| `x-opencode-router-request-id` | gateway request id (same id as in the Logs tab) |
-| `x-opencode-router-attempts` | number of upstream attempts (1 = first provider worked) |
+| Header | Set on | Meaning |
+| --- | --- | --- |
+| `x-opencode-router-request-id` | every `/v1/*` response | gateway request id (same id as in the Logs tab) |
+| `x-opencode-router-provider` | proxied responses | id of the provider that served the request |
+| `x-opencode-router-attempts` | proxied responses | number of upstream attempts (1 = first provider worked) |
+
+Errors raised before an upstream attempt (auth, routing, validation) carry `x-opencode-router-request-id` only.
 
 Error envelope follows the client surface: OpenAI style `{"error":{"message","type","param","code"}}`
 for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}` for messages.
@@ -32,9 +34,18 @@ for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}
 | 429 | `all_providers_rate_limited` | every attempt hit a rate limit |
 | 502 | `all_providers_failed` | every attempt failed (network/5xx) |
 
-The router retries the next provider for `429`, `5xx`, `408`, `425` and network/timeout errors, up to the
-configured retry budget (Dashboard → Settings → Routing). Client errors (`400/401/403/404/422`) are returned
-immediately without burning other providers.
+The router retries the next provider for `408`, `409`, `425`, `429`, `5xx` and network/timeout errors, up to
+the configured retry budget (Dashboard → Settings → Routing). Client errors (`400/401/403/404/422`) are
+returned immediately without burning other providers.
+
+## Upstream requests
+
+Request bodies are forwarded byte-for-byte; a JSON body is only re-serialized when reasoning normalization or
+the `stream_options.include_usage` injection actually changed it. Provider credentials (`Authorization`,
+`x-api-key`), `host`, `content-length` and `connection` always come from the router, while the client's
+`anthropic-beta`, `openai-beta`, `x-stainless-*`, `accept` and trace headers are forwarded through an
+allowlist. Upstream redirects are refused (`redirect: 'manual'`): a `3xx` response is a fatal upstream error
+instead of being followed with the provider key.
 
 ---
 
@@ -132,16 +143,25 @@ Lists the enabled models from the registry in OpenAI format, enriched with capab
 
 `GET /v1/models/:id` returns a single entry or `404 model_not_found`.
 
+Like every other `/v1/*` request, `GET /v1/models` and `GET /v1/models/:id` write one `request_logs` row per
+request (successes and rejections alike).
+
 ## `GET /health`
 
 ```json
-{"status":"ok","name":"OpenCode Router","version":"1.0.0","startedAt":1765000000000,
- "providers":1,"models":12,"apiKeys":true}
+{"status":"ok","name":"OpenCode Router","version":"1.0.0","uptimeMs":86400000,
+ "startedAt":1765000000000,"providers":1,"models":12,"apiKeys":true}
 ```
+
+`uptimeMs` is the real process uptime (`now - startedAt`), not a placeholder.
 
 ## Streaming
 
-All three surfaces stream as `text/event-stream` when `stream: true` is set. Bytes are forwarded as they arrive
-from the upstream provider (`Cache-Control: no-cache`, `X-Accel-Buffering: no`). The gateway parses frames
-in-flight only to extract token usage for logging, and strips provider-internal `x_opencode` metadata.
-Client aborts terminate the upstream request and are logged with `client_aborted`.
+All three surfaces stream as `text/event-stream` when `stream: true` is set. Bytes are forwarded as they
+arrive from the upstream provider (`Cache-Control: no-cache`, `X-Accel-Buffering: no`). Frames are decoded
+only to extract token usage and to strip provider-internal `x_opencode` metadata, so invalid UTF-8 and a
+leading BOM reach the client unchanged.
+
+`request_timeout_ms` (Dashboard → Settings → Routing) is a total deadline that covers the streamed body, and
+a stalled upstream is additionally cut off by an idle timeout between frames. Client aborts terminate the
+upstream request and are logged with `client_aborted`.

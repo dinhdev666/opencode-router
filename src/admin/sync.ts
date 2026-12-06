@@ -24,7 +24,10 @@ export interface ProviderProbe {
   status: number;
   latencyMs: number;
   models: NormalizedModel[];
-  error: string | null;
+  /** Client-safe failure message ('' on success); never contains the response body. */
+  error: string;
+  /** Server-side detail (upstream body excerpt); never returned to clients. */
+  detail: string | null;
 }
 
 export interface SyncResult {
@@ -38,9 +41,19 @@ export interface SyncResult {
   latencyMs: number;
 }
 
+/** Client-facing probe failure message — deliberately generic (no body echo). */
+export function probeFailureMessage(status: number): string {
+  return status > 0 ? `Upstream request failed (HTTP ${status})` : 'Upstream request failed';
+}
+
+/** Client-facing sync failure message — same policy as `probeFailureMessage`. */
+export function syncFailureMessage(providerName: string): string {
+  return `Upstream request failed while syncing models for provider "${providerName}"`;
+}
+
+/** Detailed upstream error text; kept for logs only, never sent to clients. */
 function errorMessageFrom(status: number, body: string, baseUrl: string): string {
-  const parsed = upstreamErrorFrom(status, body, baseUrl);
-  return parsed.message;
+  return upstreamErrorFrom(status, body, baseUrl).message;
 }
 
 /** GETs `{baseUrl}/models` and reports success, latency and parsed models. */
@@ -62,6 +75,7 @@ export async function probeProvider(
       let body = '';
       try {
         body = await response.response.text();
+        response.dispose();
       } catch {
         body = '';
       }
@@ -70,31 +84,107 @@ export async function probeProvider(
         status: response.status,
         latencyMs,
         models: [],
-        error: errorMessageFrom(response.status, body, credentials.baseUrl),
+        error: probeFailureMessage(response.status),
+        detail: errorMessageFrom(response.status, body, credentials.baseUrl),
       };
     }
     const payload = await readJsonBody(response.response);
-    return { ok: true, status: response.status, latencyMs, models: extractModels(payload), error: null };
+    response.dispose();
+    return { ok: true, status: response.status, latencyMs, models: extractModels(payload), error: '', detail: null };
   } catch (error) {
     return {
       ok: false,
       status: 0,
       latencyMs: Date.now() - started,
       models: [],
-      error: error instanceof Error ? error.message : String(error),
+      error: probeFailureMessage(0),
+      detail: error instanceof Error ? error.message : String(error),
     };
   }
 }
 
 /**
+ * Mirrors `Repo.recordProviderFailure` for the emitted SSE state: retryable /
+ * rate-limit statuses cool the provider down, everything else is a hard error.
+ */
+export function failureState(status: number): 'cooldown' | 'error' {
+  return status === 429 || status === 503 || status === 529 || (status >= 500 && status < 600)
+    ? 'cooldown'
+    : 'error';
+}
+
+/**
+ * Persists a successful provider probe (`recordProviderSuccess`) and announces it.
+ * Shared by the provider test/sync routes so every success is visible over SSE.
+ */
+export function recordProbeSuccess(
+  ctx: AppContext,
+  providerId: string,
+  latencyMs: number,
+  status: number,
+): void {
+  ctx.repo.recordProviderSuccess(providerId, latencyMs);
+  ctx.events.emitProvider({ providerId, state: 'ok', status, message: null, ts: Date.now() });
+}
+
+/** Persists a failed probe (counters + cooldown) and announces the new state. */
+function recordProbeFailure(ctx: AppContext, providerId: string, probe: ProviderProbe, cooldownMs: number): void {
+  ctx.repo.recordProviderFailure(providerId, probe.status || null, probe.error, cooldownMs);
+  ctx.events.emitProvider({
+    providerId,
+    state: failureState(probe.status),
+    status: probe.status || null,
+    message: probe.error,
+    ts: Date.now(),
+  });
+}
+
+/**
+ * Probes a stored provider and persists the outcome (status counters, cooldown
+ * and the `provider:update` SSE event) so the dashboard reflects reality.
+ *
+ * `log` receives the detailed failure (upstream body excerpt) server-side only;
+ * the returned `probe.error` is the client-safe message.
+ */
+export async function probeAndRecord(
+  ctx: AppContext,
+  provider: ProviderRow,
+  options: {
+    cooldownMs: number;
+    log: (detail: string, probe: ProviderProbe) => void;
+    /** Override the probe deadline (recovery probes are cheap). */
+    timeoutMs?: number;
+  },
+): Promise<ProviderProbe> {
+  const probe = await probeProvider(
+    { baseUrl: provider.baseUrl, apiKey: provider.apiKey },
+    options.timeoutMs,
+  );
+  if (probe.ok) return probe;
+  options.log(probe.detail ?? (probe.error || 'unknown error'), probe);
+  recordProbeFailure(ctx, provider.id, probe, options.cooldownMs);
+  return probe;
+}
+
+/**
  * Upserts every upstream model with `source='sync'` and removes sync rows that
  * this provider no longer reports. Manual rows are never modified or deleted.
+ *
+ * A row already attributed to another provider is treated as "not mine": it is
+ * neither re-attributed nor deleted, so two providers reporting the same model id
+ * cannot steal it from each other (see SPEC §3 sync semantics).
  */
 export async function syncProviderModels(ctx: AppContext, provider: ProviderRow): Promise<SyncResult> {
   const probe = await probeProvider({ baseUrl: provider.baseUrl, apiKey: provider.apiKey });
   if (!probe.ok) {
-    const suffix = probe.status > 0 ? ` (HTTP ${probe.status})` : '';
-    throw new Error(`Failed to fetch models from provider "${provider.name}"${suffix}: ${probe.error ?? 'unknown error'}`);
+    ctx.logger?.warn?.(
+      { providerId: provider.id, status: probe.status, detail: probe.detail },
+      'provider model sync probe failed',
+    );
+    // Both sync entry points need the failure persisted, so record it here once.
+    const configured = ctx.repo.getInt('provider_cooldown_ms', 60_000);
+    recordProbeFailure(ctx, provider.id, probe, Math.max(0, Number.isFinite(configured) ? configured : 60_000));
+    throw new Error(syncFailureMessage(provider.name));
   }
 
   const existing = ctx.repo.listModels();
@@ -107,6 +197,7 @@ export async function syncProviderModels(ctx: AppContext, provider: ProviderRow)
     upstreamIds.add(model.id);
     const current = byId.get(model.id);
     if (current && current.source === 'manual') continue;
+    if (current && current.providerId !== null && current.providerId !== provider.id) continue;
     const result = ctx.repo.upsertModel({
       id: model.id,
       name: model.name,

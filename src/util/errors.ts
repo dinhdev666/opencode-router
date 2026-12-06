@@ -40,7 +40,6 @@ export class ApiError extends Error {
   }
 
   toJSON(surface: Surface): Record<string, unknown> {
-    const event = { type: 'error', message: this.message } as Record<string, unknown>;
     if (surface === 'messages') {
       return {
         type: 'error',
@@ -55,7 +54,6 @@ export class ApiError extends Error {
         type: this.type === 'not_found_error' ? 'invalid_request_error' : this.type,
         param: this.param,
         code: this.code,
-        ...(event ? {} : {}),
       },
     };
   }
@@ -96,29 +94,3 @@ export function upstreamErrorFrom(status: number, body: string, provider: string
   }
   return new ApiError(type, message, { status, code: code ?? undefined });
 }
-
-export function anthropicErrorType(type: ErrorType): string {
-  switch (type) {
-    case 'invalid_request_error':
-      return 'invalid_request_error';
-    case 'authentication_error':
-      return 'authentication_error';
-    case 'permission_error':
-      return 'permission_error';
-    case 'not_found_error':
-      return 'not_found_error';
-    case 'rate_limit_error':
-      return 'rate_limit_error';
-    case 'overloaded_error':
-      return 'overloaded_error';
-    case 'timeout_error':
-      return 'api_error';
-    case 'connection_error':
-    case 'upstream_error':
-      return 'api_error';
-    default:
-      return 'api_error';
-  }
-}
-
-export const ERROR_STATUS: Record<ErrorType, number> = STATUS_BY_TYPE;

@@ -23,6 +23,13 @@ export interface ProviderEvent {
 }
 
 export class EventBus extends EventEmitter {
+  constructor() {
+    super();
+    // Every dashboard SSE client attaches three listeners; the default cap of 10
+    // would spam MaxListenersExceededWarning on busy dashboards.
+    this.setMaxListeners(0);
+  }
+
   emitRequestStart(event: RequestStartEvent): void {
     this.emit('request:start', event);
   }

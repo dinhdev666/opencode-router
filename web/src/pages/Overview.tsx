@@ -48,6 +48,15 @@ const WINDOW_LABELS: Record<StatsWindow, string> = {
   '30d': '30d',
 };
 
+/** Server bucket width per window (mirrors STATS_WINDOWS in src/admin/stats.ts). */
+const WINDOW_BUCKET_MS: Record<StatsWindow, number> = {
+  '1h': 60_000,
+  '6h': 300_000,
+  '24h': 600_000,
+  '7d': 3_600_000,
+  '30d': 21_600_000,
+};
+
 function activityLabel(item: ActivityItem): string {
   if (item.title) return item.title;
   if (item.message) return item.message;
@@ -239,6 +248,7 @@ export function OverviewPage(): ReactNode {
           ) : (
             <AreaChart
               points={chartPoints.map((point) => ({ t: point.t, value: point.requests, secondary: point.errors }))}
+              bucketMs={WINDOW_BUCKET_MS[windowKey]}
               height={248}
               primaryLabel="Requests"
               secondaryLabel="Errors"

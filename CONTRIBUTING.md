@@ -7,8 +7,8 @@ coding standards, the commit-message convention enforced by CI, and the pull-req
 
 Requirements:
 
-- Node.js **≥ 22.5** (the gateway uses the built-in `node:sqlite` module)
-- pnpm 9+ (CI uses pnpm 10)
+- Node.js **≥ 22.13** (the gateway uses the built-in `node:sqlite` module without an experimental flag)
+- pnpm **10+** (the repo pins `pnpm@10.18.0` through `packageManager`; CI uses pnpm 10)
 - A reachable OpenAI/Anthropic-compatible provider for manual testing (optional — the
   e2e suite ships deterministic mock upstreams)
 
@@ -118,7 +118,7 @@ pull request that passes the required checks.
 5. Wait for CI to go green. Required checks:
    - **Commit messages** — Conventional Commits validation (commits + PR title)
    - **Lint & test** — typecheck and unit tests
-   - **Build & e2e** — production build plus the 51-check acceptance suite
+   - **Build & e2e** — production build plus the end-to-end acceptance suite
 6. Squash-merge the PR (the squashed commit message is the PR title). Delete the branch.
 
 A PR that changes the gateway contract, the database schema or the admin API must also

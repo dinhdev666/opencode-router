@@ -69,9 +69,16 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
         const data = await api.stats('1h');
         if (disposed) return;
         const now = Date.now();
-        const recent = data.series.filter((point) => now - point.t <= 60_000);
-        const requestsLast60s = recent.reduce((sum, point) => sum + point.requests, 0);
-        const errorsLast60s = recent.reduce((sum, point) => sum + point.errors, 0);
+        // The stats payload carries exact trailing-60s counters; the sparse series
+        // only under-reports when every bucket in the window happens to be non-empty.
+        const requestsLast60s =
+          typeof data.requestsLast60s === 'number'
+            ? data.requestsLast60s
+            : data.series.filter((point) => now - point.t <= 60_000).reduce((sum, point) => sum + point.requests, 0);
+        const errorsLast60s =
+          typeof data.errorsLast60s === 'number'
+            ? data.errorsLast60s
+            : data.series.filter((point) => now - point.t <= 60_000).reduce((sum, point) => sum + point.errors, 0);
         publish({ activeRequests: data.activeRequests, requestsLast60s, errorsLast60s, at: now });
       } catch {
         /* the next tick retries; a hard 401 already redirects through the api layer */

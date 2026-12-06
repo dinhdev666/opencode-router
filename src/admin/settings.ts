@@ -9,22 +9,23 @@ import type { AppContext } from '../core/context.js';
 import { setDashboardPassword, verifyDashboardPassword } from '../core/seed.js';
 import { randomHex } from '../util/crypto.js';
 import {
+  ADMIN_CREDENTIAL_BODY_LIMIT,
   ADMIN_VERSION,
   HttpError,
   activeKeyCount,
   asBool,
   asInt,
   asString,
+  assertPasswordLength,
   audit,
   fail,
   jsonBody,
   sanitizeSettings,
   settingTimestamp,
 } from './util.js';
-import { clearSessionCookie } from './session.js';
 import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from './sync.js';
 
-const BOOL_SETTINGS = new Set(['auto_sync_models', 'log_store_bodies', 'model_allow_unknown']);
+const BOOL_SETTINGS = new Set(['auto_sync_models', 'model_allow_unknown']);
 
 const INT_SETTINGS: Record<string, { min: number; max: number }> = {
   max_retries: { min: 1, max: 10 },
@@ -47,7 +48,9 @@ function applySetting(ctx: AppContext, key: string, value: unknown): string | nu
     ctx.repo.setSetting(key, parsed ? 'true' : 'false');
     return parsed ? 'true' : 'false';
   }
-  const range = INT_SETTINGS[key];
+  // Own-property guard: prototype keys ("constructor", "toString", ...) must not
+  // resolve through the prototype chain and be persisted as settings.
+  const range = Object.prototype.hasOwnProperty.call(INT_SETTINGS, key) ? INT_SETTINGS[key] : undefined;
   if (range) {
     const parsed = asInt(value);
     if (parsed === null) fail(400, 'invalid_request', `${key} must be an integer`);
@@ -122,12 +125,14 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     return { ...settingsView(ctx), changed, ignored };
   });
 
-  scope.post('/settings/password', async (request) => {
+  scope.post('/settings/password', { bodyLimit: ADMIN_CREDENTIAL_BODY_LIMIT }, async (request) => {
     const body = jsonBody(request);
     const currentPassword = asString(body.currentPassword);
     const newPassword = asString(body.newPassword);
     if (!currentPassword) fail(400, 'invalid_request', 'currentPassword is required');
     if (!newPassword) fail(400, 'invalid_request', 'newPassword is required');
+    assertPasswordLength(currentPassword, 'currentPassword');
+    assertPasswordLength(newPassword, 'newPassword');
     if (newPassword.length < 4) fail(400, 'invalid_request', 'newPassword must be at least 4 characters');
     if (!verifyDashboardPassword(ctx, currentPassword)) {
       throw new HttpError(400, 'invalid_password', 'Current password is incorrect');
@@ -137,35 +142,58 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     }
     setDashboardPassword(ctx, newPassword);
     const currentId = request.adminSession?.id ?? null;
-    let revoked = 0;
-    for (const session of ctx.repo.listSessions()) {
-      if (session.id === currentId) continue;
-      ctx.repo.deleteSession(session.id);
-      revoked += 1;
-    }
+    const revoked = ctx.repo.deleteOtherSessions(currentId);
     audit(ctx, 'settings.password.change', null, `revokedSessions=${revoked}`);
     return { ok: true, revoked };
   });
 
   scope.delete('/settings/sessions', async (request) => {
     const currentId = request.adminSession?.id ?? null;
-    let revoked = 0;
-    for (const session of ctx.repo.listSessions()) {
-      if (session.id === currentId) continue;
-      ctx.repo.deleteSession(session.id);
-      revoked += 1;
-    }
+    const revoked = ctx.repo.deleteOtherSessions(currentId);
     audit(ctx, 'settings.sessions.revoke', null, `revoked=${revoked}`);
     return { ok: true, revoked };
   });
 
+  // Per-session revoke (FEAT-03). Deleting your own session would log you out
+  // mid-action, so that case is a 400 and the UI asks for confirmation instead.
+  scope.delete('/settings/sessions/:id', async (request) => {
+    const id = (request.params as { id: string }).id;
+    const currentId = request.adminSession?.id ?? null;
+    if (id === currentId) {
+      throw new HttpError(400, 'cannot_revoke_current', 'Cannot revoke the current session; use logout instead');
+    }
+    if (!ctx.repo.getSession(id)) {
+      throw new HttpError(404, 'session_not_found', `Session "${id}" not found`);
+    }
+    ctx.repo.deleteSession(id);
+    audit(ctx, 'settings.session.revoke', id, null);
+    return { ok: true, revoked: 1 };
+  });
+
   scope.post('/settings/rotate-secret', async (request, reply) => {
+    // An env-provided ROUTER_SECRET always wins over <dataDir>/.secret at boot
+    // (see openDatabase), so rotating here would be silently reverted on restart:
+    // refuse instead of deleting every session for nothing. Detected in admin code
+    // because the config contract does not expose a `secretFromEnv` flag.
+    if ((process.env.ROUTER_SECRET ?? '').trim().length > 0) {
+      throw new HttpError(
+        409,
+        'secret_from_env',
+        'ROUTER_SECRET is set; the signing secret is managed by the environment. Unset it and restart to rotate from the dashboard.',
+      );
+    }
     const secret = randomHex(32);
+    try {
+      // Durable first: if the write fails nothing changes and no session is lost.
+      writeFileSync(resolve(ctx.config.dataDir, '.secret'), secret, { mode: 0o600 });
+    } catch (error) {
+      ctx.logger?.error?.({ err: error }, 'failed to persist rotated signing secret');
+      throw new HttpError(500, 'secret_persist_failed', 'Could not persist the new signing secret; nothing was changed');
+    }
     ctx.db.secret = secret;
-    writeFileSync(resolve(ctx.config.dataDir, '.secret'), secret, { mode: 0o600 });
     // Every dashboard cookie is now invalid; gateway keys are sha256(plaintext) and keep working.
     ctx.repo.deleteAllSessions();
-    clearSessionCookie(ctx, request, reply);
+    reply.header('cache-control', 'no-store');
     audit(ctx, 'settings.secret.rotate', null, 'dashboard sessions invalidated; gateway key hashes unchanged');
     return { ok: true, secret, sessionsRevoked: true, notes: 'Gateway API keys are unaffected (sha256 of plaintext).' };
   });
