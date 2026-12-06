@@ -1,0 +1,144 @@
+# Contributing to OpenCode Router
+
+Thanks for taking the time to contribute. This document covers the development setup,
+coding standards, the commit-message convention enforced by CI, and the pull-request flow.
+
+## Development setup
+
+Requirements:
+
+- Node.js **≥ 22.5** (the gateway uses the built-in `node:sqlite` module)
+- pnpm 9+ (CI uses pnpm 10)
+- A reachable OpenAI/Anthropic-compatible provider for manual testing (optional — the
+  e2e suite ships deterministic mock upstreams)
+
+```bash
+git clone https://github.com/dinhdev666/opencode-router.git
+cd opencode-router
+pnpm install
+pnpm build          # compiles the server and builds web/dist
+pnpm start          # http://127.0.0.1:20125
+```
+
+For day-to-day work:
+
+```bash
+pnpm dev        # API with watch mode
+pnpm dev:web    # dashboard dev server, proxies /admin and /v1 to :20125
+```
+
+Default dashboard password is `123456` (change it in Settings → Security).
+
+## Project layout
+
+See [AGENTS.md](AGENTS.md#layout) for the full map. The important boundaries:
+
+- `src/gateway/` — the public API surface (`/v1/*`), provider rotation, pass-through.
+- `src/admin/` — the dashboard API (`/admin/api/*`), sessions, scheduler.
+- `src/db/` — all persistence goes through `Repo` in `src/db/repos.ts`.
+- `web/` — React dashboard; builds to `web/dist` which the server serves.
+- `docs/SPEC.md` — frozen contract; update it when behaviour changes.
+
+## Coding standards
+
+- **TypeScript strict**, ESM, explicit `.js` extensions in imports.
+- Keep `src/util/*` pure and dependency-light; no Fastify types there.
+- Gateway must remain a faithful proxy: do not reshape streaming frames or JSON bodies
+  except for the documented `x_opencode` stripping and reasoning normalization.
+- Never log secrets (provider keys, gateway keys, session cookies).
+- Dashboard: reuse the existing design tokens/components; maintain dark/light parity.
+- Add unit tests for pure logic (`tests/`) and extend `scripts/e2e.ts` for behaviour that
+  touches the HTTP surface.
+
+## Commit message convention
+
+CI enforces [Conventional Commits](https://www.conventionalcommits.org/). Every commit
+on a pull request **and the pull request title** must match:
+
+```
+<type>(<scope>)!: <description>
+```
+
+| Part | Rules |
+| --- | --- |
+| `type` | one of `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert` |
+| `scope` | optional; short noun such as `gateway`, `admin`, `web`, `db`, `ci`, `docs`, `repo` |
+| `!` | optional; marks a breaking change (add a `BREAKING CHANGE:` footer) |
+| `description` | imperative, lowercase, no trailing period, whole subject ≤ 100 chars |
+
+Valid examples:
+
+```
+feat(gateway): rotate providers on 429 with cooldown
+fix(admin): keep session cookie secure flag behind https proxies
+docs(api): document reasoning effort normalization
+test: cover streaming usage extraction for responses API
+chore(ci): cache pnpm store between runs
+refactor(db)!: move log queries behind Repo
+```
+
+Invalid examples (CI will reject):
+
+```
+update stuff
+Fix: Some Thing.
+feat: Add a very long subject ...
+feature(gateway): unsupported type
+```
+
+Merge commits created by GitHub are skipped by the linter; squash merges use the PR title,
+which is why the title must follow the same format.
+
+Optional local helper:
+
+```bash
+node scripts/check-commit-messages.mjs origin/main HEAD "feat(gateway): my change"
+```
+
+## Pull request flow
+
+`main` is protected: **direct pushes are rejected** and all changes must land through a
+pull request that passes the required checks.
+
+1. Branch from `main` using a descriptive name, e.g. `feat/provider-rotation`,
+   `fix/dashboard-session`, `docs/api-reference`.
+2. Make focused commits (the linter checks each one; keep history clean).
+3. Run the full verification locally:
+   ```bash
+   pnpm typecheck
+   pnpm test
+   pnpm build
+   pnpm test:e2e
+   ```
+4. Push the branch and open a PR:
+   ```bash
+   git push -u origin feat/provider-rotation
+   gh pr create --fill
+   ```
+5. Wait for CI to go green. Required checks:
+   - **Commit messages** — Conventional Commits validation (commits + PR title)
+   - **Lint & test** — typecheck and unit tests
+   - **Build & e2e** — production build plus the 51-check acceptance suite
+6. Squash-merge the PR (the squashed commit message is the PR title). Delete the branch.
+
+A PR that changes the gateway contract, the database schema or the admin API must also
+update `docs/SPEC.md` and call the change out in the PR description.
+
+## Reporting bugs / requesting features
+
+Open an issue with:
+
+- what you expected vs. what happened,
+- reproduction steps (gateway surface and payload shape help),
+- relevant log rows from the dashboard **Logs** tab (redact keys),
+- version/commit and Node version.
+
+## Security
+
+Do not open public issues for vulnerabilities. Report them privately to the maintainer
+(Phạm Văn Định) with reproduction details. Never include real API keys in reports.
+
+## License
+
+By contributing you agree that your contributions are licensed under the
+[MIT License](LICENSE).

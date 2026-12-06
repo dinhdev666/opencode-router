@@ -1,9 +1,41 @@
 {
   "name": "opencode-router",
   "version": "1.0.0",
-  "description": "OpenCode Router \u2014 multi-provider LLM gateway with OpenAI + Anthropic compatible APIs and a premium dashboard.",
+  "description": "OpenCode Router — multi-provider LLM gateway with OpenAI- and Anthropic-compatible APIs, provider rotation and a premium dashboard.",
+  "keywords": [
+    "llm-gateway",
+    "ai-gateway",
+    "openai-compatible",
+    "anthropic",
+    "chat-completions",
+    "responses-api",
+    "messages-api",
+    "tool-calling",
+    "vision",
+    "reasoning",
+    "provider-rotation",
+    "rate-limit",
+    "fastify",
+    "typescript",
+    "nodejs",
+    "sqlite",
+    "pnpm",
+    "tailwindcss",
+    "react",
+    "glassmorphism"
+  ],
+  "license": "MIT",
+  "author": "Phạm Văn Định",
   "type": "module",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dinhdev666/opencode-router.git"
+  },
+  "homepage": "https://github.com/dinhdev666/opencode-router#readme",
+  "bugs": {
+    "url": "https://github.com/dinhdev666/opencode-router/issues"
+  },
   "engines": {
     "node": ">=22.5.0"
   },
@@ -18,7 +50,8 @@
     "test": "vitest run",
     "test:e2e": "tsx scripts/e2e.ts",
     "test:live": "tsx scripts/live-check.ts",
-    "mock": "tsx scripts/mock-upstream.ts"
+    "mock": "tsx scripts/mock-upstream.ts",
+    "lint:commits": "node scripts/check-commit-messages.mjs"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

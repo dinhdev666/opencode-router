@@ -1,5 +1,8 @@
 # OpenCode Router
 
+[![CI](https://github.com/dinhdev666/opencode-router/actions/workflows/ci.yml/badge.svg)](https://github.com/dinhdev666/opencode-router/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
+
 Multi-provider **LLM gateway** with a premium glassmorphism dashboard.
 One endpoint for every client: OpenAI **Chat Completions**, OpenAI **Responses**, and Anthropic **Messages** —
 all three forwarded to a pool of interchangeable upstream providers with automatic round-robin failover so a
@@ -174,6 +177,23 @@ provider answers `429` every probe is reported as **SKIP** instead of failing.
 
 `scripts/screenshots.ts` seeds demo data, drives headless Chrome over CDP, asserts each dashboard page
 renders its expected content and writes screenshots to `tmp/screenshots/`.
+
+## Contributing
+
+Development setup, coding standards and the enforced Conventional Commits convention are
+documented in [CONTRIBUTING.md](CONTRIBUTING.md). `main` is protected: open a pull request and
+wait for the required checks (`Commit messages`, `Lint & test`, `Build & e2e`) before merging.
+
+```bash
+pnpm lint:commits                     # validate your branch's commits locally
+node scripts/check-commit-messages.mjs origin/main HEAD "feat(gateway): example"
+```
+
+Agents and automated contributors should read [AGENTS.md](AGENTS.md) first.
+
+## License
+
+[MIT](LICENSE) © 2026 Phạm Văn Định
 
 ## Security notes
 
