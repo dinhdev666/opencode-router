@@ -69,8 +69,10 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     query.limit = 500;
     query.offset = 0;
     const { rows, total } = ctx.repo.listLogs(query);
+    const truncated = total > rows.length;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     audit(ctx, 'log.export', null, `format=${format} rows=${rows.length} total=${total}`);
+    if (truncated) reply.header('x-export-truncated', 'true');
     if (format === 'csv') {
       reply
         .header('content-type', 'text/csv; charset=utf-8')
@@ -80,7 +82,9 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     reply
       .header('content-type', 'application/json; charset=utf-8')
       .header('content-disposition', `attachment; filename="opencode-router-logs-${stamp}.json"`);
-    return reply.send(JSON.stringify({ exportedAt: Date.now(), total, count: rows.length, logs: rows }, null, 2));
+    return reply.send(
+      JSON.stringify({ exportedAt: Date.now(), total, count: rows.length, truncated, logs: rows }, null, 2),
+    );
   });
 
   scope.get('/logs/:id', async (request) => {

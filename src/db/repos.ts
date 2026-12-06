@@ -39,7 +39,6 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   auto_sync_models: 'true',
   model_sync_interval_ms: '300000',
   log_retention_days: '30',
-  log_store_bodies: 'false',
   model_allow_unknown: 'false',
   upstream_user_agent: 'opencode-router/1.0',
 };
@@ -77,6 +76,9 @@ export interface StatsOverview {
     avgTtfbMs: number;
   };
   activeRequests: number;
+  /** Exact counts for the trailing 60s, independent of the series bucket size. */
+  requestsLast60s: number;
+  errorsLast60s: number;
   series: Array<{ t: number; requests: number; errors: number; tokens: number }>;
   byModel: Array<{ model: string; requests: number; tokens: number; errors: number; avgLatencyMs: number }>;
   byProvider: Array<{ providerId: string; providerName: string; requests: number; errors: number; avgLatencyMs: number }>;
@@ -465,6 +467,19 @@ export class Repo {
     return this.getApiKey(id);
   }
 
+  /**
+   * Replaces the plaintext hash of an existing key (rotation) while keeping the
+   * id, name, counters and audit trail. Returns null for unknown ids.
+   */
+  rotateApiKey(id: string, plaintext: string): ApiKeyRow | null {
+    const existing = this.getApiKey(id);
+    if (!existing) return null;
+    this.db
+      .prepare('UPDATE api_keys SET key_hash = ?, key_prefix = ?, key_suffix = ? WHERE id = ?')
+      .run(hashApiKey(plaintext), plaintext.slice(0, 8), plaintext.slice(-4), id);
+    return this.getApiKey(id);
+  }
+
   deleteApiKey(id: string): boolean {
     const res = this.db.prepare('DELETE FROM api_keys WHERE id = ?').run(id);
     return Number(res.changes) > 0;
@@ -608,17 +623,20 @@ export class Repo {
       where.push('stream = ?');
       params.push(query.stream ? 1 : 0);
     }
-    if (query.since) {
+    if (query.since !== null && query.since !== undefined) {
       where.push('ts >= ?');
       params.push(query.since);
     }
-    if (query.until) {
+    if (query.until !== null && query.until !== undefined) {
       where.push('ts <= ?');
       params.push(query.until);
     }
     if (query.search) {
-      where.push('(model LIKE ? OR key_name LIKE ? OR provider_name LIKE ? OR error_message LIKE ?)');
-      const like = `%${query.search}%`;
+      // `%`/`_` in the search term must be literals, not wildcards.
+      where.push(
+        "(model LIKE ? ESCAPE '\\' OR key_name LIKE ? ESCAPE '\\' OR provider_name LIKE ? ESCAPE '\\' OR error_message LIKE ? ESCAPE '\\')",
+      );
+      const like = `%${query.search.replace(/[\\%_]/g, (match) => `\\${match}`)}%`;
       params.push(like, like, like, like);
     }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
@@ -768,6 +786,13 @@ export class Repo {
       errorMessage: strOrNull(r.error_message),
     }));
 
+    const last60 = this.db
+      .prepare(
+        `SELECT COUNT(*) AS requests, COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END),0) AS errors
+         FROM request_logs WHERE ts >= ?`,
+      )
+      .get(Date.now() - 60_000) as Row;
+
     const requests = num(totalsRow.requests);
     return {
       windowMs,
@@ -788,6 +813,8 @@ export class Repo {
         avgTtfbMs: Math.round(num(totalsRow.avg_ttfb)),
       },
       activeRequests,
+      requestsLast60s: num(last60.requests),
+      errorsLast60s: num(last60.errors),
       series: seriesRows.map((r) => ({
         t: num(r.bucket),
         requests: num(r.requests),
@@ -846,6 +873,15 @@ export class Repo {
     this.db.prepare('DELETE FROM sessions').run();
   }
 
+  /** Deletes every session except `keepId` in one statement (no LIMIT 50 pitfall). */
+  deleteOtherSessions(keepId: string | null): number {
+    const result =
+      keepId === null
+        ? this.db.prepare('DELETE FROM sessions').run()
+        : this.db.prepare('DELETE FROM sessions WHERE id <> ?').run(keepId);
+    return Number(result.changes);
+  }
+
   purgeExpiredSessions(): void {
     this.db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
   }
@@ -863,6 +899,11 @@ export class Repo {
   }
 
   /* --------------------------------------------------------------------- audit */
+
+  deleteAuditBefore(ts: number): number {
+    const result = this.db.prepare('DELETE FROM audit_logs WHERE ts < ?').run(ts);
+    return Number(result.changes);
+  }
 
   audit(actor: string, action: string, target: string | null, detail: string | null): void {
     this.db

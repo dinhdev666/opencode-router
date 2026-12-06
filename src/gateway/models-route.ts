@@ -1,13 +1,16 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
-import type { ModelRow, RequestLogRow, Surface } from '../types.js';
-import { uuid } from '../util/crypto.js';
+import type { ModelRow, Surface } from '../types.js';
 import { ApiError } from '../util/errors.js';
-import { authenticate } from './auth.js';
 import { sendApiError } from './errors.js';
-import { emptyUsage } from './usage.js';
+import { recordRequestLog } from './logging.js';
+import { gatewayState } from './preauth.js';
 
-/** `/v1/models` entries are metadata reads: they do not hit a provider and are not logged. */
+const ROUTER_REQUEST_ID_HEADER = 'x-opencode-router-request-id';
+
+/** `/v1/models*` never proxies, so rows use the OpenAI error shape's surface. */
+const MODELS_SURFACE: Surface = 'chat';
+
 export function toModelObject(model: ModelRow): Record<string, unknown> {
   return {
     id: model.id,
@@ -33,86 +36,58 @@ export function toModelObject(model: ModelRow): Record<string, unknown> {
   };
 }
 
-/** Rejected metadata requests are logged so operators can see key misuse. */
-function logRejectedRequest(
-  ctx: AppContext,
-  request: FastifyRequest,
-  requestId: string,
-  startedAt: number,
-  surface: Surface,
-  error: ApiError,
-): void {
-  const userAgentHeader = request.headers['user-agent'];
-  const log: RequestLogRow = {
-    id: requestId,
-    ts: startedAt,
-    keyId: null,
-    keyName: null,
-    providerId: null,
-    providerName: null,
-    model: null,
-    surface,
-    stream: false,
-    status: error.status,
-    ok: false,
-    errorCode: error.code ?? error.type,
-    errorMessage: error.message,
-    latencyMs: Date.now() - startedAt,
-    ttfbMs: null,
-    ...emptyUsage(),
-    attempts: 0,
-    clientIp: request.ip ?? null,
-    userAgent: typeof userAgentHeader === 'string' ? userAgentHeader : null,
-  };
-  try {
-    ctx.repo.insertLog(log);
-  } catch (error2) {
-    ctx.logger.warn({ err: error2, requestId }, 'failed to insert gateway request log');
-  }
-  ctx.events.emitRequestEnd({ log });
-}
-
-function authorize(
+/**
+ * Writes the single `request_logs` row (golden rule 3) plus the paired
+ * `request:end` event for a metadata read, then replies. Authentication already
+ * happened in the gateway pre-auth hook, including its own rejection row.
+ * Provider/attempts headers describe a proxied call, so they are never set here
+ * (FIX-15); every `/v1/models*` response carries only the request id.
+ */
+function finishModelsRequest(
   ctx: AppContext,
   request: FastifyRequest,
   reply: FastifyReply,
-  requestId: string,
-  startedAt: number,
-): boolean {
-  try {
-    authenticate(ctx, request.headers);
-    return true;
-  } catch (error) {
-    const apiError =
-      error instanceof ApiError
-        ? error
-        : new ApiError('authentication_error', error instanceof Error ? error.message : String(error), {
-            code: 'invalid_api_key',
-          });
-    logRejectedRequest(ctx, request, requestId, startedAt, 'chat', apiError);
-    sendApiError(reply, 'chat', apiError, requestId);
-    return false;
+  input: { status: number; ok: boolean; model: string | null; error?: ApiError },
+): void {
+  const state = gatewayState(request);
+  recordRequestLog(ctx, {
+    requestId: state.requestId,
+    startedAt: state.startedAt,
+    key: state.key,
+    model: input.model,
+    surface: MODELS_SURFACE,
+    stream: false,
+    status: input.status,
+    ok: input.ok,
+    errorCode: input.error ? (input.error.code ?? input.error.type) : null,
+    errorMessage: input.error ? input.error.message : null,
+    ttfbMs: null,
+    attempts: 0,
+    clientIp: request.ip ?? null,
+    userAgent: typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : null,
+  });
+  state.logged = true;
+
+  if (!input.ok && input.error) {
+    sendApiError(reply, MODELS_SURFACE, input.error, state.requestId);
+    return;
   }
+  reply.header(ROUTER_REQUEST_ID_HEADER, state.requestId);
+  void reply.status(input.status);
 }
 
 export function registerModelsRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.get('/v1/models', async (request: FastifyRequest, reply: FastifyReply) => {
-    const startedAt = Date.now();
-    const requestId = uuid();
-    if (!authorize(ctx, request, reply, requestId, startedAt)) return;
     const data = ctx.repo
       .listModels()
       .filter((model) => model.enabled)
       .map((model) => toModelObject(model));
-    reply.header('x-opencode-router-request-id', requestId);
+    finishModelsRequest(ctx, request, reply, { status: 200, ok: true, model: null });
     await reply.send({ object: 'list', data });
   });
 
   // Model ids contain slashes (`opencode/flint-40b-free`), so a wildcard is required.
   app.get('/v1/models/*', async (request: FastifyRequest, reply: FastifyReply) => {
-    const startedAt = Date.now();
-    const requestId = uuid();
-    if (!authorize(ctx, request, reply, requestId, startedAt)) return;
     const params = request.params as { '*': string };
     const requestedId = (params['*'] ?? '').trim();
     const model = requestedId.length > 0 ? ctx.repo.getModel(requestedId) : null;
@@ -122,10 +97,10 @@ export function registerModelsRoutes(app: FastifyInstance, ctx: AppContext): voi
         `The model "${requestedId}" does not exist or is not enabled. Add or enable it in the dashboard (Models tab).`,
         { code: 'model_not_found', param: 'model' },
       );
-      sendApiError(reply, 'chat', error, requestId);
+      finishModelsRequest(ctx, request, reply, { status: error.status, ok: false, model: requestedId, error });
       return;
     }
-    reply.header('x-opencode-router-request-id', requestId);
+    finishModelsRequest(ctx, request, reply, { status: 200, ok: true, model: model.id });
     await reply.send(toModelObject(model));
   });
 }

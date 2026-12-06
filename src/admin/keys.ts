@@ -5,6 +5,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import type { ApiKeyRow } from '../types.js';
+import { generateApiKey } from '../util/crypto.js';
 import { HttpError, asBool, audit, fail, jsonBody, requireString } from './util.js';
 
 export interface ApiKeyView {
@@ -77,9 +78,23 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     return { key: apiKeyView(revoked) };
   });
 
+  // FEAT-05: replace the secret material while keeping the row identity, so
+  // request counts and audit history survive. Disabled keys are rotated too —
+  // only an unknown id is an error.
+  scope.post('/keys/:id/rotate', async (request) => {
+    const id = (request.params as { id: string }).id;
+    const existing = loadKey(ctx, id);
+    const plaintext = generateApiKey();
+    const rotated = ctx.repo.rotateApiKey(id, plaintext);
+    if (!rotated) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);
+    audit(ctx, 'key.rotate', id, `name=${existing.name} prefix=${rotated.keyPrefix}`);
+    return { key: apiKeyView(rotated), plaintext };
+  });
+
   scope.delete('/keys/:id', async (request) => {
     const id = (request.params as { id: string }).id;
     const removed = ctx.repo.deleteApiKey(id);
+    if (!removed) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);
     audit(ctx, 'key.delete', id, `removed=${removed}`);
     return { ok: true };
   });

@@ -2,33 +2,17 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { AppConfig } from '../src/config.js';
 import { openDatabase, type DbHandle } from '../src/db/index.js';
 import { Repo } from '../src/db/repos.js';
 import { generateApiKey, hashApiKey, hashPassword, hmacSign, verifyPassword } from '../src/util/crypto.js';
 import { ApiError, isRetryableStatus, upstreamErrorFrom } from '../src/util/errors.js';
 import { extractModels, normalizeProviderModel, resolveEffort } from '../src/util/models.js';
 import { SseParser, formatSseJson } from '../src/util/sse.js';
+import { testConfig } from './helpers.js';
 
 let dataDir: string;
 let handle: DbHandle;
 let repo: Repo;
-
-function testConfig(dir: string): AppConfig {
-  return {
-    host: '127.0.0.1',
-    port: 0,
-    dataDir: dir,
-    dbPath: join(dir, 'test.db'),
-    logLevel: 'silent',
-    bodyLimit: 1024,
-    defaultDashboardPassword: '123456',
-    secret: '',
-    sessionTtlMs: 1000 * 60,
-    webDistDir: join(dir, 'web'),
-    publicUrl: null,
-  };
-}
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'okr-test-'));

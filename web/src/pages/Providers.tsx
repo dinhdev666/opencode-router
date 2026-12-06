@@ -21,7 +21,7 @@ import { Field, Switch, TextInput } from '../components/ui/Input';
 import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useReadiness } from '../lib/readiness';
-import { api, extractErrorMessage } from '../lib/api';
+import { ApiError, api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { formatCountdown, formatDuration, formatNumber, formatPercent, formatRelative } from '../lib/format';
 import type { Provider, TestResult } from '../lib/types';
@@ -110,18 +110,27 @@ export function ProvidersPage(): ReactNode {
       return;
     }
     const apiKey = form.apiKey.trim();
+    const stored = editingId ? providers.find((provider) => provider.id === editingId) ?? null : null;
+    if (!apiKey && !editingId) {
+      setErrors((current) => ({ ...current, apiKey: 'Enter the API key to test the connection.' }));
+      return;
+    }
+    // The draft base URL can only be probed with the stored key when one exists.
+    if (!apiKey && !stored?.hasApiKey) {
+      setErrors((current) => ({
+        ...current,
+        apiKey: 'No API key is stored for this provider. Enter a key to test the draft base URL.',
+      }));
+      return;
+    }
     setTesting(true);
     setTestResult(null);
     try {
-      const result = apiKey
-        ? await api.providers.testDraft(baseUrl, apiKey)
-        : editingId
-          ? await api.providers.test(editingId)
-          : null;
-      if (!result) {
-        setErrors((current) => ({ ...current, apiKey: 'Enter the API key to test the connection.' }));
-        return;
-      }
+      const result = await api.providers.testDraft({
+        baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+        ...(!apiKey && editingId ? { id: editingId } : {}),
+      });
       setTestResult(result);
       if (result.ok) toast.success('Connection OK', `${result.models} models · ${formatDuration(result.latencyMs)}`);
       else toast.error('Connection failed', result.error ?? `HTTP ${result.status ?? 'error'}`);
@@ -148,6 +157,7 @@ export function ProvidersPage(): ReactNode {
         toast.success('Provider updated', form.name.trim());
       } else {
         await api.providers.create({
+          id: form.id.trim() || undefined,
           name: form.name.trim(),
           baseUrl: form.baseUrl.trim(),
           apiKey: form.apiKey.trim(),
@@ -160,6 +170,15 @@ export function ProvidersPage(): ReactNode {
       resource.refresh();
       refreshReadiness();
     } catch (cause) {
+      // The server rejects a duplicate id with 409 provider_exists: surface it on the field.
+      if (cause instanceof ApiError && cause.code === 'provider_exists') {
+        setErrors((current) => ({
+          ...current,
+          id: cause.message || 'A provider with this id already exists.',
+        }));
+        toast.error('Provider id already exists', cause.message);
+        return;
+      }
       toast.error('Save failed', extractErrorMessage(cause));
     } finally {
       setSaving(false);
@@ -444,6 +463,7 @@ export function ProvidersPage(): ReactNode {
               <Field
                 label="Provider id"
                 htmlFor="provider-id"
+                error={errors.id}
                 hint={editingId ? 'Ids are immutable.' : 'Optional — generated from the name when omitted.'}
               >
                 <TextInput
@@ -452,7 +472,15 @@ export function ProvidersPage(): ReactNode {
                   disabled={Boolean(editingId)}
                   mono
                   placeholder="opencode-zen"
-                  onChange={(event) => setForm({ ...form, id: event.target.value })}
+                  invalid={Boolean(errors.id)}
+                  onChange={(event) => {
+                    setForm({ ...form, id: event.target.value });
+                    setErrors((current) => {
+                      const next = { ...current };
+                      delete next.id;
+                      return next;
+                    });
+                  }}
                 />
               </Field>
             </div>

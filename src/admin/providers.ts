@@ -10,6 +10,7 @@ import {
   asBool,
   asInt,
   asString,
+  assertPublicProviderUrl,
   audit,
   fail,
   httpBaseUrl,
@@ -17,7 +18,7 @@ import {
   maskApiKey,
   requireString,
 } from './util.js';
-import { probeProvider, syncProviderModels } from './sync.js';
+import { probeAndRecord, probeProvider, recordProbeSuccess, syncFailureMessage, syncProviderModels } from './sync.js';
 
 export interface ProviderView {
   id: string;
@@ -72,6 +73,17 @@ function loadProvider(ctx: AppContext, id: string): ProviderRow {
   return provider;
 }
 
+/** Cooldown applied to a provider that just failed a probe/sync. */
+function cooldownMs(ctx: AppContext): number {
+  const configured = ctx.repo.getInt('provider_cooldown_ms', 60_000);
+  return Math.max(0, Number.isFinite(configured) ? configured : 60_000);
+}
+
+/** Detailed probe failures belong in the server log, never in the HTTP response. */
+function logProbeFailure(ctx: AppContext, providerId: string, detail: string, status: number): void {
+  ctx.logger?.warn?.({ providerId, status, detail }, 'provider probe failed');
+}
+
 export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext): void {
   scope.get('/providers', async () => ({
     providers: ctx.repo.listProviders().map(providerView),
@@ -81,6 +93,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     const body = jsonBody(request);
     const name = requireString(body.name, 'name');
     const baseUrl = httpBaseUrl(body.baseUrl);
+    assertPublicProviderUrl(baseUrl, ctx.config.providerAllowPrivateHosts);
     const apiKey = asString(body.apiKey);
     if (!apiKey) fail(400, 'invalid_request', 'apiKey is required');
     const enabled = body.enabled === undefined ? true : asBool(body.enabled);
@@ -108,6 +121,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     }
     if (body.baseUrl !== undefined) {
       patch.baseUrl = httpBaseUrl(body.baseUrl);
+      assertPublicProviderUrl(patch.baseUrl, ctx.config.providerAllowPrivateHosts);
       changed.push('baseUrl');
     }
     if (body.apiKey !== undefined) {
@@ -141,32 +155,50 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     return { ok: true };
   });
 
-  // Test before save — no persisted state required.
+  // Test before save — no persisted state required. `id` lets the dashboard probe
+  // a draft `baseUrl` against the stored key when no `apiKey` was retyped (WEB-12).
   scope.post('/providers/test', async (request) => {
     const body = jsonBody(request);
     const baseUrl = httpBaseUrl(body.baseUrl);
-    const apiKey = asString(body.apiKey);
-    if (!apiKey) fail(400, 'invalid_request', 'apiKey is required');
+    assertPublicProviderUrl(baseUrl, ctx.config.providerAllowPrivateHosts);
+    let apiKey = asString(body.apiKey);
+    if (!apiKey) {
+      const id = asString(body.id);
+      if (!id) fail(400, 'invalid_request', 'apiKey is required');
+      const stored = ctx.repo.getProvider(id);
+      if (!stored) throw new HttpError(404, 'provider_not_found', `Provider "${id}" not found`);
+      apiKey = asString(stored.apiKey);
+      if (!apiKey) fail(400, 'invalid_request', 'apiKey is required');
+    }
     const probe = await probeProvider({ baseUrl, apiKey });
+    if (probe.detail !== null) ctx.logger?.warn?.({ baseUrl, detail: probe.detail }, 'provider draft test failed');
     return {
       ok: probe.ok,
       status: probe.status,
       latencyMs: probe.latencyMs,
       models: probe.models.length,
-      error: probe.error,
+      error: probe.error || null,
     };
   });
 
   scope.post('/providers/:id/test', async (request) => {
     const id = (request.params as { id: string }).id;
     const provider = loadProvider(ctx, id);
-    const probe = await probeProvider({ baseUrl: provider.baseUrl, apiKey: provider.apiKey });
-    if (probe.ok) {
-      ctx.repo.recordProviderSuccess(provider.id, probe.latencyMs);
-      audit(ctx, 'provider.test', provider.id, `ok models=${probe.models.length} latencyMs=${probe.latencyMs}`);
-    } else {
-      audit(ctx, 'provider.test', provider.id, `failed status=${probe.status} error=${probe.error ?? ''}`);
-    }
+    // Rows created before the SSRF guard existed are re-checked here.
+    assertPublicProviderUrl(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
+    const probe = await probeAndRecord(ctx, provider, {
+      cooldownMs: cooldownMs(ctx),
+      log: (detail, failed) => logProbeFailure(ctx, provider.id, detail, failed.status),
+    });
+    if (probe.ok) recordProbeSuccess(ctx, provider.id, probe.latencyMs, probe.status);
+    audit(
+      ctx,
+      'provider.test',
+      provider.id,
+      probe.ok
+        ? `ok models=${probe.models.length} latencyMs=${probe.latencyMs}`
+        : `failed status=${probe.status} error=${probe.error ?? ''}`,
+    );
     return {
       ok: probe.ok,
       status: probe.status,
@@ -183,9 +215,24 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     try {
       result = await syncProviderModels(ctx, provider);
     } catch (error) {
-      throw new HttpError(502, 'sync_failed', error instanceof Error ? error.message : String(error));
+      ctx.logger?.warn?.(
+        { providerId: provider.id, detail: error instanceof Error ? error.message : String(error) },
+        'provider model sync failed',
+      );
+      throw new HttpError(
+        502,
+        'sync_failed',
+        syncFailureMessage(provider.name),
+      );
     }
     ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
+    ctx.events.emitProvider({
+      providerId: provider.id,
+      state: 'ok',
+      status: 200,
+      message: null,
+      ts: Date.now(),
+    });
     audit(
       ctx,
       'provider.sync',

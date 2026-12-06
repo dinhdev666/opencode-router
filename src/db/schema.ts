@@ -91,6 +91,7 @@ CREATE INDEX IF NOT EXISTS idx_request_logs_ts ON request_logs (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_request_logs_key ON request_logs (key_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs (model, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs (provider_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_latency ON request_logs (ts, latency_ms);
 
 CREATE TABLE IF NOT EXISTS request_attempts (
   id            TEXT PRIMARY KEY,
@@ -107,6 +108,7 @@ CREATE TABLE IF NOT EXISTS request_attempts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_attempts_request ON request_attempts (request_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_ts ON request_attempts (ts);
 
 CREATE TABLE IF NOT EXISTS sessions (
   id           TEXT PRIMARY KEY,

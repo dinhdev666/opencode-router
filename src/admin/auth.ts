@@ -5,7 +5,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { verifyDashboardPassword } from '../core/seed.js';
-import { ADMIN_VERSION, HttpError, asString, audit, clientIp, jsonBody, userAgent } from './util.js';
+import { ADMIN_CREDENTIAL_BODY_LIMIT, ADMIN_VERSION, HttpError, asString, assertPasswordLength, audit, clientIp, jsonBody, userAgent } from './util.js';
 import { clearSessionCookie, createSession, resolveSession, setSessionCookie } from './session.js';
 
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
@@ -92,7 +92,7 @@ export function createAuthGuard(ctx: AppContext) {
 }
 
 export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): void {
-  scope.post('/login', async (request, reply) => {
+  scope.post('/login', { bodyLimit: ADMIN_CREDENTIAL_BODY_LIMIT }, async (request, reply) => {
     const ip = clientIp(request) ?? 'unknown';
     pruneAttempts();
     const limited = checkLoginRateLimit(ip);
@@ -104,6 +104,7 @@ export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): voi
     const body = jsonBody(request);
     const password = asString(body.password);
     if (!password) throw new HttpError(400, 'invalid_request', 'password is required');
+    assertPasswordLength(password, 'password');
 
     if (!verifyDashboardPassword(ctx, password)) {
       recordLoginFailure(ip);

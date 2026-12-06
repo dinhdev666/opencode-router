@@ -83,13 +83,15 @@ export function requireString(value: unknown, field: string): string {
   return parsed;
 }
 
-export function requireInt(value: unknown, field: string, min: number, max: number): number {
-  const parsed = asInt(value);
-  if (parsed === null) fail(400, 'invalid_request', `${field} must be an integer`);
-  if (parsed < min || parsed > max) {
-    fail(400, 'invalid_request', `${field} must be between ${min} and ${max}`);
-  }
-  return parsed;
+/**
+ * Route-level `bodyLimit` for credential endpoints. The global limit (128 MB by
+ * default) exists for media payloads; unauthenticated login must not accept them.
+ */
+export const ADMIN_CREDENTIAL_BODY_LIMIT = 4096;
+
+/** Passwords are scrypt-hashed; cap the input so a caller cannot burn CPU for free. */
+export function assertPasswordLength(password: string, field: string): void {
+  if (password.length > 200) fail(400, 'invalid_request', `${field} must be at most 200 characters`);
 }
 
 export function optionalInt(value: unknown, field: string): number | null {
@@ -114,11 +116,156 @@ export function asTimestamp(value: unknown): number | null {
   return null;
 }
 
+/** Like `asTimestamp`, but a present-yet-unparsable value is a client error. */
+export function queryTimestamp(value: unknown, field: string): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = asTimestamp(value);
+  if (parsed === null) fail(400, 'invalid_request', `${field} must be a unix timestamp or an ISO date`);
+  return parsed;
+}
+
+/** Like `requireInt`, but rejects fractional values instead of truncating them. */
+export function queryInt(value: unknown, field: string, min: number, max: number): number {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim().length > 0
+        ? Number(value)
+        : Number.NaN;
+  if (!Number.isInteger(parsed)) fail(400, 'invalid_request', `${field} must be an integer`);
+  if (parsed < min || parsed > max) {
+    fail(400, 'invalid_request', `${field} must be between ${min} and ${max}`);
+  }
+  return parsed;
+}
+
+/* ------------------------------------------------------------------- SSRF guard */
+
+const PRIVATE_HOSTS = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback']);
+
+/** Private / loopback / link-local ranges a provider URL must never point at. */
+const BLOCKED_V4: Array<{ bytes: number[]; bits: number }> = [
+  { bytes: [0, 0, 0, 0], bits: 8 }, // unspecified / "this network": routes to localhost on Linux
+  { bytes: [127, 0, 0, 0], bits: 8 }, // loopback
+  { bytes: [169, 254, 0, 0], bits: 16 }, // link-local
+  { bytes: [10, 0, 0, 0], bits: 8 },
+  { bytes: [172, 16, 0, 0], bits: 12 },
+  { bytes: [192, 168, 0, 0], bits: 16 },
+];
+
+const BLOCKED_V6: Array<{ bytes: number[]; bits: number }> = [
+  { bytes: v6Bytes('::1'), bits: 128 }, // loopback
+  { bytes: v6Bytes('fc00::'), bits: 7 }, // unique-local
+  { bytes: v6Bytes('fe80::'), bits: 10 }, // link-local
+];
+
+function v6Bytes(address: string): number[] {
+  const [head, tail] = address.split('::');
+  const headParts = head ? head.split(':').filter((part) => part.length > 0) : [];
+  const tailParts = tail ? tail.split(':').filter((part) => part.length > 0) : [];
+  const groups = [...headParts, ...Array(Math.max(0, 8 - headParts.length - tailParts.length)).fill('0'), ...tailParts];
+  const bytes: number[] = [];
+  for (const group of groups.slice(0, 8)) {
+    // Each group is one to four hex digits; a longer group is not a valid address.
+    const value = /^[0-9a-f]{1,4}$/.test(group) ? Number.parseInt(group, 16) : 0;
+    bytes.push((value >> 8) & 0xff, value & 0xff);
+  }
+  while (bytes.length < 16) bytes.push(0);
+  return bytes;
+}
+
+function v4Bytes(address: string): number[] | null {
+  const parts = address.split('.');
+  if (parts.length !== 4) return null;
+  const bytes: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    bytes.push(value);
+  }
+  return bytes;
+}
+
+function startsWithBits(bytes: number[], prefix: number[], bits: number): boolean {
+  const whole = Math.floor(bits / 8);
+  for (let index = 0; index < whole; index += 1) {
+    if (bytes[index] !== prefix[index]) return false;
+  }
+  const rest = bits % 8;
+  if (rest === 0) return true;
+  const mask = (0xff << (8 - rest)) & 0xff;
+  return ((bytes[whole] ?? 0) & mask) === ((prefix[whole] ?? 0) & mask);
+}
+
+function isBlockedAddress(host: string): boolean {
+  // `URL.hostname` keeps the brackets around an IPv6 literal.
+  const address = host.replace(/^\[|\]$/g, '').toLowerCase();
+
+  const v4 = v4Bytes(address);
+  if (v4) return BLOCKED_V4.some((range) => startsWithBits(v4, range.bytes, range.bits));
+
+  if (address.includes(':')) {
+    // An IPv4-mapped/compatible address must be judged by its embedded IPv4 part.
+    const mapped = /(?:^|:)((?:\d{1,3}\.){3}\d{1,3})$/.exec(address);
+    if (mapped?.[1]) {
+      const inner = v4Bytes(mapped[1]);
+      if (inner) return BLOCKED_V4.some((range) => startsWithBits(inner, range.bytes, range.bits));
+    }
+    const bytes = v6Bytes(address);
+    if (BLOCKED_V6.some((range) => startsWithBits(bytes, range.bytes, range.bits))) return true;
+    // IPv4-mapped (`::ffff:7f00:1`) and IPv4-compatible (`::7f00:1`) are rendered
+    // in hex by WHATWG URL, so decode the embedded IPv4 address and re-check it.
+    const firstTenZero = bytes.slice(0, 10).every((byte) => byte === 0);
+    const v4Mapped = bytes[10] === 0xff && bytes[11] === 0xff;
+    const v4Compatible = bytes[10] === 0 && bytes[11] === 0;
+    if (firstTenZero && (v4Mapped || v4Compatible)) {
+      const inner = bytes.slice(12, 16);
+      if (inner.some((byte) => byte !== 0)) return BLOCKED_V4.some((range) => startsWithBits(inner, range.bytes, range.bits));
+    }
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * Rejects provider URLs that would make the server talk to itself or to the
+ * private network (SSRF). Hostnames are matched literally; an attacker fully
+ * controls the provider URL, so DNS resolution is deliberately not attempted.
+ */
+export function assertPublicProviderUrl(rawUrl: string, allowPrivate: boolean): void {
+  let host: string;
+  try {
+    host = new URL(rawUrl).hostname;
+  } catch {
+    fail(400, 'invalid_request', 'baseUrl must be a valid URL');
+    return;
+  }
+  if (allowPrivate) return;
+  const normalized = host.toLowerCase();
+  if (PRIVATE_HOSTS.has(normalized) || normalized.endsWith('.localhost') || isBlockedAddress(normalized)) {
+    fail(
+      400,
+      'invalid_request',
+      'baseUrl must not point at a loopback, link-local or private network address (set PROVIDER_ALLOW_PRIVATE_HOSTS=true to allow)',
+    );
+  }
+}
+
 export function httpBaseUrl(value: unknown): string {
   const url = requireString(value, 'baseUrl');
-  if (!/^https?:\/\//i.test(url)) {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    fail(400, 'invalid_request', 'baseUrl must be a valid URL');
+    return '';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     fail(400, 'invalid_request', 'baseUrl must start with http:// or https://');
   }
+  if (!parsed.hostname) fail(400, 'invalid_request', 'baseUrl must include a host');
   return url.replace(/\/+$/, '');
 }
 
@@ -264,8 +411,8 @@ export function parseLogQuery(request: FastifyRequest): LogQuery {
     if (surfaceRaw === 'chat' || surfaceRaw === 'responses' || surfaceRaw === 'messages') surface = surfaceRaw;
     else fail(400, 'invalid_request', 'surface must be one of chat, responses, messages');
   }
-  const limit = query.limit === undefined ? 50 : requireInt(query.limit, 'limit', 1, 500);
-  const offset = query.offset === undefined ? 0 : requireInt(query.offset, 'offset', 0, 1_000_000);
+  const limit = query.limit === undefined ? 50 : queryInt(query.limit, 'limit', 1, 500);
+  const offset = query.offset === undefined ? 0 : queryInt(query.offset, 'offset', 0, 1_000_000);
   const ok = query.ok === undefined ? null : asBool(query.ok);
   const stream = query.stream === undefined ? null : asBool(query.stream);
   if (ok === null && query.ok !== undefined) fail(400, 'invalid_request', 'ok must be true or false');
@@ -280,14 +427,23 @@ export function parseLogQuery(request: FastifyRequest): LogQuery {
     ok,
     stream,
     search: asString(query.search),
-    since: asTimestamp(query.since),
-    until: asTimestamp(query.until),
+    since: queryTimestamp(query.since, 'since'),
+    until: queryTimestamp(query.until, 'until'),
   };
 }
 
+/** Characters that would make a spreadsheet treat the cell as a formula. */
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/;
+
+/**
+ * CSV cell escaping: neutralises formula injection (`=`, `+`, `-`, `@`, tab, CR)
+ * and quotes the RFC 4180 specials. Log fields such as `user_agent` and
+ * `error_message` are attacker controlled, so both are mandatory.
+ */
 export function csvEscape(value: unknown): string {
   if (value === null || value === undefined) return '';
-  const text = String(value);
+  let text = String(value);
+  if (CSV_FORMULA_PREFIX.test(text)) text = `'${text}`;
   if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
   return text;
 }

@@ -1,8 +1,19 @@
 import type { ProviderRow } from '../types.js';
 
+export type RotationStrategy = 'round-robin' | 'priority' | 'random';
+
+const ROTATION_STRATEGIES: readonly RotationStrategy[] = ['round-robin', 'priority', 'random'];
+
+/** Unknown or missing setting values fall back to the documented default. */
+export function parseRotationStrategy(value: string | null): RotationStrategy {
+  return value !== null && (ROTATION_STRATEGIES as readonly string[]).includes(value)
+    ? (value as RotationStrategy)
+    : 'round-robin';
+}
+
 /**
  * In-memory round-robin cursor. Requests start at the next enabled provider so
- * load is spread across the whole candidate set.
+ * load is spread across the whole candidate set. Only `round-robin` uses it.
  */
 let cursor = 0;
 
@@ -12,6 +23,38 @@ export function resetRotationCursor(value = 0): void {
 
 export function enabledProviders(providers: ProviderRow[]): ProviderRow[] {
   return providers.filter((provider) => provider.enabled);
+}
+
+/** Fisher-Yates shuffle on a copy; the cursor is meaningless for `random`. */
+function shuffled(providers: ProviderRow[]): ProviderRow[] {
+  const items = [...providers];
+  for (let index = items.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(Math.random() * (index + 1));
+    const current = items[index]!;
+    items[index] = items[swap]!;
+    items[swap] = current;
+  }
+  return items;
+}
+
+/**
+ * Puts the candidates in attempt order for the configured strategy:
+ *
+ * - `round-robin` rotates the list so it starts after the cursor (advancing it).
+ * - `priority` keeps the repo order (priority asc, created_at asc) and ignores
+ *   the cursor, so the highest-priority provider always goes first.
+ * - `random` shuffles the candidates.
+ */
+function orderedProviders(
+  providers: ProviderRow[],
+  strategy: RotationStrategy = 'round-robin',
+): ProviderRow[] {
+  if (providers.length === 0) return [];
+  if (strategy === 'random') return shuffled(providers);
+  if (strategy === 'priority') return [...providers];
+  const start = cursor % providers.length;
+  cursor = (start + 1) % providers.length;
+  return [...providers.slice(start), ...providers.slice(0, start)];
 }
 
 export interface ProviderRotation {
@@ -24,21 +67,21 @@ export interface ProviderRotation {
 /**
  * Rotation + failover order for one request.
  *
- * - candidates: enabled providers ordered by `priority` asc then `created_at` asc
- *   (the repo query already guarantees that order).
- * - the list is rotated so the first candidate is the next one after the cursor.
+ * - enabled providers are ordered by the requested strategy;
  * - providers whose `cooldown_until` is in the future are skipped; when every
  *   candidate is cooling down the least-cooling one goes first so the gateway
  *   still has a chance instead of failing outright (`cooldownFallback`).
  */
-export function orderProviders(providers: ProviderRow[], now = Date.now()): ProviderRotation {
+export function orderProviders(
+  providers: ProviderRow[],
+  now = Date.now(),
+  strategy: RotationStrategy = 'round-robin',
+): ProviderRotation {
   const enabled = enabledProviders(providers);
   if (enabled.length === 0) return { candidates: [], cooldownFallback: false };
-  const start = cursor % enabled.length;
-  cursor = (start + 1) % enabled.length;
-  const rotated = [...enabled.slice(start), ...enabled.slice(0, start)];
-  const warm = rotated.filter((provider) => provider.cooldownUntil === null || provider.cooldownUntil <= now);
+  const ordered = orderedProviders(enabled, strategy);
+  const warm = ordered.filter((provider) => provider.cooldownUntil === null || provider.cooldownUntil <= now);
   if (warm.length > 0) return { candidates: warm, cooldownFallback: false };
-  const leastCooling = [...rotated].sort((a, b) => (a.cooldownUntil ?? 0) - (b.cooldownUntil ?? 0));
+  const leastCooling = [...ordered].sort((a, b) => (a.cooldownUntil ?? 0) - (b.cooldownUntil ?? 0));
   return { candidates: leastCooling, cooldownFallback: true };
 }

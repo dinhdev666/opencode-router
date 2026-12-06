@@ -12,11 +12,17 @@ export interface UpstreamRequest {
   apiKey: string;
   path: string;
   method?: string;
+  /** Structured body: serialized with JSON.stringify unless `rawBody` is set. */
   body?: unknown;
+  /** Client body kept byte-for-byte; takes precedence over `body`. */
+  rawBody?: string;
+  /** Extra request headers (client beta/trace headers); router auth headers win. */
   headers?: Record<string, string>;
   timeoutMs?: number;
   signal?: AbortSignal | null;
   userAgent?: string;
+  /** `manual` (default) refuses to follow redirects so credentials never leave the origin. */
+  redirect?: 'manual' | 'follow';
 }
 
 export interface UpstreamResponse {
@@ -24,6 +30,16 @@ export interface UpstreamResponse {
   ok: boolean;
   headers: Headers;
   response: Response;
+  /**
+   * Releases the internal timeout + abort listener. Call it when the body has been
+   * consumed or cancelled, otherwise the timeout keeps ticking (which is what makes
+   * `timeoutMs` a real total deadline for streaming responses).
+   */
+  dispose(): void;
+  /** Aborts the in-flight upstream request/body read (idle timeout, client gone). */
+  abort(reason: string): void;
+  /** Reason passed to the last `abort()` call, or null. */
+  readonly abortReason: string | null;
 }
 
 /**
@@ -33,12 +49,27 @@ export interface UpstreamResponse {
 export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamResponse> {
   const url = joinUrl(req.baseUrl, req.path);
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error('upstream timeout')), req.timeoutMs ?? 600_000);
-  const onAbort = (): void => controller.abort(new Error('client aborted'));
+  let abortReason: string | null = null;
+  const abortWith = (reason: string): void => {
+    if (abortReason === null) abortReason = reason;
+    if (!controller.signal.aborted) controller.abort(new Error(reason));
+  };
+  const onSignalAbort = (): void => abortWith('client aborted');
   if (req.signal) {
-    if (req.signal.aborted) onAbort();
-    else req.signal.addEventListener('abort', onAbort, { once: true });
+    if (req.signal.aborted) onSignalAbort();
+    else req.signal.addEventListener('abort', onSignalAbort, { once: true });
   }
+
+  // Kept alive until dispose(): a streamed body must stay bounded by the timeout too.
+  const timeout =
+    req.timeoutMs === undefined
+      ? null
+      : setTimeout(() => abortWith('upstream timeout'), Math.max(1, req.timeoutMs));
+
+  const detach = (): void => {
+    if (timeout) clearTimeout(timeout);
+    if (req.signal) req.signal.removeEventListener('abort', onSignalAbort);
+  };
 
   const headers: Record<string, string> = {
     'content-type': 'application/json',
@@ -49,24 +80,46 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
     'user-agent': req.userAgent ?? 'opencode-router/1.0',
     ...(req.headers ?? {}),
   };
+  // Router-supplied credentials always win over caller-supplied header echoes.
+  headers.authorization = `Bearer ${req.apiKey}`;
+  headers['x-api-key'] = req.apiKey;
+  delete headers.host;
+  delete headers['content-length'];
+  delete headers.connection;
 
   try {
     const response = await fetch(url, {
       method: req.method ?? 'POST',
       headers,
-      body: req.body === undefined ? undefined : JSON.stringify(req.body),
+      body: req.rawBody ?? (req.body === undefined ? undefined : JSON.stringify(req.body)),
       signal: controller.signal,
+      redirect: req.redirect ?? 'manual',
     });
-    return { status: response.status, ok: response.ok, headers: response.headers, response };
+    return {
+      status: response.status,
+      ok: response.ok,
+      headers: response.headers,
+      response,
+      dispose: detach,
+      abort: abortWith,
+      get abortReason(): string | null {
+        return abortReason;
+      },
+    };
   } catch (error) {
+    detach();
     const message = error instanceof Error ? error.message : String(error);
-    if (controller.signal.aborted && !(req.signal?.aborted ?? false)) {
-      throw new ApiError('timeout_error', `Upstream request to ${url} timed out: ${message}`);
+    if (abortReason === 'client aborted') {
+      throw new ApiError('connection_error', 'Client aborted the request.', { code: 'client_aborted' });
     }
-    throw new ApiError('connection_error', `Cannot reach upstream provider at ${url}: ${message}`);
-  } finally {
-    clearTimeout(timeout);
-    if (req.signal) req.signal.removeEventListener('abort', onAbort);
+    if (abortReason !== null) {
+      throw new ApiError('timeout_error', `Upstream request to ${url} timed out: ${message}`, {
+        code: 'upstream_timeout',
+      });
+    }
+    throw new ApiError('connection_error', `Cannot reach upstream provider at ${url}: ${message}`, {
+      code: 'upstream_unreachable',
+    });
   }
 }
 

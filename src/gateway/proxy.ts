@@ -1,15 +1,15 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { decActiveRequests, incActiveRequests, type AppContext } from '../core/context.js';
-import type { ApiKeyRow, Json, ProviderRow, RequestLogRow, Surface, Usage } from '../types.js';
-import { uuid } from '../util/crypto.js';
+import type { ApiKeyRow, Json, ProviderRow, Surface, Usage } from '../types.js';
 import { ApiError, isRetryableStatus, upstreamErrorFrom } from '../util/errors.js';
 import { SseParser } from '../util/sse.js';
 import { upstreamFetch, type UpstreamResponse } from '../util/upstream.js';
-import { authenticate } from './auth.js';
+import { forwardHeaders } from './forward-headers.js';
 import { sendApiError } from './errors.js';
-import { newAttempt } from './logging.js';
+import { newAttempt, recordRequestLog } from './logging.js';
 import { normalizeBody } from './normalize.js';
-import { orderProviders } from './rotation.js';
+import { gatewayState } from './preauth.js';
+import { orderProviders, parseRotationStrategy } from './rotation.js';
 import { emptyUsage, extractUsageFromFrame, extractUsageFromJson, mergeUsage } from './usage.js';
 
 export interface ProxyRoute {
@@ -31,18 +31,33 @@ const PROXY_ROUTES: ProxyRoute[] = [
   },
 ];
 
-export function registerProxyRoutes(app: FastifyInstance, ctx: AppContext): void {
-  for (const route of PROXY_ROUTES) {
-    app.post(route.url, async (request: FastifyRequest, reply: FastifyReply) => {
-      await handleProxyRequest(ctx, request, reply, route);
-    });
-  }
+/** Decodes `retry-after` (delta seconds or HTTP-date) into milliseconds. */
+export function retryAfterMs(value: string | null, now = Date.now()): number | null {
+  if (value === null) return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10) * 1000;
+  const date = Date.parse(trimmed);
+  if (!Number.isFinite(date)) return null;
+  return Math.max(0, date - now);
+}
+
+function isTimeoutReason(reason: string | null): boolean {
+  if (reason === null) return false;
+  return reason === 'upstream timeout' || reason.includes('idle timeout');
+}
+
+/** True when a failed attempt was actually a deadline abort (not e.g. ECONNREFUSED). */
+function isTimeoutFailure(error: ApiError | null | undefined): boolean {
+  if (!error) return false;
+  return error.type === 'timeout_error' || error.code === 'upstream_timeout';
 }
 
 interface SurfaceOutcome {
   status: number;
   ok: boolean;
   aborted: boolean;
+  timedOut: boolean;
   ttfbMs: number | null;
   usage: Usage;
   errorCode: string | null;
@@ -108,12 +123,20 @@ function routerHeaders(provider: ProviderRow, requestId: string, attempts: numbe
   };
 }
 
+function disposeUpstream(upstream: UpstreamResponse): void {
+  try {
+    upstream.dispose();
+  } catch {
+    /* already released */
+  }
+}
+
 /* ------------------------------------------------------------------ upstream */
 
 type AttemptResult =
   | { kind: 'ok'; response: UpstreamResponse; latencyMs: number }
   | { kind: 'retry' | 'fatal'; status: number | null; error: ApiError; latencyMs: number }
-  | { kind: 'abort'; latencyMs: number };
+  | { kind: 'abort'; latencyMs: number; timedOut: boolean; error: ApiError | null };
 
 async function readResponseText(response: Response): Promise<string> {
   try {
@@ -123,35 +146,54 @@ async function readResponseText(response: Response): Promise<string> {
   }
 }
 
+interface AttemptOptions {
+  requestId: string;
+  attempt: number;
+  /** Total deadline for the whole upstream exchange (headers + body). */
+  timeoutMs: number;
+  cooldownMs: number;
+  userAgent: string;
+  signal: AbortSignal;
+  headers: Record<string, string>;
+  /** Raw client body; forwarded verbatim so no bytes are rewritten (FIX-09). */
+  rawBody: string | null;
+  body: Json;
+  /** Streaming chat needs an SSE accept header when the client did not send one. */
+  stream: boolean;
+}
+
 async function runAttempt(
   ctx: AppContext,
   provider: ProviderRow,
   route: ProxyRoute,
-  body: Json,
-  options: { requestId: string; attempt: number; timeoutMs: number; cooldownMs: number; userAgent: string; signal: AbortSignal },
+  options: AttemptOptions,
 ): Promise<AttemptResult> {
   const startedAt = Date.now();
+  let upstream: UpstreamResponse | null = null;
   try {
-    const response = await upstreamFetch({
+    upstream = await upstreamFetch({
       baseUrl: provider.baseUrl,
       apiKey: provider.apiKey,
       path: route.upstreamPath,
       method: 'POST',
-      body,
+      ...(options.rawBody !== null ? { rawBody: options.rawBody } : { body: options.body }),
+      headers: options.headers,
       timeoutMs: options.timeoutMs,
       userAgent: options.userAgent,
       signal: options.signal,
+      // 3xx never followed: the provider key must not cross origins (FIX-08).
+      redirect: 'manual',
     });
     const latencyMs = Date.now() - startedAt;
 
-    if (response.ok) {
+    if (upstream.ok) {
       ctx.repo.insertAttempt(
         newAttempt({
           requestId: options.requestId,
           providerId: provider.id,
           providerName: provider.name,
           attempt: options.attempt,
-          status: response.status,
+          status: upstream.status,
           ok: true,
           errorCode: null,
           errorMessage: null,
@@ -162,22 +204,31 @@ async function runAttempt(
       ctx.events.emitProvider({
         providerId: provider.id,
         state: 'ok',
-        status: response.status,
+        status: upstream.status,
         message: null,
         ts: Date.now(),
       });
-      return { kind: 'ok', response, latencyMs };
+      return { kind: 'ok', response: upstream, latencyMs };
     }
 
-    const text = await readResponseText(response.response);
-    const mapped = upstreamErrorFrom(response.status, text, provider.name);
+    // The error body is fully read here, so the upstream timeout/abort wiring is
+    // released before the failover decision (FIX-04 keeps no stray timers).
+    const text = await readResponseText(upstream.response);
+    disposeUpstream(upstream);
+    const mapped =
+      upstream.status >= 300 && upstream.status < 400
+        ? new ApiError('api_error', `Upstream provider "${provider.name}" tried to redirect the request (HTTP ${upstream.status}); redirects are not followed.`, {
+            status: 502,
+            code: 'upstream_redirect',
+          })
+        : upstreamErrorFrom(upstream.status, text, provider.name);
     ctx.repo.insertAttempt(
       newAttempt({
         requestId: options.requestId,
         providerId: provider.id,
         providerName: provider.name,
         attempt: options.attempt,
-        status: response.status,
+        status: upstream.status,
         ok: false,
         errorCode: mapped.code ?? mapped.type,
         errorMessage: mapped.message,
@@ -185,23 +236,63 @@ async function runAttempt(
       }),
     );
 
-    if (isRetryableStatus(response.status)) {
-      ctx.repo.recordProviderFailure(provider.id, response.status, mapped.message, options.cooldownMs);
+    if (upstream.status >= 300 && upstream.status < 400) {
+      // FIX-08: a redirect is a provider misconfiguration, not a rate limit.
+      // It is fatal for this request (single attempt, logged, cooled down) so the
+      // credentials are never replayed to the redirect target.
+      ctx.repo.recordProviderFailure(provider.id, upstream.status, mapped.message, options.cooldownMs);
       ctx.events.emitProvider({
         providerId: provider.id,
-        state: 'cooldown',
-        status: response.status,
+        state: 'error',
+        status: upstream.status,
         message: mapped.message,
         ts: Date.now(),
       });
-      return { kind: 'retry', status: response.status, error: mapped, latencyMs };
+      return { kind: 'fatal', status: upstream.status, error: mapped, latencyMs };
+    }
+
+    if (isRetryableStatus(upstream.status)) {
+      // FEAT-01: an upstream Retry-After is authoritative when longer than the
+      // configured cooldown, so the provider is not retried before it recovers.
+      const retryAfter = retryAfterMs(upstream.headers.get('retry-after'));
+      const cooldownMs = retryAfter === null ? options.cooldownMs : Math.max(options.cooldownMs, retryAfter);
+      ctx.repo.recordProviderFailure(provider.id, upstream.status, mapped.message, cooldownMs);
+      ctx.events.emitProvider({
+        providerId: provider.id,
+        state: 'cooldown',
+        status: upstream.status,
+        message: mapped.message,
+        ts: Date.now(),
+      });
+      return { kind: 'retry', status: upstream.status, error: mapped, latencyMs };
     }
 
     // 400/401/403/404/422 & friends: the client request is at fault, do not burn other providers.
-    return { kind: 'fatal', status: response.status, error: mapped, latencyMs };
+    return { kind: 'fatal', status: upstream.status, error: mapped, latencyMs };
   } catch (error) {
     const latencyMs = Date.now() - startedAt;
-    if (options.signal.aborted) return { kind: 'abort', latencyMs };
+    const abortReason = upstream?.abortReason ?? null;
+    if (options.signal.aborted) {
+      return {
+        kind: 'abort',
+        latencyMs,
+        timedOut: false,
+        error: new ApiError('connection_error', 'Client aborted the request.', { code: 'client_aborted' }),
+      };
+    }
+    if (isTimeoutReason(abortReason)) {
+      return {
+        kind: 'abort',
+        latencyMs,
+        timedOut: true,
+        error:
+          error instanceof ApiError
+            ? error
+            : new ApiError('timeout_error', `Upstream provider "${provider.name}" timed out.`, {
+                code: 'upstream_timeout',
+              }),
+      };
+    }
     const apiError =
       error instanceof ApiError
         ? error
@@ -298,73 +389,79 @@ export function rewriteSseFrame(frame: string): string {
   }
 }
 
-function writeRaw(reply: FastifyReply, text: string): boolean {
+/**
+ * Forwards one completed frame. The original bytes are written untouched; the
+ * frame is decoded only to look for `x_opencode` and re-encoded only when the
+ * rewrite actually changed it (FIX-03: invalid UTF-8 and BOMs stay verbatim).
+ */
+function writeFrame(reply: FastifyReply, frame: Buffer, delimiter: Buffer): boolean {
   if (reply.raw.writableEnded || reply.raw.destroyed) return false;
+  const text = frame.toString('utf8');
+  const rewritten = rewriteSseFrame(text);
+  const bytes = rewritten === text ? frame : Buffer.from(rewritten, 'utf8');
   try {
-    reply.raw.write(Buffer.from(text, 'utf8'));
+    reply.raw.write(bytes);
+    reply.raw.write(delimiter);
     return true;
   } catch {
     return false;
   }
 }
 
-function nextBoundary(text: string): { index: number; length: number } | null {
-  const lf = text.indexOf('\n\n');
-  const crlf = text.indexOf('\r\n\r\n');
+/** Returns the byte range of the frame terminator, favouring CRLFCRLF when earlier. */
+function nextBoundary(buffer: Buffer): { index: number; length: number } | null {
+  const lf = buffer.indexOf('\n\n');
+  const crlf = buffer.indexOf('\r\n\r\n');
   if (lf === -1 && crlf === -1) return null;
   if (crlf !== -1 && (lf === -1 || crlf < lf)) return { index: crlf, length: 4 };
   return { index: lf, length: 2 };
 }
 
-async function jsonSurface(
-  reply: FastifyReply,
-  surface: Surface,
-  requestId: string,
-  provider: ProviderRow,
-  upstream: UpstreamResponse,
-  attempts: number,
-  ttfbMs: number,
-): Promise<SurfaceOutcome> {
-  void surface;
-  const buffer = stripTopLevelXOpencode(Buffer.from(await upstream.response.arrayBuffer()));
-  const usage = mergeUsage(emptyUsage(), extractUsageFromJson(parseJson(buffer.toString('utf8'))));
-  const headers: Record<string, string> = {
-    'content-type': upstream.headers.get('content-type') ?? 'application/json',
-    'content-length': String(buffer.byteLength),
-    ...routerHeaders(provider, requestId, attempts),
-  };
-  try {
-    reply.hijack();
-    reply.raw.writeHead(upstream.status, headers);
-    reply.raw.end(buffer);
-  } catch (error) {
-    return {
-      status: upstream.status,
-      ok: false,
-      aborted: false,
-      ttfbMs,
-      usage,
-      errorCode: 'response_write_failed',
-      errorMessage: error instanceof Error ? error.message : String(error),
+/**
+ * Waits for the response socket to drain after `write()` returned false, racing
+ * the client-abort signal and the upstream timeout so a stalled client cannot
+ * pin a request forever (FIX-05).
+ */
+function waitForDrain(reply: FastifyReply, guard: RequestGuard, timeoutMs: number): Promise<'drain' | 'abort' | 'timeout'> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: 'drain' | 'abort' | 'timeout'): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
     };
-  }
-  return { status: upstream.status, ok: true, aborted: false, ttfbMs, usage, errorCode: null, errorMessage: null };
+    const onDrain = (): void => finish('drain');
+    const onAbort = (): void => finish('abort');
+    const timer = setTimeout(() => finish('timeout'), timeoutMs);
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      reply.raw.off('drain', onDrain);
+      guard.signal.removeEventListener('abort', onAbort);
+    };
+    reply.raw.once('drain', onDrain);
+    guard.signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
-async function streamSurface(
-  reply: FastifyReply,
-  surface: Surface,
-  requestId: string,
-  provider: ProviderRow,
-  upstream: UpstreamResponse,
-  attempts: number,
-  requestStartedAt: number,
-  guard: RequestGuard,
-): Promise<SurfaceOutcome> {
-  void surface;
+interface StreamContext {
+  reply: FastifyReply;
+  requestId: string;
+  provider: ProviderRow;
+  upstream: UpstreamResponse;
+  attempts: number;
+  requestStartedAt: number;
+  guard: RequestGuard;
+  /** Idle gap allowed between upstream chunks before the stream is aborted. */
+  idleMs: number;
+}
+
+async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
+  const { reply, requestId, provider, upstream, attempts, requestStartedAt, guard } = input;
   let usage = emptyUsage();
   let ttfbMs: number | null = null;
   let aborted = false;
+  let timedOut = false;
   let ok = true;
   let errorCode: string | null = null;
   let errorMessage: string | null = null;
@@ -380,10 +477,12 @@ async function streamSurface(
     });
     reply.raw.flushHeaders();
   } catch (error) {
+    disposeUpstream(upstream);
     return {
       status: upstream.status,
       ok: false,
       aborted: false,
+      timedOut: false,
       ttfbMs: null,
       usage,
       errorCode: 'response_write_failed',
@@ -398,49 +497,99 @@ async function streamSurface(
     } catch {
       /* already closed */
     }
-    return { status: upstream.status, ok: true, aborted: false, ttfbMs: null, usage, errorCode: null, errorMessage: null };
+    disposeUpstream(upstream);
+    return {
+      status: upstream.status,
+      ok: true,
+      aborted: false,
+      timedOut: false,
+      ttfbMs: null,
+      usage,
+      errorCode: null,
+      errorMessage: null,
+    };
   }
 
   const reader = body.getReader();
-  const decoder = new TextDecoder('utf-8');
   const sse = new SseParser();
-  let buffer = '';
+  let pending: Buffer = Buffer.alloc(0);
+  // The idle timer aborts the upstream when the provider stops sending bytes;
+  // upstreamFetch's own timer stays alive until dispose() as the total deadline.
+  let idleTimer: NodeJS.Timeout | null = null;
+  const armIdle = (): void => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => upstream.abort('idle timeout'), input.idleMs);
+  };
+  const clearIdle = (): void => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = null;
+  };
+
+  const onClientAbort = (): void => {
+    upstream.abort('client aborted');
+  };
+  guard.signal.addEventListener('abort', onClientAbort, { once: true });
 
   try {
+    if (guard.aborted) throw new Error('client aborted');
+    armIdle();
     while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      if (ttfbMs === null) ttfbMs = Date.now() - requestStartedAt;
+      armIdle();
       if (guard.aborted) {
         aborted = true;
         break;
       }
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      if (ttfbMs === null) ttfbMs = Date.now() - requestStartedAt;
-      buffer += decoder.decode(chunk.value, { stream: true });
-
-      let boundary = nextBoundary(buffer);
+      const value = chunk.value;
+      if (!value || value.byteLength === 0) continue;
+      const merged = pending.length === 0 ? Buffer.from(value) : Buffer.concat([pending, Buffer.from(value)]);
+      let boundary = nextBoundary(merged);
+      let offset = 0;
+      let writeFailed = false;
       while (boundary) {
-        const frame = buffer.slice(0, boundary.index);
-        const delimiter = buffer.slice(boundary.index, boundary.index + boundary.length);
-        buffer = buffer.slice(boundary.index + boundary.length);
-        for (const message of sse.push(`${frame}\n\n`)) {
+        const start = offset;
+        const end = offset + boundary.index;
+        const frame = merged.subarray(start, end);
+        const delimiter = merged.subarray(end, end + boundary.length);
+        for (const message of sse.push(`${frame.toString('utf8')}\n\n`)) {
           usage = mergeUsage(usage, extractUsageFromFrame(message.data));
         }
-        if (!writeRaw(reply, `${rewriteSseFrame(frame)}${delimiter}`)) {
+        if (!writeFrame(reply, frame, delimiter)) {
+          writeFailed = true;
+          break;
+        }
+        offset = end + boundary.length;
+        boundary = nextBoundary(merged.subarray(offset));
+      }
+      if (writeFailed || guard.aborted || reply.raw.destroyed) {
+        aborted = true;
+        break;
+      }
+      pending = offset >= merged.length ? Buffer.alloc(0) : merged.subarray(offset);
+      if (reply.raw.writableNeedDrain) {
+        const result = await waitForDrain(reply, guard, input.idleMs);
+        if (result !== 'drain') {
           aborted = true;
           break;
         }
-        boundary = nextBoundary(buffer);
       }
-      if (aborted) break;
     }
 
     if (!aborted) {
-      buffer += decoder.decode();
-      if (buffer.length > 0) {
-        for (const message of sse.push(`${buffer}\n\n`)) {
+      if (pending.length > 0) {
+        const text = pending.toString('utf8');
+        for (const message of sse.push(`${text}\n\n`)) {
           usage = mergeUsage(usage, extractUsageFromFrame(message.data));
         }
-        writeRaw(reply, rewriteSseFrame(buffer));
+        const rewritten = rewriteSseFrame(text);
+        const bytes = rewritten === text ? pending : Buffer.from(rewritten, 'utf8');
+        try {
+          reply.raw.write(bytes);
+        } catch {
+          /* peer already gone */
+        }
       }
       for (const message of sse.flush()) usage = mergeUsage(usage, extractUsageFromFrame(message.data));
       try {
@@ -452,6 +601,16 @@ async function streamSurface(
   } catch (error) {
     if (guard.aborted) {
       aborted = true;
+    } else if (isTimeoutReason(upstream.abortReason)) {
+      timedOut = true;
+      ok = false;
+      errorCode = 'upstream_timeout';
+      errorMessage = 'Upstream stream idle timeout.';
+      try {
+        reply.raw.end();
+      } catch {
+        /* already closed */
+      }
     } else {
       ok = false;
       errorCode = 'stream_error';
@@ -463,6 +622,8 @@ async function streamSurface(
       }
     }
   } finally {
+    clearIdle();
+    guard.signal.removeEventListener('abort', onClientAbort);
     if (aborted) {
       try {
         await reader.cancel();
@@ -475,6 +636,7 @@ async function streamSurface(
     } catch {
       /* ignore */
     }
+    disposeUpstream(upstream);
   }
 
   if (aborted) {
@@ -484,9 +646,10 @@ async function streamSurface(
   }
 
   return {
-    status: aborted ? 499 : upstream.status,
+    status: aborted ? 499 : timedOut ? 504 : upstream.status,
     ok,
     aborted,
+    timedOut,
     ttfbMs,
     usage,
     errorCode,
@@ -502,6 +665,78 @@ function parseJson(text: string): unknown {
   }
 }
 
+async function jsonSurface(
+  reply: FastifyReply,
+  surface: Surface,
+  requestId: string,
+  provider: ProviderRow,
+  upstream: UpstreamResponse,
+  attempts: number,
+  ttfbMs: number,
+): Promise<SurfaceOutcome> {
+  let buffer: Buffer;
+  try {
+    buffer = stripTopLevelXOpencode(Buffer.from(await upstream.response.arrayBuffer()));
+  } catch (error) {
+    // Nothing has been written to the client yet, so the caller can still return
+    // an error response; a timeout must not surface as the upstream's 2xx status.
+    const timedOut = isTimeoutReason(upstream.abortReason);
+    return {
+      status: timedOut ? 504 : upstream.status,
+      ok: false,
+      aborted: false,
+      timedOut,
+      ttfbMs,
+      usage: emptyUsage(),
+      errorCode: timedOut ? 'upstream_timeout' : 'upstream_body_failed',
+      errorMessage: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    disposeUpstream(upstream);
+  }
+  const usage = mergeUsage(emptyUsage(), extractUsageFromJson(parseJson(buffer.toString('utf8'))));
+  const headers: Record<string, string> = {
+    'content-type': upstream.headers.get('content-type') ?? 'application/json',
+    'content-length': String(buffer.byteLength),
+    ...routerHeaders(provider, requestId, attempts),
+  };
+  try {
+    reply.hijack();
+    reply.raw.writeHead(upstream.status, headers);
+    reply.raw.end(buffer);
+  } catch (error) {
+    return {
+      status: upstream.status,
+      ok: false,
+      aborted: false,
+      timedOut: false,
+      ttfbMs,
+      usage,
+      errorCode: 'response_write_failed',
+      errorMessage: error instanceof Error ? error.message : String(error),
+    };
+  }
+  return {
+    status: upstream.status,
+    ok: true,
+    aborted: false,
+    timedOut: false,
+    ttfbMs,
+    usage,
+    errorCode: null,
+    errorMessage: null,
+  };
+}
+
+/**
+ * `normalizeBody` returned a shallow copy; the raw bytes can only be reused when
+ * no logical change happened. The JSON round-trip is the documented comparison
+ * (FIX-09) and only decides *which* representation is sent, never rewrites it.
+ */
+function hasLogicalChange(original: Json, normalized: Json): boolean {
+  return JSON.stringify(normalized) !== JSON.stringify(original);
+}
+
 /* -------------------------------------------------------------------- handler */
 
 async function handleProxyRequest(
@@ -510,8 +745,9 @@ async function handleProxyRequest(
   reply: FastifyReply,
   route: ProxyRoute,
 ): Promise<void> {
-  const startedAt = Date.now();
-  const requestId = uuid();
+  const state = gatewayState(request);
+  const startedAt = state.startedAt;
+  const requestId = state.requestId;
   const surface = route.surface;
   const clientIp = request.ip ?? null;
   const userAgentHeader = request.headers['user-agent'];
@@ -519,7 +755,7 @@ async function handleProxyRequest(
 
   incActiveRequests();
 
-  let key: ApiKeyRow | null = null;
+  const key: ApiKeyRow | null = state.key;
   let modelId: string | null = null;
   let stream = false;
   let provider: ProviderRow | null = null;
@@ -533,16 +769,6 @@ async function handleProxyRequest(
   let logErrorMessage: string | null = null;
 
   try {
-    key = authenticate(ctx, request.headers);
-    ctx.events.emitRequestStart({
-      id: requestId,
-      ts: startedAt,
-      surface,
-      model: null,
-      stream: false,
-      keyName: key.name,
-    });
-
     const body = readBody(request);
     const requestedModel = body.model;
     if (typeof requestedModel !== 'string' || requestedModel.trim().length === 0) {
@@ -581,20 +807,26 @@ async function handleProxyRequest(
     }
 
     const normalized = normalizeBody(surface, body, model, { countTokens: route.countTokens === true });
-    const upstreamBody = normalized.body;
+    const normalizedBody = normalized.body;
+    const rawBody = state.rawBody;
+    // Forward the client bytes verbatim whenever normalization changed nothing.
+    const upstreamBody = rawBody !== null && !hasLogicalChange(body, normalizedBody) ? null : normalizedBody;
 
     const cooldownMs = Math.max(0, ctx.repo.getInt('provider_cooldown_ms', 60_000));
     const maxRetries = Math.max(1, ctx.repo.getInt('max_retries', 3));
     const timeoutMs = Math.max(1_000, ctx.repo.getInt('request_timeout_ms', 600_000));
     const upstreamUserAgent = ctx.repo.getSetting('upstream_user_agent') ?? 'opencode-router/1.0';
+    const strategy = parseRotationStrategy(ctx.repo.getSetting('rotation_strategy'));
+    const requestHeaders = forwardHeaders(request.headers, { acceptJson: !stream || route.countTokens === true });
 
     guard = createRequestGuard(request, reply);
-    const rotation = orderProviders(providers, Date.now());
+    const rotation = orderProviders(providers, Date.now(), strategy);
     const ordered = rotation.candidates;
     let lastStatus: number | null = null;
     let lastError: ApiError | null = null;
     let fatalError: ApiError | null = null;
     let everyFailureRateLimited = true;
+    let everyFailureTimeout = true;
     let attemptNo = 0;
     let aborted = false;
 
@@ -606,38 +838,32 @@ async function handleProxyRequest(
       }
       const fresh = ctx.repo.getProvider(candidate.id);
       if (!fresh || !fresh.enabled) continue;
-      // Re-check the cooldown at attempt time; when every candidate is cooling
-      // down the request is a best-effort fallback and we try anyway.
+      // Cooldown-skipped providers are not upstream calls: no attempt row, and no
+      // increment of the attempts counter (FIX-17 keeps the header/timeline honest).
       if (!rotation.cooldownFallback && fresh.cooldownUntil !== null && fresh.cooldownUntil > Date.now()) {
-        attemptNo += 1;
-        ctx.repo.insertAttempt(
-          newAttempt({
-            requestId,
-            providerId: fresh.id,
-            providerName: fresh.name,
-            attempt: attemptNo,
-            status: null,
-            ok: false,
-            errorCode: 'provider_cooldown',
-            errorMessage: 'Provider is cooling down; attempt skipped.',
-            latencyMs: null,
-          }),
-        );
         continue;
       }
 
       attempts += 1;
       attemptNo += 1;
-      const attempt = await runAttempt(ctx, fresh, route, upstreamBody, {
+      const attempt = await runAttempt(ctx, fresh, route, {
         requestId,
         attempt: attemptNo,
         timeoutMs,
         cooldownMs,
         userAgent: upstreamUserAgent,
         signal: guard.signal,
+        headers: requestHeaders,
+        rawBody: upstreamBody === null ? rawBody : null,
+        body: normalizedBody,
+        stream,
       });
 
       if (attempt.kind === 'abort') {
+        if (attempt.timedOut) {
+          // A timeout before any headers reached the client becomes a 504.
+          throw attempt.error ?? new ApiError('timeout_error', 'Upstream provider timed out.', { code: 'upstream_timeout' });
+        }
         aborted = true;
         break;
       }
@@ -645,7 +871,16 @@ async function handleProxyRequest(
       if (attempt.kind === 'ok') {
         provider = fresh;
         const outcome = stream
-          ? await streamSurface(reply, surface, requestId, fresh, attempt.response, attempts, startedAt, guard)
+          ? await streamSurface({
+              reply,
+              requestId,
+              provider: fresh,
+              upstream: attempt.response,
+              attempts,
+              requestStartedAt: startedAt,
+              guard,
+              idleMs: timeoutMs,
+            })
           : await jsonSurface(reply, surface, requestId, fresh, attempt.response, attempts, attempt.latencyMs);
         usage = outcome.usage;
         ttfbMs = outcome.ttfbMs;
@@ -654,14 +889,29 @@ async function handleProxyRequest(
         logErrorCode = outcome.errorCode;
         logErrorMessage = outcome.errorMessage;
         if (outcome.aborted) aborted = true;
+        if (!outcome.ok && !outcome.aborted && !reply.raw.headersSent && !reply.raw.writableEnded) {
+          // A failure detected before any bytes were written still owes the client
+          // a surface-shaped error (a response body that timed out mid-read).
+          throw new ApiError(
+            outcome.timedOut ? 'timeout_error' : 'api_error',
+            outcome.errorMessage ?? 'The upstream response could not be forwarded.',
+            { status: outcome.status, code: outcome.errorCode ?? undefined },
+          );
+        }
         break;
       }
 
       lastStatus = attempt.status;
       lastError = attempt.error;
       if (attempt.status !== 429) everyFailureRateLimited = false;
+      // Only a real deadline abort makes the whole request a timeout: a refused
+      // connection (or any other network error) is still `all_providers_failed`.
+      if (attempt.status !== null || !isTimeoutFailure(attempt.error)) everyFailureTimeout = false;
       if (attempt.kind === 'fatal') {
         fatalError = attempt.error;
+        // Attribute the log row and `x-opencode-router-provider` to the provider
+        // that actually answered, even though the error is re-thrown (FIX-18).
+        provider = fresh;
         break;
       }
     }
@@ -680,14 +930,28 @@ async function handleProxyRequest(
           code: 'all_providers_rate_limited',
           status: 429,
         });
+      } else if (attempts > 0 && everyFailureTimeout) {
+        // Every provider failed on a network/timeout path: the deadline, not the
+        // provider, is what the client hit (FIX-04).
+        throw new ApiError('timeout_error', lastError?.message ?? 'Every provider timed out.', {
+          status: 504,
+          code: 'upstream_timeout',
+        });
       } else {
-        const status = lastStatus ?? 502;
+        // A 3xx from upstream is never replayed to the client as a redirect
+        // (FIX-08), so only real error statuses are forwarded.
+        const status = lastStatus !== null && lastStatus >= 400 ? lastStatus : (lastError?.status ?? 502);
         throw new ApiError(
           lastError?.type ?? 'api_error',
           lastError?.message ?? 'No provider could serve the request; every provider is cooling down.',
           { status, code: 'all_providers_failed' },
         );
       }
+    }
+    if (fatalError) {
+      // The provider is already attributed (FIX-18) but the client error must
+      // still be re-thrown instead of leaving the reply empty.
+      throw fatalError;
     }
   } catch (error) {
     if (guard?.aborted) {
@@ -704,18 +968,24 @@ async function handleProxyRequest(
       logOk = false;
       logErrorCode = apiError.code ?? apiError.type;
       logErrorMessage = apiError.message;
+      // A fatal upstream error still answered by a provider: keep the router
+      // attribution headers truthful (FIX-18) alongside the error body.
+      if (provider !== null && !reply.raw.headersSent && !reply.raw.writableEnded) {
+        for (const [name, value] of Object.entries(routerHeaders(provider, requestId, attempts))) {
+          reply.header(name, value);
+        }
+      }
       sendApiError(reply, surface, apiError, requestId);
     }
   } finally {
     guard?.dispose();
     decActiveRequests();
-    const log: RequestLogRow = {
-      id: requestId,
-      ts: startedAt,
-      keyId: key?.id ?? null,
-      keyName: key?.name ?? null,
-      providerId: provider?.id ?? null,
-      providerName: provider?.name ?? null,
+    state.logged = true;
+    recordRequestLog(ctx, {
+      requestId,
+      startedAt,
+      key,
+      provider,
       model: modelId,
       surface,
       stream,
@@ -723,22 +993,19 @@ async function handleProxyRequest(
       ok: logOk,
       errorCode: logErrorCode,
       errorMessage: logErrorMessage,
-      latencyMs: Date.now() - startedAt,
       ttfbMs,
-      inputTokens: usage.inputTokens,
-      outputTokens: usage.outputTokens,
-      totalTokens: usage.totalTokens,
-      reasoningTokens: usage.reasoningTokens,
-      cachedTokens: usage.cachedTokens,
+      usage,
       attempts,
       clientIp,
       userAgent: clientUserAgent,
-    };
-    try {
-      ctx.repo.insertLog(log);
-    } catch (error) {
-      ctx.logger.warn({ err: error, requestId }, 'failed to insert gateway request log');
-    }
-    ctx.events.emitRequestEnd({ log });
+    });
+  }
+}
+
+export function registerProxyRoutes(app: FastifyInstance, ctx: AppContext): void {
+  for (const route of PROXY_ROUTES) {
+    app.post(route.url, async (request: FastifyRequest, reply: FastifyReply) => {
+      await handleProxyRequest(ctx, request, reply, route);
+    });
   }
 }

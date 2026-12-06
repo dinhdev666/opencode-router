@@ -13,6 +13,7 @@ import type {
   ModelRow,
   Provider,
   ProviderInput,
+  RotateSecretResponse,
   SessionResponse,
   SettingsResponse,
   SettingsValues,
@@ -164,8 +165,12 @@ export const api = {
     test(id: string): Promise<TestResult> {
       return request<TestResult>(`/providers/${encodeURIComponent(id)}/test`, { method: 'POST' });
     },
-    testDraft(baseUrl: string, apiKey: string): Promise<TestResult> {
-      return request<TestResult>('/providers/test', { method: 'POST', body: { baseUrl, apiKey } });
+    /**
+     * Probes a draft endpoint. With `id` and no `apiKey` the server reuses the
+     * stored key, so edit mode can test an unsaved base URL.
+     */
+    testDraft(input: { baseUrl: string; apiKey?: string; id?: string }): Promise<TestResult> {
+      return request<TestResult>('/providers/test', { method: 'POST', body: input });
     },
     syncModels(id: string): Promise<SyncResult> {
       return request<SyncResult>(`/providers/${encodeURIComponent(id)}/sync-models`, { method: 'POST' });
@@ -269,8 +274,12 @@ export const api = {
     revokeSessions(): Promise<{ ok: true; revoked: number }> {
       return request<{ ok: true; revoked: number }>('/settings/sessions', { method: 'DELETE' });
     },
-    rotateSecret(): Promise<{ ok: true; secret: string }> {
-      return request<{ ok: true; secret: string }>('/settings/rotate-secret', { method: 'POST' });
+    /** Revokes one session; the current session is rejected by the server (400 cannot_revoke_current). */
+    revokeSession(id: string): Promise<{ ok: true }> {
+      return request<{ ok: true }>(`/settings/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+    rotateSecret(): Promise<RotateSecretResponse> {
+      return request<RotateSecretResponse>('/settings/rotate-secret', { method: 'POST' });
     },
     audit(limit = 100, signal?: AbortSignal): Promise<{ items: AuditItem[] }> {
       return request<{ items: AuditItem[] }>('/audit', { query: { limit }, signal });
