@@ -6,6 +6,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { getActiveRequests } from '../core/context.js';
 import type { StatsOverview } from '../db/repos.js';
+import type { SessionRow } from '../types.js';
 import { formatSseJson } from '../util/sse.js';
 import {
   ADMIN_VERSION,
@@ -47,6 +48,43 @@ export function clearStatsCache(): void {
 
 /** How long to wait for a `drain` before treating the SSE client as stuck. */
 const DRAIN_TIMEOUT_MS = 15_000;
+/** AD-10: concurrent `/events` streams one process serves before answering 503. */
+export const MAX_EVENTS_STREAMS = 32;
+/** AD-10: heartbeat cadence; also the session revalidation cadence. */
+export const EVENTS_HEARTBEAT_MS = 5_000;
+
+let openEventStreams = 0;
+
+/** Test/ops helper: forget the concurrent-stream counter. */
+export function resetEventStreams(): void {
+  openEventStreams = 0;
+}
+
+export function activeEventStreamCount(): number {
+  return openEventStreams;
+}
+
+/** AD-10: reserve one of the bounded SSE slots; false means the cap is reached. */
+export function acquireEventStream(): boolean {
+  if (openEventStreams >= MAX_EVENTS_STREAMS) return false;
+  openEventStreams += 1;
+  return true;
+}
+
+export function releaseEventStream(): void {
+  openEventStreams = Math.max(0, openEventStreams - 1);
+}
+
+/**
+ * AD-10: a stream is authorized at connect time only, so a revoked session or a
+ * `rotate-secret` (which deletes every session) used to keep streaming. Re-check
+ * the row + expiry on every heartbeat.
+ */
+export function eventStreamAuthorized(ctx: AppContext, session: SessionRow | null | undefined): boolean {
+  if (!session) return false;
+  if (session.expiresAt <= Date.now()) return false;
+  return ctx.repo.getSession(session.id) !== null;
+}
 /** Per-client cap on frames buffered while `drain` is pending. */
 const EVENTS_QUEUE_LIMIT = 256;
 
@@ -181,8 +219,17 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
   });
 
   scope.get('/events', async (request, reply) => {
+    // AD-10: bound the number of concurrent streams before hijacking the reply.
+    if (!acquireEventStream()) {
+      await reply.status(503).send({
+        error: { message: `Too many concurrent event streams (max ${MAX_EVENTS_STREAMS})`, code: 'too_many_streams' },
+      });
+      return;
+    }
+
     reply.hijack();
     const raw = reply.raw;
+    const session = request.adminSession ?? null;
     raw.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -199,7 +246,9 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
     let drainTimer: ReturnType<typeof setTimeout> | null = null;
     let failures = 0;
     let closed = false;
-    let cleanup: () => void;
+    // Declared before the first `send()`: a throwing `raw.write` calls `cleanup`,
+    // and a `const`/unassigned binding there used to be a TDZ TypeError.
+    let cleanup: () => void = () => {};
 
     const flushQueue = (): void => {
       draining = false;
@@ -261,7 +310,13 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
     const offStart = ctx.events.onRequestStart((event) => send('request:start', event));
     const offEnd = ctx.events.onRequestEnd((event) => send('request:end', event));
     const offProvider = ctx.events.onProvider((event) => send('provider:update', event));
-    const heartbeat = setInterval(() => send('stats', statsHeartbeat(ctx)), 5_000);
+    const heartbeat = setInterval(() => {
+      if (!eventStreamAuthorized(ctx, session)) {
+        cleanup();
+        return;
+      }
+      send('stats', statsHeartbeat(ctx));
+    }, EVENTS_HEARTBEAT_MS);
     heartbeat.unref();
 
     cleanup = (): void => {
@@ -273,6 +328,7 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
       offStart();
       offEnd();
       offProvider();
+      releaseEventStream();
       try {
         raw.end();
       } catch {

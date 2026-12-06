@@ -243,7 +243,9 @@ export function assertPublicProviderUrl(rawUrl: string, allowPrivate: boolean): 
     return;
   }
   if (allowPrivate) return;
-  const normalized = host.toLowerCase();
+  // AD-01: `new URL('http://localhost./').hostname` keeps the trailing dot, which
+  // defeated every literal check (`localhost.`, `127.0.0.1.`, `10.0.0.5.`).
+  const normalized = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (PRIVATE_HOSTS.has(normalized) || normalized.endsWith('.localhost') || isBlockedAddress(normalized)) {
     fail(
       400,
@@ -253,8 +255,19 @@ export function assertPublicProviderUrl(rawUrl: string, allowPrivate: boolean): 
   }
 }
 
+/**
+ * GW-10: control characters (CR/LF especially) in a header-bound value make Node
+ * throw `ERR_INVALID_CHAR` at write time, turning every proxied request into a 5xx.
+ */
+export function assertNoControlChars(value: string, field: string): void {
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
+    fail(400, 'invalid_request', `${field} must not contain control characters`);
+  }
+}
+
 export function httpBaseUrl(value: unknown): string {
   const url = requireString(value, 'baseUrl');
+  assertNoControlChars(url, 'baseUrl');
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -266,14 +279,23 @@ export function httpBaseUrl(value: unknown): string {
     fail(400, 'invalid_request', 'baseUrl must start with http:// or https://');
   }
   if (!parsed.hostname) fail(400, 'invalid_request', 'baseUrl must include a host');
+  // GW-12: credentials in the URL would be echoed back in upstream error messages.
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    fail(400, 'invalid_request', 'baseUrl must not contain credentials');
+  }
   return url.replace(/\/+$/, '');
 }
 
-/** Never expose the stored provider key: prefix + suffix only. */
+/**
+ * AD-08: never expose the stored provider key. Short keys are fully masked and
+ * long keys reveal at most 4 characters in total (`sk-123456` used to leak 8 of 9).
+ */
+export const MASKED_KEY_MIN_LENGTH = 12;
+
 export function maskApiKey(key: string | null | undefined): string {
   if (!key) return '';
-  if (key.length <= 8) return '****';
-  return `${key.slice(0, 4)}...${key.slice(-4)}`;
+  if (key.length < MASKED_KEY_MIN_LENGTH) return '****';
+  return `${key.slice(0, 2)}...${key.slice(-2)}`;
 }
 
 export function capabilitiesFrom(value: unknown): ModelCapabilities | undefined {
@@ -327,9 +349,28 @@ export function sanitizeSettings(settings: Record<string, string>): {
   return { settings: { ...rest, passwordSet }, passwordSet };
 }
 
-export function audit(ctx: AppContext, action: string, target: string | null = null, detail: string | null = null): void {
+/**
+ * FEAT-05: the audit trail must say *who* acted. The session id goes into the
+ * actor column and the client IP is appended to the detail; both stay absent
+ * (actor `dashboard`) for callers without a request.
+ */
+export function auditActor(request: FastifyRequest | null | undefined): string {
+  const sessionId = request?.adminSession?.id;
+  if (sessionId) return `session:${sessionId}`;
+  return 'dashboard';
+}
+
+export function audit(
+  ctx: AppContext,
+  action: string,
+  target: string | null = null,
+  detail: string | null = null,
+  request?: FastifyRequest | null,
+): void {
+  const ip = request ? clientIp(request) : null;
+  const withIp = ip ? (detail ? `${detail} ip=${ip}` : `ip=${ip}`) : detail;
   try {
-    ctx.repo.audit('dashboard', action, target, detail);
+    ctx.repo.audit(auditActor(request), action, target, withIp);
   } catch (error) {
     ctx.logger?.warn?.({ err: error, action }, 'failed to write audit entry');
   }
@@ -357,7 +398,8 @@ export interface HealthSnapshot {
 }
 
 export function activeKeyCount(ctx: AppContext): number {
-  return ctx.repo.listApiKeys().filter((key) => key.enabled && key.revokedAt === null).length;
+  // OPT-04: COUNT in SQLite instead of materializing every key row.
+  return ctx.repo.countActiveApiKeys();
 }
 
 export function buildHealth(ctx: AppContext): HealthSnapshot {

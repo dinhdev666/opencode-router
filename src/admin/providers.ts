@@ -10,6 +10,7 @@ import {
   asBool,
   asInt,
   asString,
+  assertNoControlChars,
   assertPublicProviderUrl,
   audit,
   fail,
@@ -60,6 +61,15 @@ export function providerView(provider: ProviderRow): ProviderView {
   };
 }
 
+/** Origin of a provider base URL, or null when it does not parse. */
+function originOf(baseUrl: string): string | null {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
 function priorityFrom(value: unknown): number {
   const parsed = asInt(value);
   if (parsed === null) fail(400, 'invalid_request', 'priority must be an integer');
@@ -92,6 +102,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
   scope.post('/providers', async (request) => {
     const body = jsonBody(request);
     const name = requireString(body.name, 'name');
+    assertNoControlChars(name, 'name');
     const baseUrl = httpBaseUrl(body.baseUrl);
     assertPublicProviderUrl(baseUrl, ctx.config.providerAllowPrivateHosts);
     const apiKey = asString(body.apiKey);
@@ -100,11 +111,12 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     if (enabled === null) fail(400, 'invalid_request', 'enabled must be true or false');
     const priority = body.priority === undefined ? 100 : priorityFrom(body.priority);
     const id = asString(body.id) ?? undefined;
+    if (id) assertNoControlChars(id, 'id');
     if (id && ctx.repo.getProvider(id)) {
       throw new HttpError(409, 'provider_exists', `Provider "${id}" already exists`);
     }
     const provider = ctx.repo.createProvider({ id, name, baseUrl, apiKey, enabled, priority });
-    audit(ctx, 'provider.create', provider.id, `${provider.name} ${provider.baseUrl}`);
+    audit(ctx, 'provider.create', provider.id, `${provider.name} ${provider.baseUrl}`, request);
     return { provider: providerView(provider) };
   });
 
@@ -117,6 +129,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
 
     if (body.name !== undefined) {
       patch.name = requireString(body.name, 'name');
+      assertNoControlChars(patch.name, 'name');
       changed.push('name');
     }
     if (body.baseUrl !== undefined) {
@@ -141,18 +154,25 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
       changed.push('priority');
     }
     if (changed.length === 0) fail(400, 'invalid_request', 'No supported fields to update');
+    // AD-07: a replaced URL/key or a re-enabled provider must not stay skipped by
+    // rotation because of a cooldown recorded against the old configuration.
+    if (changed.some((field) => field === 'baseUrl' || field === 'apiKey' || field === 'enabled')) {
+      patch.status = 'unknown';
+      patch.cooldownUntil = null;
+    }
     const updated = ctx.repo.updateProvider(id, patch);
     if (!updated) throw new HttpError(404, 'provider_not_found', `Provider "${id}" not found`);
-    audit(ctx, 'provider.update', id, `fields=${changed.join(',')} previous=${current.name}`);
+    audit(ctx, 'provider.update', id, `fields=${changed.join(',')} previous=${current.name}`, request);
     return { provider: providerView(updated) };
   });
 
   scope.delete('/providers/:id', async (request) => {
     const id = (request.params as { id: string }).id;
     const current = loadProvider(ctx, id);
-    ctx.repo.deleteProvider(id);
-    audit(ctx, 'provider.delete', id, current.name);
-    return { ok: true };
+    // AD-02: the provider's synced models go with it (no FK constraints exist).
+    const { modelsRemoved } = ctx.repo.deleteProviderWithModels(id);
+    audit(ctx, 'provider.delete', id, `${current.name} modelsRemoved=${modelsRemoved}`, request);
+    return { ok: true, modelsRemoved };
   });
 
   // Test before save — no persisted state required. `id` lets the dashboard probe
@@ -167,6 +187,16 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
       if (!id) fail(400, 'invalid_request', 'apiKey is required');
       const stored = ctx.repo.getProvider(id);
       if (!stored) throw new HttpError(404, 'provider_not_found', `Provider "${id}" not found`);
+      // AD-04: reusing the stored key is only safe for the origin it was saved for;
+      // otherwise this endpoint would exfiltrate a provider credential to any host.
+      const draftOrigin = originOf(baseUrl);
+      if (draftOrigin === null || draftOrigin !== originOf(stored.baseUrl)) {
+        fail(
+          400,
+          'api_key_required',
+          'apiKey is required when the baseUrl origin differs from the stored provider',
+        );
+      }
       apiKey = asString(stored.apiKey);
       if (!apiKey) fail(400, 'invalid_request', 'apiKey is required');
     }
@@ -198,6 +228,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
       probe.ok
         ? `ok models=${probe.models.length} latencyMs=${probe.latencyMs}`
         : `failed status=${probe.status} error=${probe.error ?? ''}`,
+      request,
     );
     return {
       ok: probe.ok,
@@ -215,15 +246,13 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     try {
       result = await syncProviderModels(ctx, provider);
     } catch (error) {
+      // The SSRF guard fails with a 400; only upstream failures become a 502.
+      if (error instanceof HttpError) throw error;
       ctx.logger?.warn?.(
         { providerId: provider.id, detail: error instanceof Error ? error.message : String(error) },
         'provider model sync failed',
       );
-      throw new HttpError(
-        502,
-        'sync_failed',
-        syncFailureMessage(provider.name),
-      );
+      throw new HttpError(502, 'sync_failed', syncFailureMessage(provider.name));
     }
     ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
     ctx.events.emitProvider({
@@ -238,6 +267,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
       'provider.sync',
       provider.id,
       `added=${result.added} updated=${result.updated} removed=${result.removed} total=${result.total}`,
+      request,
     );
     return result;
   });

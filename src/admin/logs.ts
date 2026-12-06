@@ -71,7 +71,7 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     const { rows, total } = ctx.repo.listLogs(query);
     const truncated = total > rows.length;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    audit(ctx, 'log.export', null, `format=${format} rows=${rows.length} total=${total}`);
+    audit(ctx, 'log.export', null, `format=${format} rows=${rows.length} total=${total}`, request);
     if (truncated) reply.header('x-export-truncated', 'true');
     if (format === 'csv') {
       reply
@@ -94,9 +94,9 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     return { log: row, attempts: ctx.repo.listAttempts(id) };
   });
 
-  scope.delete('/logs', async () => {
+  scope.delete('/logs', async (request) => {
     const removed = ctx.repo.clearLogs();
-    audit(ctx, 'log.clear', null, `removed=${removed}`);
+    audit(ctx, 'log.clear', null, `removed=${removed}`, request);
     return { ok: true, removed };
   });
 
@@ -108,7 +108,7 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     }
     const cutoff = Date.now() - parsed * 24 * 60 * 60 * 1000;
     const removed = ctx.repo.deleteLogsBefore(cutoff);
-    audit(ctx, 'log.prune', null, `days=${parsed} removed=${removed}`);
+    audit(ctx, 'log.prune', null, `days=${parsed} removed=${removed}`, request);
     return { removed };
   });
 }

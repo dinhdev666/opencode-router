@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { AppContext } from './core/context.js';
 import { ApiError } from './util/errors.js';
@@ -42,6 +42,11 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     wildcard: false,
     decorateReply: true,
     index: false,
+    // The dashboard shell is gated server-side for every path that serves it, so
+    // `/index.html` must never be answered by the static handler (which has no
+    // session check). Unknown shell paths fall through to the gated not-found
+    // handler; `sendSpa` below reads the file after the gate instead.
+    allowedPath: (pathname: string): boolean => pathname !== '/index.html' && pathname !== '/',
   });
 
   app.get('/health', async () => ({
@@ -59,9 +64,23 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   await registerAdminRoutes(app, ctx);
 
   const indexHtml = join(webDist, 'index.html');
+  // Shell content cache: read once, re-read only when the build changes on disk.
+  let shellCache: { mtimeMs: number; html: string } | null = null;
+  const readShell = (): string | null => {
+    try {
+      const { mtimeMs } = statSync(indexHtml);
+      if (!shellCache || shellCache.mtimeMs !== mtimeMs) {
+        shellCache = { mtimeMs, html: readFileSync(indexHtml, 'utf8') };
+      }
+      return shellCache.html;
+    } catch {
+      return null;
+    }
+  };
   const sendSpa = async (_request: unknown, reply: import('fastify').FastifyReply): Promise<void> => {
-    if (existsSync(indexHtml)) {
-      await reply.sendFile('index.html');
+    const html = existsSync(indexHtml) ? readShell() : null;
+    if (html !== null) {
+      await reply.status(200).type('text/html; charset=utf-8').send(html);
       return;
     }
     await reply

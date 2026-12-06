@@ -58,11 +58,26 @@ export function parseSessionCookie(value: string | undefined | null): SessionCoo
   return { sid, expiresAt, signature };
 }
 
+/**
+ * AD-09: `x-forwarded-proto` is attacker controlled unless `TRUST_PROXY` says a
+ * proxy sits in front (and strips/sets it). Without that opt-in the header must
+ * not influence the `Secure` cookie attribute.
+ */
+export function trustProxyEnabled(ctx?: AppContext): boolean {
+  const trust = ctx?.config.trustProxy;
+  if (trust === true) return true;
+  if (typeof trust === 'string') return trust.trim().length > 0;
+  if (Array.isArray(trust)) return trust.length > 0;
+  return false;
+}
+
 export function isSecureRequest(request: FastifyRequest, ctx?: AppContext): boolean {
   if (request.protocol === 'https') return true;
-  const forwarded = request.headers['x-forwarded-proto'];
-  const value = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-  if (typeof value === 'string' && value.split(',')[0]?.trim().toLowerCase() === 'https') return true;
+  if (trustProxyEnabled(ctx)) {
+    const forwarded = request.headers['x-forwarded-proto'];
+    const value = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+    if (typeof value === 'string' && value.split(',')[0]?.trim().toLowerCase() === 'https') return true;
+  }
   // A deployment that advertises an https PUBLIC_URL is served over TLS even when
   // the socket is plain http (TLS terminated in front), so never drop `Secure`.
   return ctx?.config.publicUrl?.startsWith('https://') ?? false;
