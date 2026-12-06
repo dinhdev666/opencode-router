@@ -49,11 +49,26 @@ interface Control {
   failAfter: number | null;
   alwaysStatus: number | null;
   delayMs: number;
+  /** When set, every request gets 429 + `retry-after: <seconds>` (FEAT-01 e2e). */
+  retryAfterSeconds: number | null;
+  /** Delay between SSE frames in the chat stream (client-abort / slow-consumer e2e). */
+  frameDelayMs: number;
+  /** Prefix the chat stream with raw bytes: a UTF-8 BOM + a comment line holding a lone 0x80. */
+  fidelityFrames: boolean;
   served: number;
   total: number;
 }
 
-const control: Control = { failAfter: null, alwaysStatus: null, delayMs: 0, served: 0, total: 0 };
+const control: Control = {
+  failAfter: null,
+  alwaysStatus: null,
+  delayMs: 0,
+  retryAfterSeconds: null,
+  frameDelayMs: 0,
+  fidelityFrames: false,
+  served: 0,
+  total: 0,
+};
 const authFailures: string[] = [];
 
 function json(res: ServerResponse, status: number, payload: unknown): void {
@@ -175,6 +190,18 @@ function reasoningRequested(body: Record<string, unknown>, surface: 'chat' | 're
 
 async function gate(res: ServerResponse): Promise<boolean> {
   control.total += 1;
+  if (control.retryAfterSeconds !== null) {
+    const body = JSON.stringify({
+      error: { message: `mock retry-after ${control.retryAfterSeconds}s`, type: 'rate_limit_error', code: 'provider.free-limit' },
+    });
+    res.writeHead(429, {
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body),
+      'retry-after': String(control.retryAfterSeconds),
+    });
+    res.end(body);
+    return false;
+  }
   if (control.alwaysStatus !== null) {
     json(res, control.alwaysStatus, {
       error: { message: `mock forced status ${control.alwaysStatus}`, type: 'rate_limit_error', code: 'provider.free-limit' },
@@ -257,6 +284,13 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
 
   if (stream) {
     sseStart(res);
+    if (control.fidelityFrames) {
+      // Raw byte-fidelity prefix (FIX-03 e2e): a leading UTF-8 BOM, then an SSE
+      // comment line containing a lone 0x80 byte, which is invalid UTF-8. The
+      // gateway must forward these bytes verbatim instead of re-encoding them.
+      res.write(Buffer.from([0xef, 0xbb, 0xbf]));
+      res.write(Buffer.from([0x3a, 0x20, 0x80, 0x0a, 0x0a]));
+    }
     sse(res, null, {
       id: 'chatcmpl-mock',
       object: 'chat.completion.chunk',
@@ -265,6 +299,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
       choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
     });
     if (reasoning) {
+      if (control.frameDelayMs > 0) await sleep(control.frameDelayMs);
       sse(res, null, {
         id: 'chatcmpl-mock',
         object: 'chat.completion.chunk',
@@ -274,6 +309,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
       });
     }
     for (const word of reply.split(' ')) {
+      if (control.frameDelayMs > 0) await sleep(control.frameDelayMs);
       sse(res, null, {
         id: 'chatcmpl-mock',
         object: 'chat.completion.chunk',
@@ -527,10 +563,16 @@ const server = createServer(async (req, res) => {
         control.failAfter = null;
         control.alwaysStatus = null;
         control.delayMs = 0;
+        control.retryAfterSeconds = null;
+        control.frameDelayMs = 0;
+        control.fidelityFrames = false;
       }
       if (body.failAfter !== undefined) control.failAfter = body.failAfter;
       if (body.alwaysStatus !== undefined) control.alwaysStatus = body.alwaysStatus;
       if (body.delayMs !== undefined) control.delayMs = body.delayMs;
+      if (body.retryAfterSeconds !== undefined) control.retryAfterSeconds = body.retryAfterSeconds;
+      if (body.frameDelayMs !== undefined) control.frameDelayMs = body.frameDelayMs;
+      if (body.fidelityFrames !== undefined) control.fidelityFrames = body.fidelityFrames;
       json(res, 200, { ...control, authFailures: authFailures.slice(-5) });
       return;
     }

@@ -1,19 +1,14 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { AppContext } from '../core/context.js';
 import type { Surface } from '../types.js';
 import { ApiError } from '../util/errors.js';
+import { recordRequestLog } from './logging.js';
 
 /** Maps a `/v1/*` URL onto the compatible surface used for error shapes. */
 export function surfaceForUrl(url: string): Surface {
   if (url.startsWith('/v1/messages')) return 'messages';
   if (url.startsWith('/v1/responses')) return 'responses';
   return 'chat';
-}
-
-/** Coerces anything thrown into an ApiError without losing the upstream status. */
-export function toApiError(error: unknown, fallbackStatus = 502): ApiError {
-  if (error instanceof ApiError) return error;
-  const message = error instanceof Error ? error.message : String(error);
-  return new ApiError('api_error', message, { status: fallbackStatus });
 }
 
 /**
@@ -27,28 +22,52 @@ export function sendApiError(reply: FastifyReply, surface: Surface, error: ApiEr
 }
 
 /**
- * Installs a Fastify error handler that renders `/v1/*` failures in the shape of
- * the matching surface (invalid JSON, body limit, 404s, ...). Non-`/v1` URLs are
- * delegated to the previously installed handler so other layers keep theirs.
+ * Installs the error handler of the encapsulated gateway scope, so `/v1/*`
+ * failures are rendered in the shape of the matching surface (invalid JSON,
+ * body limit, validation, unexpected 500s) without overriding the root handler
+ * (FIX-02 removes the FSTWRN004 warning this way).
  */
-export function installGatewayErrorHandler(app: FastifyInstance): void {
-  const previous = app.errorHandler;
-  app.setErrorHandler((error: unknown, request: FastifyRequest, reply: FastifyReply) => {
-    if (!request.url.startsWith('/v1/')) {
-      return previous.call(app, error, request, reply);
-    }
+export function installGatewayErrorHandler(scope: FastifyInstance, ctx: AppContext): void {
+  scope.setErrorHandler((error: Error, request: FastifyRequest, reply: FastifyReply) => {
     const surface = surfaceForUrl(request.url);
-    const status =
-      error instanceof ApiError ? error.status : ((error as { statusCode?: number }).statusCode ?? 500);
+    const errorStatus = (error as FastifyError).statusCode;
+    const status = error instanceof ApiError ? error.status : typeof errorStatus === 'number' ? errorStatus : 500;
     const apiError =
       error instanceof ApiError
         ? error
         : new ApiError(
             status >= 500 ? 'api_error' : 'invalid_request_error',
-            error instanceof Error ? error.message : String(error),
-            { status },
+            status >= 500 ? 'Internal server error.' : error.message,
+            {
+              status,
+              code: status >= 500 ? 'internal_error' : ((error as FastifyError).code ?? 'invalid_request'),
+            },
           );
-    if (status >= 500) app.log.error({ err: error, url: request.url }, 'gateway request failed');
+    if (status >= 500) scope.log.error({ err: error, url: request.url }, 'gateway request failed');
+    if (reply.raw.headersSent || reply.raw.writableEnded) return;
+    const state = request.gateway;
+    // Framework failures (invalid JSON, body limit, validation) never reach a
+    // route handler, so the single request_logs row is written here instead.
+    if (state && !state.logged) {
+      state.logged = true;
+      recordRequestLog(ctx, {
+        requestId: state.requestId,
+        startedAt: state.startedAt,
+        key: state.key,
+        model: null,
+        surface,
+        stream: false,
+        status: apiError.status,
+        ok: false,
+        errorCode: apiError.code ?? apiError.type,
+        errorMessage: apiError.message,
+        ttfbMs: null,
+        attempts: 0,
+        clientIp: request.ip ?? null,
+        userAgent: typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : null,
+      });
+    }
+    if (state) reply.header('x-opencode-router-request-id', state.requestId);
     void reply.status(apiError.status).send(apiError.toJSON(surface));
   });
 }

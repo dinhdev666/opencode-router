@@ -37,7 +37,7 @@
     "url": "https://github.com/dinhdev666/opencode-router/issues"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
@@ -80,5 +80,6 @@
     "typescript": "^5.9.3",
     "vite": "^7.1.9",
     "vitest": "^3.2.4"
-  }
+  },
+  "packageManager": "pnpm@10.18.0"
 }

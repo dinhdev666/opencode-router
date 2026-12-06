@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowUpRight,
   Check,
@@ -30,7 +30,7 @@ import { useAuth } from '../lib/auth';
 import { api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useResource } from '../lib/hooks';
 import { formatDateTime, formatNumber, formatRelative, formatUptime } from '../lib/format';
-import type { SettingsValues } from '../lib/types';
+import type { SessionInfo, SettingsValues } from '../lib/types';
 
 const DEFAULTS: SettingsValues = {
   rotation_strategy: 'round-robin',
@@ -40,9 +40,22 @@ const DEFAULTS: SettingsValues = {
   auto_sync_models: 'true',
   model_sync_interval_ms: '300000',
   log_retention_days: '30',
-  log_store_bodies: 'false',
   model_allow_unknown: 'false',
 };
+
+const ROTATION_STRATEGIES: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'round-robin', label: 'Round robin' },
+  { value: 'priority', label: 'Priority' },
+  { value: 'random', label: 'Random' },
+];
+
+function sameValues(a: SettingsValues, b: SettingsValues): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
 
 function isTrue(value: string | undefined): boolean {
   return value === 'true' || value === '1';
@@ -61,12 +74,15 @@ function secondsToMs(value: string): string {
 export function SettingsPage(): ReactNode {
   useDocumentTitle('Settings · OpenCode Router');
   const toast = useToast();
+  const navigate = useNavigate();
   const { bootstrap, refresh: refreshReadiness } = useReadiness();
   const { refresh: refreshAuth } = useAuth();
   const resource = useResource((signal) => api.settings.get(signal), []);
   const audit = useResource((signal) => api.settings.audit(60, signal), []);
 
   const [draft, setDraft] = useState<SettingsValues | null>(null);
+  const [baseline, setBaseline] = useState<SettingsValues | null>(null);
+  const [confirmReload, setConfirmReload] = useState(false);
   const [saving, setSaving] = useState(false);
   const [passwordForm, setPasswordForm] = useState({ current: '', next: '', confirm: '' });
   const [passwordError, setPasswordError] = useState<string | null>(null);
@@ -74,15 +90,25 @@ export function SettingsPage(): ReactNode {
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [newSecret, setNewSecret] = useState<string | null>(null);
+  const [secretInfo, setSecretInfo] = useState<{ sessionsRevoked: number | boolean; notes: string } | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [revoking, setRevoking] = useState(false);
+  const [revokeTarget, setRevokeTarget] = useState<SessionInfo | null>(null);
+  const [revokingSession, setRevokingSession] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
 
-  const settings = resource.data?.settings ?? DEFAULTS;
+  const serverSettings = resource.data?.settings ?? null;
+  const settings = serverSettings ?? DEFAULTS;
 
+  // Hydrate only while the draft is untouched: background refreshes (password
+  // change, session revoke, secret rotation) must not discard unsaved edits.
+  const draftDirty = draft !== null && baseline !== null && !sameValues(draft, baseline);
   useEffect(() => {
-    if (resource.data) setDraft(resource.data.settings);
-  }, [resource.data]);
+    if (!serverSettings) return;
+    if (draft !== null && draftDirty) return;
+    setDraft(serverSettings);
+    setBaseline(serverSettings);
+  }, [serverSettings, draft, draftDirty]);
 
   const dirtyKeys = useMemo(() => {
     if (!draft) return [] as string[];
@@ -91,8 +117,9 @@ export function SettingsPage(): ReactNode {
 
   const rotationOptions = useMemo(() => {
     const current = draft?.rotation_strategy ?? settings.rotation_strategy ?? 'round-robin';
-    const base = ['round-robin'];
-    return base.includes(current) ? base : [...base, current];
+    if (ROTATION_STRATEGIES.some((option) => option.value === current)) return ROTATION_STRATEGIES;
+    // Keep an unexpected server value selectable instead of silently dropping it.
+    return [...ROTATION_STRATEGIES, { value: current, label: current }];
   }, [draft?.rotation_strategy, settings.rotation_strategy]);
 
   const patch = (key: string, value: string): void => {
@@ -107,6 +134,7 @@ export function SettingsPage(): ReactNode {
     try {
       const result = await api.settings.patch(payload);
       setDraft(result.settings);
+      setBaseline(result.settings);
       resource.setData((current) => (current ? { ...current, settings: result.settings } : current));
       refreshReadiness();
       toast.success('Settings saved', `${dirtyKeys.length} value${dirtyKeys.length === 1 ? '' : 's'} updated.`);
@@ -142,6 +170,38 @@ export function SettingsPage(): ReactNode {
     }
   };
 
+  const revokeSession = async (): Promise<void> => {
+    if (!revokeTarget) return;
+    setRevokingSession(revokeTarget.id);
+    try {
+      await api.settings.revokeSession(revokeTarget.id);
+      setRevokeTarget(null);
+      resource.refresh();
+      toast.success('Session revoked', 'That browser has to sign in again.');
+    } catch (cause) {
+      toast.error('Could not revoke session', extractErrorMessage(cause));
+    } finally {
+      setRevokingSession(null);
+    }
+  };
+
+  const reloadSettings = (): void => {
+    if (dirtyKeys.length > 0) {
+      setConfirmReload(true);
+      return;
+    }
+    resource.refresh();
+    audit.refresh();
+  };
+
+  const discardAndReload = (): void => {
+    setConfirmReload(false);
+    setDraft(null);
+    setBaseline(null);
+    resource.refresh();
+    audit.refresh();
+  };
+
   const revokeSessions = async (): Promise<void> => {
     setRevoking(true);
     try {
@@ -162,14 +222,24 @@ export function SettingsPage(): ReactNode {
       const result = await api.settings.rotateSecret();
       setConfirmRotate(false);
       setNewSecret(result.secret);
-      refreshAuth();
-      resource.refresh();
-      toast.warning('Secret rotated', 'Store the new secret and update your deployment.');
+      setSecretInfo({ sessionsRevoked: result.sessionsRevoked, notes: result.notes });
+      // No auth refresh or settings reload here: both would answer 401 (every
+      // session, including this one, is invalidated) and unmount the page before
+      // the one-time secret is acknowledged.
+      toast.warning('Secret rotated', 'Every dashboard session was signed out. Store the secret, then sign in again.');
     } catch (cause) {
       toast.error('Rotation failed', extractErrorMessage(cause));
     } finally {
       setRotating(false);
     }
+  };
+
+  const acknowledgeSecret = async (): Promise<void> => {
+    setNewSecret(null);
+    setSecretInfo(null);
+    // Re-check auth only after the operator confirmed the secret is stored.
+    await refreshAuth();
+    navigate('/login', { replace: true });
   };
 
   const syncNow = async (): Promise<void> => {
@@ -202,10 +272,7 @@ export function SettingsPage(): ReactNode {
             <IconButton
               label="Reload settings"
               icon={<RefreshCw className={`h-4 w-4 ${resource.refreshing ? 'spin' : ''}`} />}
-              onClick={() => {
-                resource.refresh();
-                audit.refresh();
-              }}
+              onClick={reloadSettings}
             />
             <Button
               variant="primary"
@@ -258,8 +325,8 @@ export function SettingsPage(): ReactNode {
               <Field label="Rotation strategy" htmlFor="set-rotation" hint="How providers are ordered for each request.">
                 <Select id="set-rotation" value={draft.rotation_strategy ?? 'round-robin'} onChange={(event) => patch('rotation_strategy', event.target.value)}>
                   {rotationOptions.map((option) => (
-                    <option key={option} value={option}>
-                      {option}
+                    <option key={option.value} value={option.value}>
+                      {option.label}
                     </option>
                   ))}
                 </Select>
@@ -328,7 +395,7 @@ export function SettingsPage(): ReactNode {
               </Field>
               <div className="panel-flat px-3.5 py-2.5">
                 <InfoRow label="Models in catalog" value={formatNumber(counts.models ?? bootstrap?.modelCount ?? 0)} />
-                <InfoRow label="Enabled models" value={formatNumber(bootstrap?.modelCount ?? 0)} />
+                <InfoRow label="Enabled models" value={formatNumber(counts.modelsEnabled ?? 0)} />
                 <InfoRow label="Last sync" value={bootstrap?.syncedAt ? formatRelative(bootstrap.syncedAt) : 'never'} />
               </div>
             </div>
@@ -337,7 +404,7 @@ export function SettingsPage(): ReactNode {
           )}
         </SectionCard>
 
-        <SectionCard title="Logging" description="Retention and payload storage" icon={<ScrollText className="h-4 w-4" aria-hidden />}>
+        <SectionCard title="Logging" description="Retention and table sizes" icon={<ScrollText className="h-4 w-4" aria-hidden />}>
           {draft ? (
             <div className="space-y-4">
               <Field label="Retention" htmlFor="set-retention" hint="Days of request logs kept by the scheduler.">
@@ -349,12 +416,6 @@ export function SettingsPage(): ReactNode {
                   onChange={(event) => patch('log_retention_days', event.target.value)}
                 />
               </Field>
-              <Switch
-                checked={isTrue(draft.log_store_bodies)}
-                onChange={(next) => patch('log_store_bodies', next ? 'true' : 'false')}
-                label="Store request bodies"
-                description="Persist prompts/responses for debugging — raises disk usage and stores sensitive content."
-              />
               <div className="panel-flat px-3.5 py-2.5">
                 <InfoRow label="Log rows" value={formatNumber(counts.logs ?? 0)} />
                 <InfoRow label="Audit entries" value={formatNumber(counts.audit ?? 0)} />
@@ -461,6 +522,7 @@ export function SettingsPage(): ReactNode {
                     <th>Last seen</th>
                     <th>Expires</th>
                     <th>Client</th>
+                    <th aria-label="Actions" />
                   </tr>
                 </thead>
                 <tbody>
@@ -479,6 +541,18 @@ export function SettingsPage(): ReactNode {
                         <span className="truncate" title={session.userAgent ?? undefined}>
                           {session.clientIp ?? '—'}
                         </span>
+                      </td>
+                      <td className="text-right">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={<Trash2 className="h-3.5 w-3.5" aria-hidden />}
+                          disabled={session.current}
+                          title={session.current ? 'The current session cannot be revoked here.' : 'Revoke this session'}
+                          onClick={() => setRevokeTarget(session)}
+                        >
+                          Revoke
+                        </Button>
                       </td>
                     </tr>
                   ))}
@@ -596,14 +670,36 @@ export function SettingsPage(): ReactNode {
         onConfirm={() => void revokeSessions()}
       />
 
+      <ConfirmDialog
+        open={revokeTarget !== null}
+        title="Revoke this session?"
+        message={`The browser holding session ${revokeTarget?.id ?? ''} is signed out immediately.`}
+        confirmLabel="Revoke session"
+        loading={revokingSession === revokeTarget?.id}
+        onCancel={() => setRevokeTarget(null)}
+        onConfirm={() => void revokeSession()}
+      />
+
+      <ConfirmDialog
+        open={confirmReload}
+        title="Discard unsaved changes?"
+        message={`Reloading replaces ${dirtyKeys.length} unsaved change${dirtyKeys.length === 1 ? '' : 's'} with the values stored on the server.`}
+        confirmLabel="Discard and reload"
+        onCancel={() => setConfirmReload(false)}
+        onConfirm={discardAndReload}
+      />
+
       <Modal
         open={newSecret !== null}
-        onClose={() => setNewSecret(null)}
+        // The one-time secret must be acknowledged: busy blocks Escape and backdrop
+        // dismissal so the value cannot be lost by an accidental close.
+        onClose={() => undefined}
         title="New signing secret"
         description="Shown once. Store it in your deployment environment as ROUTER_SECRET."
         size="md"
+        busy
         footer={
-          <Button variant="primary" onClick={() => setNewSecret(null)}>
+          <Button variant="primary" onClick={() => void acknowledgeSecret()}>
             I stored it
           </Button>
         }
@@ -618,6 +714,16 @@ export function SettingsPage(): ReactNode {
           </div>
           <div className="code-block">{newSecret}</div>
           <CopyButton value={newSecret ?? ''} label="Copy secret" size="md" />
+          {secretInfo ? (
+            <p className="hint">
+              {typeof secretInfo.sessionsRevoked === 'number'
+                ? `${formatNumber(secretInfo.sessionsRevoked)} session(s) signed out.`
+                : secretInfo.sessionsRevoked
+                  ? 'Every dashboard session was signed out.'
+                  : 'No stored sessions were signed out.'}
+              {secretInfo.notes ? ` ${secretInfo.notes}` : ''}
+            </p>
+          ) : null}
         </div>
       </Modal>
     </div>

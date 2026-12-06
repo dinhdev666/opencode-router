@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatAxisTime, formatCompact } from '../../lib/format';
 
 export interface AreaPoint {
@@ -29,6 +29,37 @@ function useElementWidth<T extends HTMLElement>(): [React.RefObject<T | null>, n
   return [ref, width];
 }
 
+/**
+ * Stats repositories return only non-empty buckets. Without zero-filling those
+ * samples the chart would compress long idle stretches into a straight segment, so
+ * interior gaps are padded whenever the samples sit exactly on a known bucket grid.
+ */
+function fillGaps(points: AreaPoint[], bucketMs?: number): AreaPoint[] {
+  if (points.length < 2) return [...points];
+  const sorted = [...points].sort((a, b) => a.t - b.t);
+  const t0 = sorted[0]!.t;
+  const t1 = sorted[sorted.length - 1]!.t;
+  let step = bucketMs && bucketMs > 0 ? bucketMs : Number.POSITIVE_INFINITY;
+  if (!Number.isFinite(step)) {
+    for (let index = 1; index < sorted.length; index += 1) {
+      step = Math.min(step, sorted[index]!.t - sorted[index - 1]!.t);
+    }
+  }
+  if (!Number.isFinite(step) || step <= 0) return sorted;
+  // Irregular timestamps would make zero-filling invent data; leave them untouched.
+  if (sorted.some((point) => (point.t - t0) % step !== 0)) return sorted;
+  const count = Math.floor((t1 - t0) / step) + 1;
+  if (count <= sorted.length || count > 2000) return sorted;
+  const byTime = new Map(sorted.map((point) => [point.t, point]));
+  const hasSecondary = sorted.some((point) => point.secondary !== undefined);
+  const dense: AreaPoint[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const t = t0 + index * step;
+    dense.push(byTime.get(t) ?? { t, value: 0, secondary: hasSecondary ? 0 : undefined });
+  }
+  return dense;
+}
+
 function smoothPath(points: Array<{ x: number; y: number }>): string {
   if (points.length === 0) return '';
   if (points.length === 1) return `M${points[0]!.x},${points[0]!.y}`;
@@ -45,6 +76,11 @@ function smoothPath(points: Array<{ x: number; y: number }>): string {
 export interface AreaChartProps {
   points: AreaPoint[];
   height?: number;
+  /**
+   * Expected spacing between samples (ms). When set, missing buckets between the
+   * first and last sample are filled with zeros so the x axis stays linear in time.
+   */
+  bucketMs?: number;
   formatValue?: (value: number) => string;
   formatLabel?: (t: number) => string;
   primaryLabel?: string;
@@ -66,17 +102,24 @@ export function AreaChart({
   secondaryLabel = 'Errors',
   className = '',
   emptyHint = 'No traffic in this window yet',
+  bucketMs,
 }: AreaChartProps): ReactNode {
   const [containerRef, width] = useElementWidth<HTMLDivElement>();
   const gradientId = useId().replace(/:/g, '');
   const secondaryGradientId = useId().replace(/:/g, '');
   const [hover, setHover] = useState<number | null>(null);
 
+  const series = useMemo(() => fillGaps(points, bucketMs), [points, bucketMs]);
+
   const pad = { top: 14, right: 10, bottom: 22, left: 38 };
   const innerWidth = Math.max(10, width - pad.left - pad.right);
   const innerHeight = Math.max(10, height - pad.top - pad.bottom);
 
-  const span = points.length > 1 ? points[points.length - 1]!.t - points[0]!.t : 0;
+  // Sample positions come from the timestamps, not the array index: sparse buckets
+  // must keep their real spacing on the time axis.
+  const t0 = series.length > 0 ? series[0]!.t : 0;
+  const t1 = series.length > 0 ? series[series.length - 1]!.t : 0;
+  const span = t1 - t0;
   const labelFor = useCallback(
     (t: number) => (formatLabel ? formatLabel(t) : formatAxisTime(t, span)),
     [formatLabel, span],
@@ -84,14 +127,17 @@ export function AreaChart({
 
   const maxValue = Math.max(
     1,
-    ...points.map((point) => Math.max(point.value, point.secondary ?? 0)),
+    ...series.map((point) => Math.max(point.value, point.secondary ?? 0)),
   );
-  const step = points.length > 1 ? innerWidth / (points.length - 1) : 0;
-  const xFor = (index: number): number => pad.left + index * step;
+  const xForTime = (t: number): number => (span > 0 ? pad.left + ((t - t0) / span) * innerWidth : pad.left);
+  const xFor = (index: number): number => {
+    const point = series[index];
+    return point ? xForTime(point.t) : pad.left;
+  };
   const yFor = (value: number): number => pad.top + innerHeight - (value / maxValue) * innerHeight;
 
-  const primary = points.map((point, index) => ({ x: xFor(index), y: yFor(point.value) }));
-  const secondary = points.map((point, index) => ({ x: xFor(index), y: yFor(point.secondary ?? 0) }));
+  const primary = series.map((point) => ({ x: xForTime(point.t), y: yFor(point.value) }));
+  const secondary = series.map((point) => ({ x: xForTime(point.t), y: yFor(point.secondary ?? 0) }));
 
   const primaryPath = smoothPath(primary);
   const areaPath =
@@ -104,20 +150,20 @@ export function AreaChart({
     y: pad.top + innerHeight - ratio * innerHeight,
   }));
 
-  const tickCount = Math.min(5, Math.max(2, points.length));
+  const tickCount = Math.min(5, Math.max(2, series.length));
   const xTicks =
-    points.length > 1
+    series.length > 1
       ? Array.from({ length: tickCount }).map((_, index) => {
-          const pointIndex = Math.round((index / (tickCount - 1)) * (points.length - 1));
-          return { index: pointIndex, x: xFor(pointIndex), t: points[pointIndex]!.t };
+          const pointIndex = Math.round((index / (tickCount - 1)) * (series.length - 1));
+          return { index: pointIndex, x: xFor(pointIndex), t: series[pointIndex]!.t };
         })
       : [];
 
-  const hovered = hover !== null ? points[hover] ?? null : null;
+  const hovered = hover !== null ? series[hover] ?? null : null;
 
   return (
     <div ref={containerRef} className={`relative w-full ${className}`} style={{ height }}>
-      {points.length === 0 ? (
+      {series.length === 0 ? (
         <div className="flex h-full items-center justify-center text-[12.5px] t-subtle">{emptyHint}</div>
       ) : (
         <svg
@@ -130,12 +176,21 @@ export function AreaChart({
           onMouseMove={(event) => {
             const rect = event.currentTarget.getBoundingClientRect();
             const relative = event.clientX - rect.left - pad.left;
-            if (step <= 0) {
+            if (span <= 0 || series.length === 1) {
               setHover(0);
               return;
             }
-            const index = Math.max(0, Math.min(points.length - 1, Math.round(relative / step)));
-            setHover(index);
+            const target = t0 + (Math.max(0, Math.min(innerWidth, relative)) / innerWidth) * span;
+            let nearest = 0;
+            let distance = Number.POSITIVE_INFINITY;
+            for (let index = 0; index < series.length; index += 1) {
+              const current = Math.abs(series[index]!.t - target);
+              if (current < distance) {
+                distance = current;
+                nearest = index;
+              }
+            }
+            setHover(nearest);
           }}
         >
           <defs>
@@ -172,7 +227,7 @@ export function AreaChart({
             <path d={primaryPath} fill="none" stroke="var(--fg)" strokeWidth={1.75} strokeLinejoin="round" strokeLinecap="round" />
           ) : null}
 
-          {points.some((point) => (point.secondary ?? 0) > 0) ? (
+          {series.some((point) => (point.secondary ?? 0) > 0) ? (
             <>
               <path
                 d={`${smoothPath(secondary)} L${secondary[secondary.length - 1]!.x.toFixed(2)},${(pad.top + innerHeight).toFixed(2)} L${secondary[0]!.x.toFixed(2)},${(pad.top + innerHeight).toFixed(2)} Z`}
@@ -188,7 +243,7 @@ export function AreaChart({
             </text>
           ))}
 
-          {hover !== null && points[hover] ? (
+          {hover !== null && series[hover] ? (
             <g>
               <line
                 x1={xFor(hover)}
@@ -199,9 +254,9 @@ export function AreaChart({
                 strokeWidth={1}
                 strokeDasharray="3 3"
               />
-              <circle cx={xFor(hover)} cy={yFor(points[hover]!.value)} r={4} fill="var(--bg)" stroke="var(--fg)" strokeWidth={2} />
-              {points[hover]!.secondary !== undefined ? (
-                <circle cx={xFor(hover)} cy={yFor(points[hover]!.secondary ?? 0)} r={3} fill="var(--bg)" stroke="var(--err)" strokeWidth={1.75} />
+              <circle cx={xFor(hover)} cy={yFor(series[hover]!.value)} r={4} fill="var(--bg)" stroke="var(--fg)" strokeWidth={2} />
+              {series[hover]!.secondary !== undefined ? (
+                <circle cx={xFor(hover)} cy={yFor(series[hover]!.secondary ?? 0)} r={3} fill="var(--bg)" stroke="var(--err)" strokeWidth={1.75} />
               ) : null}
             </g>
           ) : null}

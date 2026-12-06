@@ -36,7 +36,7 @@ export function LiveIndicator({
         <span className="hidden sm:inline">active</span>
       </span>
       {showThroughput && typeof requestsLast60s === 'number' ? (
-        <span className="hidden text-[12px] t-subtle md:inline num" title="Requests observed in the last 60 seconds">
+        <span className="hidden text-[12px] t-subtle md:inline num" title="Requests recorded in the trailing 60 seconds">
           {formatNumber(requestsLast60s)}/min
         </span>
       ) : null}

@@ -1,6 +1,7 @@
-import { useEffect, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { IconButton } from './Button';
+import { useDialogFocus } from '../../lib/useDialogFocus';
 
 export interface DrawerProps {
   open: boolean;
@@ -12,21 +13,20 @@ export interface DrawerProps {
 }
 
 export function Drawer({ open, onClose, title, subtitle, children, footer }: DrawerProps): ReactNode {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const panelRef = useDialogFocus<HTMLElement>({ open, onClose });
 
   if (!open) return null;
 
   return (
     <>
       <div className="backdrop" onClick={onClose} aria-hidden />
-      <aside className="drawer" role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : undefined}>
+      <aside
+        ref={panelRef}
+        className="drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label={typeof title === 'string' ? title : undefined}
+      >
         <header className="flex items-start justify-between gap-4 border-b px-5 py-4" style={{ borderColor: 'var(--border)' }}>
           <div className="min-w-0">
             <h2 className="truncate text-[15px] font-semibold tracking-tight t-fg">{title}</h2>

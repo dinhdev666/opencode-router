@@ -1,0 +1,149 @@
+import { describe, expect, it } from 'vitest';
+import { effortFromThinking, normalizeBody, requestedEffortFor } from '../src/gateway/normalize.js';
+import type { Json, ModelRow } from '../src/types.js';
+
+function model(patch: Partial<ModelRow> = {}): ModelRow {
+  return {
+    id: 'test/model',
+    name: 'Test Model',
+    providerId: 'p1',
+    contextLength: null,
+    maxOutputTokens: null,
+    capabilities: { tools: true, input: ['text'], output: ['text'], temperature: true },
+    reasoning: { supported: true, efforts: ['low', 'high'], defaultEffort: 'low' },
+    enabled: true,
+    source: 'sync',
+    createdAt: 0,
+    updatedAt: 0,
+    ...patch,
+  };
+}
+
+const reasoningModel = model();
+const plainModel = model({ reasoning: { supported: false, efforts: [], defaultEffort: null } });
+
+describe('requestedEffortFor', () => {
+  it('reads the chat surface reasoning_effort', () => {
+    expect(requestedEffortFor('chat', { reasoning_effort: ' high ' })).toBe('high');
+    expect(requestedEffortFor('chat', { reasoning_effort: '' })).toBeNull();
+    expect(requestedEffortFor('chat', {})).toBeNull();
+    expect(requestedEffortFor('chat', { reasoning_effort: 42 })).toBeNull();
+  });
+
+  it('reads the responses surface reasoning.effort', () => {
+    expect(requestedEffortFor('responses', { reasoning: { effort: 'low' } })).toBe('low');
+    expect(requestedEffortFor('responses', { reasoning: { effort: 3 } })).toBeNull();
+    expect(requestedEffortFor('responses', { reasoning: 'low' })).toBeNull();
+    expect(requestedEffortFor('responses', {})).toBeNull();
+  });
+
+  it('maps the messages surface thinking budget', () => {
+    expect(requestedEffortFor('messages', { thinking: { type: 'enabled', budget_tokens: 1024 } })).toBe('low');
+    expect(requestedEffortFor('messages', { thinking: { type: 'enabled', budget_tokens: 16385 } })).toBe('max');
+    expect(requestedEffortFor('messages', {})).toBeNull();
+  });
+});
+
+describe('effortFromThinking', () => {
+  it('maps budget tokens onto the canonical effort ladder', () => {
+    expect(effortFromThinking({ type: 'enabled', budget_tokens: 512 })).toBe('low');
+    expect(effortFromThinking({ type: 'enabled', budget_tokens: 1024 })).toBe('low');
+    expect(effortFromThinking({ type: 'enabled', budget_tokens: 1025 })).toBe('medium');
+    expect(effortFromThinking({ type: 'enabled', budget_tokens: 4096 })).toBe('medium');
+    expect(effortFromThinking({ type: 'enabled', budget_tokens: 4097 })).toBe('high');
+    expect(effortFromThinking({ type: 'enabled', budget_tokens: 16384 })).toBe('high');
+    expect(effortFromThinking({ type: 'enabled', budget_tokens: 16385 })).toBe('max');
+  });
+
+  it('accepts numeric strings and enabled-without-budget', () => {
+    expect(effortFromThinking({ type: 'enabled', budget_tokens: '2048' })).toBe('medium');
+    expect(effortFromThinking({ type: 'enabled' })).toBe('medium');
+  });
+
+  it('returns null for disabled or unusable configs', () => {
+    expect(effortFromThinking({ type: 'disabled', budget_tokens: 5000 })).toBeNull();
+    expect(effortFromThinking({ budget_tokens: 'nope' })).toBeNull();
+    expect(effortFromThinking(null)).toBeNull();
+    expect(effortFromThinking('enabled')).toBeNull();
+    expect(effortFromThinking([1, 2])).toBeNull();
+  });
+});
+
+describe('normalizeBody', () => {
+  it('strips every reasoning hint for a non-reasoning model', () => {
+    const body: Json = {
+      model: 'test/model',
+      reasoning_effort: 'high',
+      reasoning: { effort: 'high' },
+      thinking: { type: 'enabled', budget_tokens: 2000 },
+      stream: true,
+    };
+    const out = normalizeBody('chat', body, plainModel);
+    expect(out.requestedEffort).toBeNull();
+    expect(out.appliedEffort).toBeNull();
+    expect('reasoning_effort' in out.body).toBe(false);
+    expect('reasoning' in out.body).toBe(false);
+    expect('thinking' in out.body).toBe(false);
+    // The caller's body is never mutated.
+    expect(body.reasoning_effort).toBe('high');
+    expect(body.thinking).toEqual({ type: 'enabled', budget_tokens: 2000 });
+    // Usage injection is independent of the reasoning hints.
+    expect(out.usageInjected).toBe(true);
+    expect(out.body.stream_options).toEqual({ include_usage: true });
+  });
+
+  it('maps a requested chat effort onto the supported list', () => {
+    const out = normalizeBody('chat', { model: 'm', reasoning_effort: 'xhigh' }, reasoningModel);
+    expect(out.requestedEffort).toBe('xhigh');
+    expect(out.appliedEffort).toBe('high');
+    expect(out.body.reasoning_effort).toBe('high');
+  });
+
+  it('maps a requested responses effort and keeps sibling reasoning fields', () => {
+    const out = normalizeBody('responses', { model: 'm', reasoning: { effort: 'xhigh', summary: 'auto' } }, reasoningModel);
+    expect(out.requestedEffort).toBe('xhigh');
+    expect(out.appliedEffort).toBe('high');
+    expect(out.body.reasoning).toEqual({ effort: 'high', summary: 'auto' });
+  });
+
+  it('passes an Anthropic thinking block through untouched', () => {
+    const thinking = { type: 'enabled', budget_tokens: 8000 };
+    const out = normalizeBody('messages', { model: 'm', thinking }, reasoningModel);
+    expect(out.requestedEffort).toBe('high');
+    expect(out.appliedEffort).toBeNull();
+    expect(out.body.thinking).toEqual(thinking);
+  });
+
+  it('does not invent an effort when the client sent none', () => {
+    const out = normalizeBody('chat', { model: 'm' }, reasoningModel);
+    expect(out.requestedEffort).toBeNull();
+    expect(out.appliedEffort).toBeNull();
+    expect('reasoning_effort' in out.body).toBe(false);
+  });
+
+  it('injects stream_options.include_usage for chat streaming only', () => {
+    const injected = normalizeBody('chat', { model: 'm', stream: true }, null);
+    expect(injected.usageInjected).toBe(true);
+    expect(injected.body.stream_options).toEqual({ include_usage: true });
+
+    const preserved = normalizeBody('chat', { model: 'm', stream: true, stream_options: { include_usage: true, foo: 1 } }, null);
+    expect(preserved.usageInjected).toBe(false);
+    expect(preserved.body.stream_options).toEqual({ include_usage: true, foo: 1 });
+
+    const merged = normalizeBody('chat', { model: 'm', stream: true, stream_options: { foo: 1 } }, null);
+    expect(merged.usageInjected).toBe(true);
+    expect(merged.body.stream_options).toEqual({ foo: 1, include_usage: true });
+
+    expect(normalizeBody('chat', { model: 'm' }, null).usageInjected).toBe(false);
+    expect(normalizeBody('chat', { model: 'm', stream: true }, null, { countTokens: true }).usageInjected).toBe(false);
+    expect(normalizeBody('responses', { model: 'm', stream: true }, null).usageInjected).toBe(false);
+    expect(normalizeBody('messages', { model: 'm', stream: true }, null).usageInjected).toBe(false);
+  });
+
+  it('returns a copy rather than mutating the caller body', () => {
+    const body: Json = { model: 'm', stream: true };
+    const out = normalizeBody('chat', body, null);
+    expect(out.body).not.toBe(body);
+    expect('stream_options' in body).toBe(false);
+  });
+});

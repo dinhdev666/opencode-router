@@ -11,7 +11,7 @@ forwards each request to one of several interchangeable providers using round-ro
 rotation with failover, so a rate-limited provider never stops traffic. A React
 dashboard manages providers, models, API keys, logs and settings.
 
-Stack: Node.js ≥ 22.5 (uses `node:sqlite`), Fastify 5, TypeScript ESM, pnpm, Vite +
+Stack: Node.js ≥ 22.13 (flag-free `node:sqlite`), Fastify 5, TypeScript ESM, pnpm 10, Vite +
 React 19 + Tailwind CSS 4. Default port **20125**.
 
 ## Golden rules
@@ -46,7 +46,7 @@ pnpm test:e2e              # full acceptance: real server + deterministic mock u
 pnpm test:live             # smoke test against a real provider (skips on 429)
 pnpm build                 # tsc -> dist/ and vite -> web/dist/
 pnpm start                 # run the compiled server (node dist/src/index.js)
-pnpm exec tsx scripts/screenshots.ts   # headless Chrome UI check + screenshots
+pnpm exec tsx scripts/screenshots.ts   # headless Chrome UI check + screenshots (skips if Chrome absent)
 ```
 
 Before opening a PR run at least: `pnpm typecheck && pnpm test && pnpm build && pnpm test:e2e`.

@@ -1,0 +1,116 @@
+import { useEffect, useRef, type RefObject } from 'react';
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+  '[contenteditable="true"]',
+].join(',');
+
+export interface DialogFocusOptions {
+  /** Trap/initialise focus only while the dialog is mounted and open. */
+  open: boolean;
+  /** Called for Escape; omit to leave Escape unhandled. */
+  onClose?: () => void;
+  /** Keep the focus trap active but ignore Escape (e.g. busy mutations). */
+  escapeEnabled?: boolean;
+  /**
+   * Prefer the first text field over the header close button. Dialogs without
+   * form controls fall back to the first focusable element either way.
+   */
+  preferContent?: boolean;
+}
+
+function isVisible(element: HTMLElement): boolean {
+  if (element.hasAttribute('disabled')) return false;
+  if (element.getAttribute('aria-hidden') === 'true') return false;
+  return element.offsetParent !== null || element.getClientRects().length > 0;
+}
+
+/**
+ * Shared dialog behaviour: autofocus the first focusable element, cycle Tab and
+ * Shift+Tab inside the container, restore the previously focused element on close
+ * and route Escape to the caller. Used by Modal, Drawer and the mobile sidebar so
+ * every overlay behaves the same for keyboard and screen-reader users.
+ */
+export function useDialogFocus<T extends HTMLElement>({
+  open,
+  onClose,
+  escapeEnabled = true,
+  preferContent = true,
+}: DialogFocusOptions): RefObject<T | null> {
+  const containerRef = useRef<T | null>(null);
+  const restoreRef = useRef<HTMLElement | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const escapeRef = useRef(escapeEnabled);
+  escapeRef.current = escapeEnabled;
+
+  useEffect(() => {
+    if (!open) return;
+    const container = containerRef.current;
+    if (!container) return;
+
+    const active = document.activeElement;
+    restoreRef.current = active instanceof HTMLElement ? active : null;
+
+    const focusable = (): HTMLElement[] => {
+      const nodes = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      return nodes.filter(isVisible);
+    };
+
+    const initial = (): HTMLElement | null => {
+      const nodes = focusable();
+      if (preferContent) {
+        const field = nodes.find((element) => /^(INPUT|SELECT|TEXTAREA)$/.test(element.tagName));
+        if (field) return field;
+      }
+      return nodes[0] ?? null;
+    };
+
+    // Focus after the browser paints so newly mounted content is laid out.
+    const frame = window.requestAnimationFrame(() => initial()?.focus({ preventScroll: true }));
+
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && escapeRef.current) {
+        // Stop here so stacked overlays do not also react to the same Escape.
+        event.stopPropagation();
+        closeRef.current?.();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const nodes = focusable();
+      if (nodes.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = nodes[0]!;
+      const last = nodes[nodes.length - 1]!;
+      const current = document.activeElement;
+      const inside = current instanceof HTMLElement && container.contains(current);
+      if (event.shiftKey) {
+        if (!inside || current === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!inside || current === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener('keydown', onKeyDown, true);
+      const restore = restoreRef.current;
+      restoreRef.current = null;
+      if (restore && document.contains(restore)) restore.focus({ preventScroll: true });
+    };
+  }, [open, preferContent]);
+
+  return containerRef;
+}

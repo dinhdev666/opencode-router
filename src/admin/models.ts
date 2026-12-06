@@ -147,6 +147,13 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
       throw new HttpError(502, 'sync_failed', error instanceof Error ? error.message : String(error));
     }
     ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
+    ctx.events.emitProvider({
+      providerId: provider.id,
+      state: 'ok',
+      status: 200,
+      message: null,
+      ts: Date.now(),
+    });
     audit(
       ctx,
       'model.sync',

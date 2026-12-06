@@ -3,6 +3,7 @@ import { NavLink, Link } from 'react-router-dom';
 import { X, Zap } from 'lucide-react';
 import { NAV_ITEMS } from './nav';
 import { useReadiness } from '../../lib/readiness';
+import { useDialogFocus } from '../../lib/useDialogFocus';
 import { ReadinessChecklist } from '../SetupBanner';
 import { setupSteps } from '../../lib/readiness';
 
@@ -31,6 +32,8 @@ export function Sidebar({ mobileOpen, onClose }: { mobileOpen: boolean; onClose:
   const { bootstrap } = useReadiness();
   const steps = setupSteps(bootstrap);
   const ready = Boolean(bootstrap?.gatewayReady);
+  // The drawer is the only overlay here: focus trap, Escape and focus restore.
+  const mobileRef = useDialogFocus<HTMLElement>({ open: mobileOpen, onClose });
 
   const content = (
     <div className="flex h-full flex-col gap-4 p-3.5">
@@ -98,6 +101,7 @@ export function Sidebar({ mobileOpen, onClose }: { mobileOpen: boolean; onClose:
         <>
           <div className="backdrop lg:hidden" onClick={onClose} aria-hidden />
           <aside
+            ref={mobileRef}
             className="fixed inset-y-0 left-0 z-[80] w-[264px] border-r lg:hidden"
             style={{ borderColor: 'var(--border)', background: 'var(--panel-strong)', backdropFilter: 'blur(28px)' }}
             role="dialog"

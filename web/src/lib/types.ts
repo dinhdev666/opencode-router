@@ -200,6 +200,9 @@ export interface StatsResponse {
   window: StatsWindow;
   windowMs: number;
   activeRequests: number;
+  /** Exact counts for the trailing 60s, independent of the series bucket size. */
+  requestsLast60s: number;
+  errorsLast60s: number;
   totals: StatsTotals;
   series: StatsSeriesPoint[];
   byModel: Array<{ model: string; requests: number; tokens: number; errors: number; avgLatencyMs: number }>;
@@ -240,6 +243,7 @@ export type SettingsValues = Record<string, string>;
 export interface ServerCounts {
   providers?: number;
   models?: number;
+  modelsEnabled?: number;
   keys?: number;
   logs?: number;
   sessions?: number;
@@ -321,6 +325,13 @@ export interface LoginResponse {
   expiresAt: number;
 }
 
+export interface RotateSecretResponse {
+  ok: true;
+  secret: string;
+  sessionsRevoked: number | boolean;
+  notes: string;
+}
+
 export interface SessionResponse {
   authenticated: boolean;
   expiresAt?: number;
@@ -369,7 +380,6 @@ export const SETTINGS_KEYS = [
   'auto_sync_models',
   'model_sync_interval_ms',
   'log_retention_days',
-  'log_store_bodies',
   'model_allow_unknown',
 ] as const;
 

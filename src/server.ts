@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
 import { existsSync, mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { AppContext } from './core/context.js';
 import { ApiError } from './util/errors.js';
 import { registerGatewayRoutes } from './gateway/index.js';
@@ -25,8 +25,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
           : { target: 'pino-pretty', options: { colorize: true, translateTime: 'HH:MM:ss', ignore: 'pid,hostname' } },
     },
     bodyLimit: ctx.config.bodyLimit,
-    trustProxy: true,
-    disableRequestLogging: true,
+    trustProxy: ctx.config.trustProxy,
     routerOptions: { ignoreTrailingSlash: true },
   });
   ctx.logger = app.log;
@@ -49,7 +48,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     status: 'ok',
     name: 'OpenCode Router',
     version: '1.0.0',
-    uptimeMs: Date.now() - Date.now(),
+    uptimeMs: Date.now() - ctx.startedAt,
     startedAt: ctx.startedAt,
     providers: ctx.repo.listProviders().filter((provider) => provider.enabled).length,
     models: ctx.repo.enabledModelIds().length,
@@ -69,7 +68,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       .status(200)
       .type('text/html; charset=utf-8')
       .send(
-        `<!doctype html><html><head><meta charset="utf-8"><title>OpenCode Router</title></head><body style="font-family:system-ui;background:#0a0a0a;color:#eee;padding:40px"><h1>OpenCode Router</h1><p>Dashboard chưa được build. Chạy <code>pnpm build:web</code> để tạo <code>web/dist</code>.</p><p>API endpoints: <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code></p></body></html>`,
+        `<!doctype html><html><head><meta charset="utf-8"><title>OpenCode Router</title></head><body style="font-family:system-ui;background:#0a0a0a;color:#eee;padding:40px"><h1>OpenCode Router</h1><p>The dashboard has not been built yet. Run <code>pnpm build:web</code> to generate <code>web/dist</code>.</p><p>API endpoints: <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code></p></body></html>`,
       );
   };
 
@@ -97,7 +96,10 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   app.get('/assets/*', async (request, reply) => {
     const wildcard = (request.params as { '*': string })['*'];
     const filePath = resolve(webDist, 'assets', wildcard);
-    if (!filePath.startsWith(resolve(webDist)) || !existsSync(filePath)) {
+    // Directory containment check: a prefix test would also accept sibling
+    // directories such as `web/dist-evil`.
+    const relativePath = relative(webDist, filePath);
+    if (relativePath.startsWith('..') || isAbsolute(relativePath) || !existsSync(filePath)) {
       await reply.status(404).send({ error: { message: 'Not found', type: 'not_found_error' } });
       return;
     }
@@ -114,6 +116,11 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     }
     if (request.url.startsWith('/admin/api/')) {
       await reply.status(404).send({ error: { message: 'Not found', code: 'not_found' } });
+      return;
+    }
+    // The dashboard shell is gated server-side for every path that serves it.
+    if (!resolveSession(ctx, request)) {
+      await reply.redirect('/login', 302);
       return;
     }
     await sendSpa(request, reply);
