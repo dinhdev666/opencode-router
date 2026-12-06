@@ -17,6 +17,13 @@ const FORWARDED_HEADERS = [
   'openai-beta',
   'accept',
   'accept-language',
+  // A-09: provider-identity/attribution headers are client-supplied and carry no
+  // credential; dropping them broke project-scoped OpenAI routing and OpenRouter
+  // attribution.
+  'openai-organization',
+  'openai-project',
+  'http-referer',
+  'x-title',
   'x-request-id',
   'traceparent',
   'tracestate',

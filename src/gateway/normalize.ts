@@ -10,6 +10,12 @@ export interface NormalizedBody {
   appliedEffort: string | null;
   /** True when `stream_options.include_usage` had to be injected. */
   usageInjected: boolean;
+  /**
+   * A-04: true when this normalization actually changed the payload (model-id trim,
+   * reasoning-hint removal/rewrite or usage injection). The proxy picks raw bytes vs
+   * the normalized object from this flag instead of re-serializing both bodies.
+   */
+  changed: boolean;
 }
 
 function asJson(value: unknown): Json | null {
@@ -64,27 +70,39 @@ export function normalizeBody(
   options: { countTokens?: boolean } = {},
 ): NormalizedBody {
   const next: Json = { ...body };
+  let changed = false;
   // GW-11: the gateway routes and logs the trimmed model id, so the trimmed id is
   // also what the provider must receive (`" x "` would otherwise be rejected).
   if (typeof next.model === 'string' && next.model !== next.model.trim() && next.model.trim().length > 0) {
     next.model = next.model.trim();
+    changed = true;
   }
   let requestedEffort = requestedEffortFor(surface, body);
   let appliedEffort: string | null = null;
 
   if (model && model.reasoning.supported === false) {
-    // Non-reasoning models: providers reject unknown reasoning hints.
-    delete next.reasoning_effort;
-    delete next.reasoning;
-    delete next.thinking;
+    // Non-reasoning models: providers reject unknown reasoning hints. Only a key that
+    // is actually present counts as a change (`undefined` is dropped by JSON anyway).
+    for (const key of ['reasoning_effort', 'reasoning', 'thinking']) {
+      if (next[key] !== undefined) {
+        delete next[key];
+        changed = true;
+      }
+    }
     requestedEffort = null;
   } else if (model && model.reasoning.supported) {
     if (surface === 'chat' && requestedEffort !== null) {
       appliedEffort = resolveEffort(requestedEffort, model.reasoning.efforts);
-      if (appliedEffort !== null) next.reasoning_effort = appliedEffort;
+      if (appliedEffort !== null) {
+        if (next.reasoning_effort !== appliedEffort) changed = true;
+        next.reasoning_effort = appliedEffort;
+      }
     } else if (surface === 'responses' && requestedEffort !== null) {
       appliedEffort = resolveEffort(requestedEffort, model.reasoning.efforts);
-      if (appliedEffort !== null) next.reasoning = { ...(asJson(body.reasoning) ?? {}), effort: appliedEffort };
+      if (appliedEffort !== null) {
+        if (asJson(body.reasoning)?.effort !== appliedEffort) changed = true;
+        next.reasoning = { ...(asJson(body.reasoning) ?? {}), effort: appliedEffort };
+      }
     }
     // messages: `thinking` is passed through untouched, the budget is authoritative.
   }
@@ -95,8 +113,9 @@ export function normalizeBody(
     if (existing?.include_usage !== true) {
       next.stream_options = { ...(existing ?? {}), include_usage: true };
       usageInjected = true;
+      changed = true;
     }
   }
 
-  return { body: next, requestedEffort, appliedEffort, usageInjected };
+  return { body: next, requestedEffort, appliedEffort, usageInjected, changed };
 }

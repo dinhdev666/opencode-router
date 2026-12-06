@@ -21,6 +21,7 @@ import {
   audit,
   fail,
   jsonBody,
+  queryInt,
   sanitizeSettings,
   settingTimestamp,
 } from './util.js';
@@ -28,7 +29,14 @@ import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from './syn
 
 const BOOL_SETTINGS = new Set(['auto_sync_models', 'model_allow_unknown']);
 
-const INT_SETTINGS: Record<string, { min: number; max: number }> = {
+interface IntSetting {
+  min: number;
+  max: number;
+  /** When set, values below it are only valid as exactly `0` (an "off" sentinel). */
+  zeroOrMin?: number;
+}
+
+const INT_SETTINGS: Record<string, IntSetting> = {
   max_retries: { min: 1, max: 10 },
   provider_cooldown_ms: { min: 0, max: 3_600_000 },
   request_timeout_ms: { min: 1_000, max: 3_600_000 },
@@ -37,6 +45,8 @@ const INT_SETTINGS: Record<string, { min: number; max: number }> = {
   audit_retention_days: { min: 1, max: 3_650 },
   // GW-05: per-chunk SSE idle deadline, well below the total request timeout.
   stream_idle_timeout_ms: { min: 1_000, max: 3_600_000 },
+  // 0 means "unlimited"; any real cap must be at least 1 KiB so a normal response fits.
+  upstream_response_max_bytes: { min: 0, max: 1_073_741_824, zeroOrMin: 1_024 },
 };
 
 const ROTATION_STRATEGIES = new Set(['round-robin', 'priority', 'random']);
@@ -62,6 +72,13 @@ function validateSetting(key: string, value: unknown): string | null {
   if (range) {
     const parsed = asInt(value);
     if (parsed === null) fail(400, 'invalid_request', `${key} must be an integer`);
+    if (range.zeroOrMin !== undefined && parsed !== 0 && parsed < range.zeroOrMin) {
+      fail(
+        400,
+        'invalid_request',
+        `${key} must be 0 (unlimited) or between ${range.zeroOrMin} and ${range.max}`,
+      );
+    }
     if (parsed < range.min || parsed > range.max) {
       fail(400, 'invalid_request', `${key} must be between ${range.min} and ${range.max}`);
     }
@@ -115,7 +132,7 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
         sessionsActive: sessions.length,
       },
       syncedAt: settingTimestamp(ctx, SETTING_MODELS_SYNCED_AT),
-      syncProviderId: ctx.repo.getSetting(SETTING_MODELS_SYNC_PROVIDER_ID),
+      syncProviderId: ctx.repo.getSetting(SETTING_MODELS_SYNC_PROVIDER_ID) || null,
     };
   });
 
@@ -215,8 +232,10 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
   });
 
   scope.get('/audit', async (request) => {
-    const requested = asInt((request.query as Record<string, unknown>).limit) ?? 100;
-    const limit = Math.min(Math.max(requested, 1), 500);
+    // AD-22: `limit=abc`/`limit=-5` used to fall back silently; `/logs` rejects them,
+    // so both routes now share the documented 1..500 range.
+    const query = request.query as Record<string, unknown>;
+    const limit = query.limit === undefined ? 100 : queryInt(query.limit, 'limit', 1, 500);
     return { items: ctx.repo.listAudit(limit) };
   });
 }

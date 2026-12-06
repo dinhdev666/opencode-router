@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -230,7 +230,13 @@ interface SseFeed {
   close: () => void;
 }
 
-/** Subscribes to `/admin/api/events` and collects decoded frames until `close()`. */
+/**
+ * Subscribes to `/admin/api/events`, collects decoded frames until `close()` and
+ * resolves only after the first frame arrived. The endpoint pushes an initial `stats`
+ * frame on connect *after* registering its `request:start`/`request:end` listeners, so
+ * waiting for it is a deterministic readiness signal — no `sleep()` guesswork, which
+ * used to race the listener registration.
+ */
 async function openEventFeed(): Promise<SseFeed> {
   const controller = new AbortController();
   const events: Array<{ event: string; data: Record<string, unknown> }> = [];
@@ -239,6 +245,12 @@ async function openEventFeed(): Promise<SseFeed> {
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let markReady = (): void => {};
+  let failReady = (error: Error): void => {};
+  const ready = new Promise<void>((resolve, reject) => {
+    markReady = resolve;
+    failReady = reject;
+  });
   void (async () => {
     try {
       for (;;) {
@@ -259,13 +271,17 @@ async function openEventFeed(): Promise<SseFeed> {
               /* non-JSON frame */
             }
           }
+          if (events.length > 0) markReady();
           index = buffer.indexOf('\n\n');
         }
       }
-    } catch {
-      /* aborted */
+      // The stream ended before any frame arrived: the listener may never have attached.
+      if (events.length === 0) failReady(new Error('events stream closed before the first frame arrived'));
+    } catch (error) {
+      if (events.length === 0) failReady(error instanceof Error ? error : new Error(String(error)));
     }
   })();
+  await ready;
   return { events, close: () => controller.abort() };
 }
 
@@ -392,6 +408,8 @@ interface ApiOptions {
   method?: string;
   body?: unknown;
   auth?: boolean;
+  /** Raw headers merged over the normal ones (Origin/Sec-Fetch-Site probes). */
+  headers?: Record<string, string>;
 }
 
 async function admin(path: string, options: ApiOptions = {}): Promise<Response> {
@@ -400,7 +418,7 @@ async function admin(path: string, options: ApiOptions = {}): Promise<Response> 
   if (options.auth !== false && cookie) headers.cookie = cookie;
   return fetch(`${BASE}/admin/api${path}`, {
     method: options.method ?? (options.body !== undefined ? 'POST' : 'GET'),
-    headers,
+    headers: { ...headers, ...(options.headers ?? {}) },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
 }
@@ -476,11 +494,179 @@ function cookieAttribute(setCookie: string | null, name: string): string | null 
   return null;
 }
 
+/* -------------------------------------------------------- recording upstream */
+
+/**
+ * D-16: a local upstream that *records* what the gateway actually forwarded.
+ *
+ * The deterministic mocks answer canonical payloads but cannot prove query-string
+ * forwarding (A-08), header-allowlist behaviour (A-09), error-body scrubbing (A-05)
+ * or the response-size cap (A-06), because those are properties of the request the
+ * provider receives and of an arbitrary response body. This server runs inside the
+ * e2e process, so its request log is inspectable without another control channel.
+ */
+interface RecordedCall {
+  method: string;
+  url: string;
+  path: string;
+  headers: Record<string, string>;
+  body: string;
+  userAgent: string;
+}
+
+interface RecorderResponse {
+  /** HTTP status for every response (default 200). */
+  status?: number;
+  /** Raw response body. Defaults to a JSON echo of the request (the sync catalog). */
+  body?: string;
+  contentType?: string;
+  /** Extra response headers (e.g. `retry-after`). */
+  headers?: Record<string, string>;
+  /** Delay before responding, used to keep a request in flight (activeRequests). */
+  delayMs?: number;
+}
+
+interface RecordingUpstream {
+  port: number;
+  /** `http://127.0.0.1:<port>/v1` — a valid provider base URL for these tests. */
+  base: string;
+  calls: RecordedCall[];
+  configure: (next: RecorderResponse) => void;
+  reset: () => void;
+  /** Recorded calls from one check, isolated by the marker user-agent. */
+  callsFor: (marker: string) => RecordedCall[];
+  /** Recorded calls matching a path (the gateway replaces the client user-agent). */
+  callsByPath: (path: string) => RecordedCall[];
+  close: () => Promise<void>;
+}
+
+/** The payload the sync path recognizes as a catalog (A-16/B-05). */
+const RECORDED_MODELS = {
+  object: 'list',
+  data: [
+    {
+      id: 'recorded/model-one',
+      name: 'Recorded One',
+      context_length: 4096,
+      max_output_tokens: 1024,
+      capabilities: { tools: false, input: ['text'], output: ['text'], temperature: true },
+      reasoning: { supported: false, efforts: [], default_effort: null },
+    },
+  ],
+};
+
+async function startRecordingUpstream(): Promise<RecordingUpstream> {
+  const port = await freePort();
+  const calls: RecordedCall[] = [];
+  let response: RecorderResponse = {};
+
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    res.on('error', () => undefined);
+    const body = await new Promise<string>((resolve) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      req.on('error', () => resolve(''));
+    });
+    const rawUrl = req.url ?? '/';
+    const path = rawUrl.split('?')[0] ?? '/';
+
+    if (path === '/__recorder') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ calls, response }));
+      return;
+    }
+    if (path === '/__recorder/reset') {
+      calls.length = 0;
+      response = {};
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+
+    const headers: Record<string, string> = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (typeof value === 'string') headers[key] = value;
+      else if (Array.isArray(value)) headers[key] = value.join(', ');
+    }
+    calls.push({
+      method: req.method ?? 'GET',
+      url: rawUrl,
+      path,
+      headers,
+      body,
+      userAgent: headers['user-agent'] ?? '',
+    });
+
+    if (response.delayMs !== undefined) await sleep(response.delayMs);
+    const status = response.status ?? 200;
+    const payload =
+      response.body ??
+      JSON.stringify({
+        // Echoed back so a test can assert what the provider actually received.
+        receivedUrl: rawUrl,
+        receivedMethod: req.method ?? 'GET',
+        ...(path.endsWith('/models') ? RECORDED_MODELS : {}),
+      });
+    res.writeHead(status, {
+      'content-type': response.contentType ?? 'application/json',
+      'content-length': Buffer.byteLength(payload),
+      ...(response.headers ?? {}),
+    });
+    res.end(payload);
+  });
+  await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+
+  return {
+    port,
+    base: `http://127.0.0.1:${port}/v1`,
+    calls,
+    configure: (next) => {
+      response = next;
+    },
+    reset: () => {
+      calls.length = 0;
+      response = {};
+    },
+    callsFor: (marker) => calls.filter((call) => call.userAgent === marker),
+    callsByPath: (path) => calls.filter((call) => call.path === path),
+    close: () =>
+      new Promise<void>((resolve) =>
+        server.close(() => {
+          // Keep-alive sockets from the gateway would otherwise hold the close open.
+          server.closeAllConnections?.();
+          resolve();
+        }),
+      ),
+  };
+}
+
+/**
+ * Creates a provider pointed at the recording upstream, runs `fn` with only that
+ * provider enabled (so rotation order is deterministic), then removes it.
+ */
+async function withRecorderProvider(
+  recorder: RecordingUpstream,
+  id: string,
+  fn: (provider: { id: string; base: string }) => Promise<unknown>,
+  baseUrl = recorder.base,
+): Promise<void> {
+  await adminJson('/providers', {
+    body: { id, name: `Recorder ${id}`, baseUrl, apiKey: MOCK_KEY, enabled: true, priority: 0 },
+  });
+  try {
+    await withOnlyProviders([id], () => fn({ id, base: baseUrl }));
+  } finally {
+    await adminJson(`/providers/${id}`, { method: 'DELETE' }).catch(() => undefined);
+  }
+}
+
 /* ---------------------------------------------------------------------- main */
 
 async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), 'okr-e2e-'));
   const children: ChildProcess[] = [];
+  let recorder: RecordingUpstream | null = null;
   try {
     // Fail fast (and with a usable message) when a stray process holds a fixed port.
     await Promise.all([assertPortFree(PORT), assertPortFree(MOCK_A_PORT), assertPortFree(MOCK_B_PORT)]);
@@ -497,6 +683,7 @@ async function main(): Promise<void> {
       waitForReady(`${BASE}/health`, server, 'server'),
     ]);
     console.log(`\nOpenCode Router e2e — server ${BASE}, mocks ${MOCK_A} / ${MOCK_B}, data ${dataDir}\n`);
+    recorder = await startRecordingUpstream();
 
     /* ------------------------------------------------------------ routing/health */
     await check('GET /health', async () => {
@@ -790,9 +977,9 @@ async function main(): Promise<void> {
     });
 
     await check('unauthenticated malformed JSON: 401 missing_api_key, one log row, one start/end pair', async () => {
+      // openEventFeed resolves on the initial `stats` frame, i.e. after the endpoint
+      // registered its lifecycle listeners; no sleep-based race remains.
       const feed = await openEventFeed();
-      // Give the SSE listener a moment to attach before the request fires.
-      await sleep(200);
       const marker = `e2e-reject-${Date.now()}`;
       try {
         const before = await logTotal();
@@ -1000,6 +1187,231 @@ async function main(): Promise<void> {
         assert(sseEvents(text).length >= 3, 'frames were dropped while stripping x_opencode');
         assert(text.includes('chat.completion.chunk'), 'stream lost its chat chunks');
         return `${sseEvents(text).length} frames, injected x_opencode stripped`;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+      }
+    });
+
+    /* ------------------------------------------- D-16 recorded-upstream checks */
+    // These use the in-process recording upstream: what matters is the exact request
+    // the gateway forwarded (query string, headers), which the canned mocks cannot see.
+    await check('A-08: the client query string reaches the upstream', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      let detail = '';
+      await withRecorderProvider(upstream, 'rec-query', async () => {
+        const response = await gateway('/v1/messages?beta=true', {
+          body: { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] },
+          userAgent: 'e2e-a08',
+        });
+        assert(response.ok, `status ${response.status}`);
+        // The gateway sends its own upstream user-agent, so match on the path.
+        const calls = upstream.callsByPath('/v1/messages');
+        assert(calls.length === 1, `expected 1 upstream call, got ${calls.length}`);
+        assert(calls[0]!.url === '/v1/messages?beta=true', `upstream received ${calls[0]!.url}`);
+        detail = `upstream url=${calls[0]!.url}`;
+      });
+      return detail;
+    });
+
+    await check('A-08: a query already on the provider base URL is preserved', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      let detail = '';
+      // The provider base URL itself carries a query: joining must append with `&`.
+      await withRecorderProvider(
+        upstream,
+        'rec-query-base',
+        async () => {
+          const response = await gateway('/v1/messages', {
+            body: { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] },
+            userAgent: 'e2e-a08-base',
+          });
+          assert(response.ok, `status ${response.status}`);
+          const calls = upstream.callsByPath('/v1/messages');
+          assert(calls.length === 1, `expected 1 upstream call, got ${calls.length}`);
+          const url = calls[0]!.url;
+          assert(url.includes('key=abc'), `base query lost: ${url}`);
+          assert(!url.includes('?key=abc?'), `second "?" instead of "&": ${url}`);
+          assert(url.startsWith('/v1/messages?'), `path/query join broken: ${url}`);
+          detail = `upstream url=${url}`;
+        },
+        `http://127.0.0.1:${upstream.port}/v1?key=abc`,
+      );
+      return detail;
+    });
+
+    await check('A-09: attribution headers reach the upstream and credentials never do', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      let detail = '';
+      await withRecorderProvider(upstream, 'rec-headers', async () => {
+        const response = await fetch(`${BASE}/v1/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${gatewayKey}`,
+            'user-agent': 'e2e-a09',
+            'openai-organization': 'org-e2e',
+            'openai-project': 'proj-e2e',
+            'http-referer': 'https://ref.example/app',
+            'x-title': 'e2e-title',
+          },
+          body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 }),
+        });
+        assert(response.ok, `status ${response.status}`);
+        const calls = upstream.callsByPath('/v1/chat/completions');
+        assert(calls.length === 1, `expected 1 upstream call, got ${calls.length}`);
+        const headers = calls[0]!.headers;
+        for (const [name, expected] of [
+          ['openai-organization', 'org-e2e'],
+          ['openai-project', 'proj-e2e'],
+          ['http-referer', 'https://ref.example/app'],
+          ['x-title', 'e2e-title'],
+        ] as const) {
+          assert(headers[name] === expected, `${name} not forwarded (got ${headers[name] ?? 'none'})`);
+        }
+        // The gateway key is a gateway credential, not the provider key; the upstream
+        // must only ever see the provider's own key.
+        assert(headers.authorization === `Bearer ${MOCK_KEY}`, `authorization=${headers.authorization}`);
+        assert(headers['x-api-key'] === MOCK_KEY, `x-api-key=${headers['x-api-key']}`);
+        assert(
+          !JSON.stringify(headers).includes(gatewayKey),
+          'the gateway API key was forwarded to the provider',
+        );
+        detail = '4 attribution headers forwarded; gateway key never forwarded';
+      });
+      return detail;
+    });
+
+    await check('A-05: an echoed provider key is redacted and an unknown type normalized', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      // The provider echoes the credential it received and claims a bogus error type.
+      // The `{type:'error', error:{type}}` envelope is the shape whose inner type is
+      // normalized, so this exercises the unknown-type → `api_error` branch.
+      upstream.configure({
+        status: 401,
+        body: JSON.stringify({
+          type: 'error',
+          error: { message: `bad credentials: ${MOCK_KEY}`, type: 'totally_unknown_type' },
+        }),
+      });
+      let detail = '';
+      await withRecorderProvider(upstream, 'rec-scrub', async () => {
+        const response = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+          userAgent: 'e2e-a05-scrub',
+        });
+        const body = (await response.json()) as { error?: { message?: string; type?: string } };
+        assert(response.status === 401, `expected 401, got ${response.status}`);
+        assert(!JSON.stringify(body).includes(MOCK_KEY), `the provider key leaked to the client: ${JSON.stringify(body)}`);
+        assert(body.error?.message?.includes('[redacted]'), `message was not scrubbed: ${body.error?.message}`);
+        assert(body.error?.type === 'api_error', `unknown upstream type was not normalized: ${body.error?.type}`);
+        const row = await findLogByUserAgent('e2e-a05-scrub');
+        assert(row, 'the failed request was never logged');
+        const detailRow = await adminJson<{ log: { errorMessage: string | null } }>(`/logs/${row.id}`);
+        assert(
+          !(detailRow.log.errorMessage ?? '').includes(MOCK_KEY),
+          `the persisted error message kept the key: ${detailRow.log.errorMessage}`,
+        );
+        assert(
+          (detailRow.log.errorMessage ?? '').includes('[redacted]'),
+          `the persisted error message was not scrubbed: ${detailRow.log.errorMessage}`,
+        );
+        detail = 'client + request_logs scrubbed, type api_error';
+      });
+      upstream.reset();
+      return detail;
+    });
+
+    await check('A-05: an oversized upstream message is clamped to 500 chars', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      const huge = `CLAMP-MARKER-${'x'.repeat(200_000)}`;
+      upstream.configure({ status: 500, body: JSON.stringify({ error: { message: huge, type: 'api_error' } }) });
+      let detail = '';
+      await withRecorderProvider(upstream, 'rec-clamp', async () => {
+        const response = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+          userAgent: 'e2e-a05-clamp',
+        });
+        const body = (await response.json()) as { error?: { message?: string } };
+        assert(body.error?.message, 'expected an error message');
+        assert(body.error.message.length <= 500, `client message is ${body.error.message.length} chars`);
+        assert(body.error.message.length > 100, `message was over-truncated: ${body.error.message.length} chars`);
+        const row = await findLogByUserAgent('e2e-a05-clamp');
+        assert(row, 'the clamped failure was never logged');
+        const detailRow = await adminJson<{ log: { errorMessage: string | null } }>(`/logs/${row.id}`);
+        const persisted = detailRow.log.errorMessage ?? '';
+        assert(persisted.length <= 500, `persisted message is ${persisted.length} chars (max 500)`);
+        assert(!persisted.includes('xxxxx'.repeat(200)), 'the 200 kB message was persisted unclamped');
+        detail = `client=${body.error.message.length} chars, persisted=${persisted.length} chars`;
+      });
+      upstream.reset();
+      return detail;
+    });
+
+    await check('A-06: upstream_response_max_bytes aborts a larger buffered body with 502', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      const large = JSON.stringify({ object: 'chat.completion', padding: 'y'.repeat(4_000) });
+      upstream.configure({ status: 200, body: large });
+      await adminJson('/settings', { method: 'PATCH', body: { upstream_response_max_bytes: '1024' } });
+      try {
+        let detail = '';
+        await withRecorderProvider(upstream, 'rec-cap', async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+            userAgent: 'e2e-a06-cap',
+          });
+          const body = (await response.json()) as { error?: { code?: string; message?: string } };
+          assert(response.status === 502, `expected 502, got ${response.status}: ${JSON.stringify(body).slice(0, 200)}`);
+          assert(body.error?.code === 'upstream_response_too_large', `unexpected code ${body.error?.code}`);
+          assert(
+            (body.error?.message ?? '').includes('upstream_response_max_bytes'),
+            `message does not name the setting: ${body.error?.message}`,
+          );
+          const row = await findLogByUserAgent('e2e-a06-cap');
+          assert(row, 'the capped response was never logged');
+          assert(row.status === 502, `log status=${row.status}`);
+          assert(row.errorCode === 'upstream_response_too_large' || row.errorCode === 'api_error', `log code=${row.errorCode}`);
+          detail = `502 ${body.error?.code} for a ${large.length}-byte body (cap 1024)`;
+        });
+        return detail;
+      } finally {
+        await adminJson('/settings', { method: 'PATCH', body: { upstream_response_max_bytes: '0' } });
+        upstream.reset();
+      }
+    });
+
+    await check('A-07: a mixed-line-ending (\\r\\n\\n) SSE frame is forwarded without stalling', async () => {
+      await mockControl(MOCK_A_PORT, { frameTerminator: '\r\n\n' });
+      try {
+        const startedAt = Date.now();
+        const response = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'Count from 1 to 2.' }], stream: true, max_tokens: 8 },
+          userAgent: 'e2e-a07-mixed-eol',
+        });
+        const text = await response.text();
+        const elapsed = Date.now() - startedAt;
+        assert(response.ok, `status ${response.status}`);
+        // If `\r\n\n` were not recognized, frames would buffer until the idle timeout
+        // (`stream_idle_timeout_ms`); a fast, complete body proves the scanner worked.
+        const frames = text.split('\r\n\n').filter((frame) => frame.includes('data:')).length;
+        assert(frames >= 3, `expected >=3 frames terminated by \\r\\n\\n, got ${frames}`);
+        assert(text.includes('chat.completion.chunk'), 'mixed-EOL stream lost its chat chunks');
+        assert(elapsed < 5_000, `mixed-EOL stream took ${elapsed}ms; frames likely stalled on \\n\\n`);
+        const row = await findLogByUserAgent('e2e-a07-mixed-eol');
+        assert(row, 'the mixed-EOL stream was not logged');
+        assert(row.ok === true && row.status === 200, `log status=${row.status} ok=${row.ok}`);
+        return `${frames} frames in ${elapsed}ms, one log row`;
       } finally {
         await mockControl(MOCK_A_PORT, { reset: true });
       }
@@ -1538,6 +1950,83 @@ async function main(): Promise<void> {
       }
     });
 
+    await check('A-14: an upstream 501 (any 5xx) fails over to the next provider', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      await mockControl(MOCK_B_PORT, { reset: true });
+      upstream.reset();
+      // 501 is not in the old retry list, so this fails over only if every 5xx is retryable.
+      upstream.configure({ status: 501, body: JSON.stringify({ error: { message: 'not implemented', type: 'api_error' } }) });
+      await adminJson('/settings', { method: 'PATCH', body: { rotation_strategy: 'priority' } });
+      await adminJson('/providers', {
+        body: { id: 'fo501-a', name: 'FO501 A', baseUrl: upstream.base, apiKey: MOCK_KEY, priority: 1 },
+      });
+      await adminJson('/providers', { body: { id: 'fo501-b', name: 'FO501 B', baseUrl: MOCK_B, apiKey: MOCK_KEY, priority: 2 } });
+      try {
+        let detail = '';
+        await withOnlyProviders(['fo501-a', 'fo501-b'], async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+          });
+          const body = (await response.json()) as { choices?: Array<{ message?: { content?: string } }> };
+          assert(response.ok, `expected failover success, got ${response.status}: ${JSON.stringify(body).slice(0, 150)}`);
+          assert((body.choices?.[0]?.message?.content ?? '').includes('mockB'), 'the healthy provider did not serve the failover');
+          const attempts = Number(response.headers.get('x-opencode-router-attempts'));
+          assert(attempts === 2, `expected 2 attempts, got ${attempts}`);
+          assert(
+            response.headers.get('x-opencode-router-provider') === 'fo501-b',
+            `served by ${response.headers.get('x-opencode-router-provider')}`,
+          );
+          detail = '501 → next provider, attempts=2';
+        });
+        return detail;
+      } finally {
+        upstream.reset();
+        await adminJson('/settings', { method: 'PATCH', body: { rotation_strategy: 'round-robin' } });
+        await adminJson('/providers/fo501-a', { method: 'DELETE' });
+        await adminJson('/providers/fo501-b', { method: 'DELETE' });
+      }
+    });
+
+    await check('A-13: wrong method → 405 + Allow, unknown path → 404, one log row each', async () => {
+      const before = await logTotal();
+
+      const put = await fetch(`${BASE}/v1/chat/completions`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${gatewayKey}`, 'user-agent': 'e2e-a13-put' },
+        body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'ping' }] }),
+      });
+      const putBody = (await put.json()) as { error?: { code?: string } };
+      assert(put.status === 405, `PUT expected 405, got ${put.status}: ${JSON.stringify(putBody)}`);
+      assert(put.headers.get('allow') === 'POST', `PUT Allow=${put.headers.get('allow')}`);
+      assert(putBody.error?.code === 'method_not_allowed', `PUT code=${putBody.error?.code}`);
+
+      const options = await fetch(`${BASE}/v1/chat/completions`, {
+        method: 'OPTIONS',
+        headers: { authorization: `Bearer ${gatewayKey}`, 'user-agent': 'e2e-a13-options' },
+      });
+      await options.text();
+      assert(options.status === 405, `OPTIONS expected 405, got ${options.status}`);
+      assert(options.headers.get('allow') === 'POST', `OPTIONS Allow=${options.headers.get('allow')}`);
+
+      const unknown = await fetch(`${BASE}/v1/nope`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${gatewayKey}`, 'user-agent': 'e2e-a13-unknown' },
+      });
+      const unknownBody = (await unknown.json()) as { error?: { code?: string } };
+      assert(unknown.status === 404, `GET /v1/nope expected 404, got ${unknown.status}`);
+      assert(unknownBody.error?.code === 'unknown_endpoint', `nope code=${unknownBody.error?.code}`);
+      assert(unknown.headers.get('allow') === null, 'unknown paths must not advertise Allow');
+
+      // Three requests, three log rows: the catch-all must not duplicate rows.
+      const after = await waitForLogTotalStable(before + 3);
+      assert(after === before + 3, `expected exactly 3 new log rows, delta=${after - before}`);
+      const putRow = await findLogByUserAgent('e2e-a13-put');
+      assert(putRow, 'the 405 response was never logged');
+      assert(putRow.status === 405 && putRow.errorCode === 'method_not_allowed', `405 row status=${putRow.status} code=${putRow.errorCode}`);
+      return 'PUT/OPTIONS 405 + Allow: POST, GET /v1/nope 404, 3 log rows';
+    });
+
     await check('short request_timeout_ms → 504 upstream_timeout, logged and attributed', async () => {
       await mockControl(MOCK_A_PORT, { reset: true });
       await mockControl(MOCK_A_PORT, { delayMs: 5_000 });
@@ -1600,17 +2089,64 @@ async function main(): Promise<void> {
       }
     });
 
+    await check('A-01: retry-after is clamped to one hour', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      // Beyond the cap: an hour of cooldown is the documented maximum.
+      await mockControl(MOCK_A_PORT, { retryAfterSeconds: 31_536_000 });
+      await adminJson('/settings', { method: 'PATCH', body: { provider_cooldown_ms: '1000' } });
+      await adminJson('/providers', { body: { id: 'ra-clamp', name: 'RA Clamp', baseUrl: MOCK_A, apiKey: MOCK_KEY, priority: 1 } });
+      try {
+        let detail = '';
+        await withOnlyProviders(['ra-clamp'], async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'retry after clamp' }], max_tokens: 8 },
+          });
+          const body = (await response.json()) as { error?: { code?: string } };
+          assert(response.status === 429, `expected 429, got ${response.status}: ${JSON.stringify(body).slice(0, 150)}`);
+          assert(body.error?.code === 'all_providers_rate_limited', `unexpected code ${body.error?.code}`);
+          assert(response.headers.get('retry-after') === '3600', `retry-after=${response.headers.get('retry-after')}`);
+          const list = await adminJson<{ providers: Array<{ id: string; cooldownUntil: number | null }> }>('/providers');
+          const row = list.providers.find((provider) => provider.id === 'ra-clamp');
+          assert(row?.cooldownUntil !== null && row?.cooldownUntil !== undefined, 'no cooldown was recorded');
+          const remaining = row.cooldownUntil - Date.now();
+          assert(remaining <= 3_600_000 + 5_000, `cooldown=${remaining}ms exceeds the one-hour cap`);
+          assert(remaining > 3_500_000, `cooldown=${remaining}ms is not ~1h; the raw value was not clamped`);
+          detail = `retry-after 31536000s → cooldown ${Math.round(remaining / 1000)}s (cap 3600s)`;
+        });
+        return detail;
+      } finally {
+        // Disable before resetting the mock: otherwise the recovery sweep would probe it.
+        await adminJson('/providers/ra-clamp', { method: 'PATCH', body: { enabled: false } });
+        await mockControl(MOCK_A_PORT, { reset: true });
+        await adminJson('/providers/ra-clamp', { method: 'DELETE' });
+        await adminJson('/settings', { method: 'PATCH', body: { provider_cooldown_ms: '60000' } });
+      }
+    });
+
     await check('all providers dead → 502 all_providers_failed', async () => {
       await adminJson('/providers/primary', { method: 'PATCH', body: { baseUrl: DEAD_UPSTREAM } });
       await adminJson('/providers/secondary', { method: 'PATCH', body: { baseUrl: DEAD_UPSTREAM } });
       try {
         const response = await gateway('/v1/chat/completions', {
           body: { model: MODEL, messages: [{ role: 'user', content: 'nobody home' }], max_tokens: 8 },
+          userAgent: 'e2e-a02-total-failure',
         });
         const body = (await response.json()) as { error?: { code?: string } };
         assert(response.status === 502, `expected 502, got ${response.status}`);
         assert(body.error?.code === 'all_providers_failed', `unexpected code ${body.error?.code}`);
-        return '502 all_providers_failed';
+        // A-02: real attempts happened, so the aggregated failure must stay attributed.
+        const attempts = Number(response.headers.get('x-opencode-router-attempts'));
+        assert(attempts >= 1, `attempts header=${response.headers.get('x-opencode-router-attempts')}`);
+        const providerId = response.headers.get('x-opencode-router-provider');
+        assert(providerId === 'secondary', `provider header=${providerId}, expected the last attempted provider`);
+        assert(response.headers.get('x-opencode-router-name') === 'Mock B', `name header=${response.headers.get('x-opencode-router-name')}`);
+        assert(response.headers.get('x-opencode-router-request-id'), 'missing request id header');
+        const row = await findLogByUserAgent('e2e-a02-total-failure');
+        assert(row, 'the aggregated failure was never logged');
+        assert(row.status === 502 && row.errorCode === 'all_providers_failed', `row status=${row.status} code=${row.errorCode}`);
+        assert(row.providerId === 'secondary', `log providerId=${row.providerId}, expected the last attempted provider`);
+        assert(row.attempts === attempts, `log attempts=${row.attempts} != header ${attempts}`);
+        return `502 attributed to secondary, attempts=${attempts}, 3 router headers`;
       } finally {
         await adminJson('/providers/primary', { method: 'PATCH', body: { baseUrl: MOCK_A } });
         await adminJson('/providers/secondary', { method: 'PATCH', body: { baseUrl: MOCK_B } });
@@ -1695,8 +2231,56 @@ async function main(): Promise<void> {
       return `requests=${body.totals.requests} tokens=${body.totals.tokensTotal} last60s=${body.requestsLast60s}/${body.errorsLast60s}`;
     });
 
+    await check('A-03/B-17: activeRequests counts the whole gateway lifecycle and matches health', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      let detail = '';
+      await withRecorderProvider(upstream, 'rec-active', async () => {
+        // A slow proxied call keeps the counter at 1 while it is in flight.
+        upstream.reset();
+        upstream.configure({ delayMs: 1_500 });
+        const slow = gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping slow' }], max_tokens: 8 },
+        });
+        await sleep(400);
+        const during = await adminJson<{ activeRequests: number; health: { activeRequests: number } }>('/stats?window=1h');
+        assert(during.activeRequests === 1, `activeRequests during a proxied call=${during.activeRequests}, expected 1`);
+        // B-17: the cached body and the live health field must agree in one response.
+        assert(
+          during.health.activeRequests === during.activeRequests,
+          `health.activeRequests=${during.health.activeRequests} != activeRequests=${during.activeRequests}`,
+        );
+        const response = await slow;
+        assert(response.ok, `slow request failed: ${response.status}`);
+        upstream.configure({});
+
+        // The models path uses the same gateway onRequest/onResponse counter. It answers
+        // from the local catalog, so a single in-flight sample races the handler; assert
+        // the invariants that are observable from HTTP: the burst never drives the
+        // counter negative and it returns to 0 when the gateway is idle again.
+        const modelsResponses = await Promise.all(
+          Array.from({ length: 12 }, () =>
+            fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}`, connection: 'keep-alive' } }),
+          ),
+        );
+        assert(modelsResponses.every((entry) => entry.status === 200), 'a models request failed');
+        await Promise.all(modelsResponses.map((entry) => entry.text()));
+        const idleDeadline = Date.now() + 3_000;
+        let idle = 99;
+        while (Date.now() < idleDeadline) {
+          idle = (await adminJson<{ activeRequests: number }>('/stats?window=1h')).activeRequests;
+          if (idle === 0) break;
+          await sleep(100);
+        }
+        assert(idle === 0, `activeRequests after completion=${idle}, expected 0 (never negative)`);
+        detail = '1 during a slow proxied call (health agrees), 0 after; 12 models requests left it at 0';
+      });
+      return detail;
+    });
+
     await check('request detail exposes attempt timeline', async () => {
-      const logs = await adminJson<{ logs: Array<{ id: string; attempts: number }> }>('/logs?limit=50');
+      // Look past recent non-proxied rows (models, 405s) for one with attempts.
+      const logs = await adminJson<{ logs: Array<{ id: string; attempts: number }> }>('/logs?limit=500');
       const target = logs.logs.find((log) => log.attempts > 0);
       assert(target, 'no proxied log rows with attempts recorded');
       const detail = await adminJson<{ attempts: Array<{ providerId: string; ok: boolean }> }>(`/logs/${target.id}`);
@@ -1723,6 +2307,13 @@ async function main(): Promise<void> {
           /* aborted */
         }
       })();
+      // Wait for the deterministic initial frame instead of racing listener attach.
+      let ready = false;
+      for (let attempt = 0; attempt < 100 && !ready; attempt += 1) {
+        ready = events.join('').includes('event: stats');
+        if (!ready) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert(ready, 'events endpoint never delivered its initial stats frame');
       await gateway('/v1/chat/completions', {
         body: { model: MODEL, messages: [{ role: 'user', content: 'live event ping' }], max_tokens: 8 },
       });
@@ -1735,6 +2326,55 @@ async function main(): Promise<void> {
       assert(joined.includes('request:start'), 'missing request:start event');
       assert(joined.includes('request:end'), 'missing request:end event');
       return 'received request:start + request:end';
+    });
+
+    await check('A-11: an oversized body returns 413 payload_too_large with no FST_ERR_ code', async () => {
+      let detail = '';
+      await withAltServer({ BODY_LIMIT: '512' }, async (base) => {
+        const altCookie = await altLogin(base);
+        // The gateway refuses traffic without a key; create one on this throw-away server.
+        const keyResponse = await fetch(`${base}/admin/api/keys`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: altCookie },
+          body: JSON.stringify({ name: 'a11' }),
+        });
+        assert(keyResponse.ok, `creating the alt gateway key failed: ${keyResponse.status}`);
+        const altGatewayKey = ((await keyResponse.json()) as { plaintext: string }).plaintext;
+        const altJson = async <T>(path: string): Promise<T> => {
+          const response = await fetch(`${base}/admin/api${path}`, { headers: { cookie: altCookie } });
+          assert(response.ok, `alt ${path} → ${response.status}`);
+          return (await response.json()) as T;
+        };
+        const before = (await altJson<{ total: number }>('/logs?limit=1')).total;
+        const response = await fetch(`${base}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${altGatewayKey}`, 'user-agent': 'e2e-a11-413' },
+          body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'z'.repeat(2_000) }] }),
+        });
+        const text = await response.text();
+        assert(response.status === 413, `expected 413, got ${response.status}: ${text.slice(0, 200)}`);
+        const body = JSON.parse(text) as { error?: { code?: string; message?: string } };
+        assert(body.error?.code === 'payload_too_large', `unexpected code ${body.error?.code}`);
+        assert(body.error?.message?.includes('512'), `message does not state the configured limit: ${body.error?.message}`);
+        assert(!text.includes('FST_ERR_'), `the Fastify internal error code leaked: ${text.slice(0, 200)}`);
+
+        // Exactly one request_logs row, written by the gateway error handler.
+        const deadline = Date.now() + 5_000;
+        let total = before;
+        while (Date.now() < deadline) {
+          total = (await altJson<{ total: number }>('/logs?limit=1')).total;
+          if (total >= before + 1) break;
+          await sleep(100);
+        }
+        assert(total === before + 1, `expected exactly one new log row, delta=${total - before}`);
+        const logs = await altJson<{ logs: Array<{ status: number; errorCode: string | null; userAgent: string | null }> }>('/logs?limit=10');
+        const row = logs.logs.find((entry) => entry.userAgent === 'e2e-a11-413');
+        assert(row, 'the 413 request was never logged');
+        assert(row.status === 413, `log status=${row.status}, expected 413`);
+        assert(row.errorCode === 'payload_too_large', `log errorCode=${row.errorCode}`);
+        detail = '413 payload_too_large, no FST_ERR_ string, one log row';
+      });
+      return detail;
     });
 
     /* ----------------------------------------------------------------- settings */
@@ -1821,11 +2461,20 @@ async function main(): Promise<void> {
       const line = text.split('\r\n').find((entry) => entry.includes(marker));
       assert(line, 'marker user-agent missing from the CSV export');
       assert(line.includes(`'${marker}`), `formula cell was not prefixed with a quote: ${line}`);
-      assert(csv.headers.get('x-export-truncated') === null, 'unexpected truncation header below the 500-row cap');
       const json = await admin('/logs/export?format=json');
       const payload = (await json.json()) as { count: number; total: number; truncated: boolean };
-      assert(payload.truncated === false, 'export claims truncation with fewer than 500 rows');
-      assert(payload.count === payload.total, `count ${payload.count} != total ${payload.total}`);
+      // The export caps at 500 rows; this run is longer than that, so the flags must
+      // agree with the cap instead of pretending the export is complete.
+      if (payload.total > 500) {
+        assert(payload.truncated === true, `export claims no truncation with ${payload.total} rows`);
+        assert(payload.count === 500, `export count=${payload.count}, expected the 500-row cap`);
+        assert(csv.headers.get('x-export-truncated') === 'true', 'missing x-export-truncated on a capped export');
+      } else {
+        assert(payload.truncated === false, 'export claims truncation below the cap');
+        assert(payload.count === payload.total, `count ${payload.count} != total ${payload.total}`);
+        assert(csv.headers.get('x-export-truncated') === null, 'unexpected truncation header below the cap');
+      }
+      assert(line, 'the marker row disappeared from the capped export');
       return `'${marker} escaped; count=total=${payload.count}, truncated=false`;
     });
 
@@ -1950,7 +2599,358 @@ async function main(): Promise<void> {
       assert(current.ok, `the current session was revoked (${current.status})`);
       return `revoked=${revoke.revoked}, stale cookie 401, current session intact`;
     });
+
+    /* ------------------------------------------------- D-16 admin/API coverage */
+
+    await check('B-20: /admin/api/diagnostics requires a session and reports the documented shape', async () => {
+      const unauth = await admin('/diagnostics', { auth: false });
+      assert(unauth.status === 401, `unauthenticated diagnostics expected 401, got ${unauth.status}`);
+
+      const report = await adminJson<{
+        scheduler: { running: boolean; lastSyncAt: number | null; nextSyncInMs: number | null };
+        storage: {
+          dbPath: string;
+          walSizeBytes: number;
+          dbSizeBytes: number;
+          busyTimeoutMs: number;
+          logRows: number;
+          attemptRows: number;
+          sessionRows: number;
+          oldestLogTs: number | null;
+        };
+        checks: Array<{ id: string; status: string; detail: string }>;
+      }>('/diagnostics');
+
+      assert(report.scheduler.running === true, 'scheduler should be running');
+      for (const [field, value] of Object.entries(report.storage)) {
+        if (field === 'dbPath') {
+          assert(typeof value === 'string' && value.length > 0, 'storage.dbPath missing');
+          continue;
+        }
+        if (field === 'oldestLogTs') {
+          assert(value === null || typeof value === 'number', `storage.oldestLogTs=${String(value)}`);
+          continue;
+        }
+        assert(typeof value === 'number' && Number.isFinite(value), `storage.${field}=${String(value)}`);
+      }
+      assert(report.storage.logRows > 0, 'storage.logRows should count the traffic this run produced');
+      assert(report.storage.busyTimeoutMs > 0, `storage.busyTimeoutMs=${report.storage.busyTimeoutMs} (B-04 pragma missing)`);
+      // The seven documented checks, in order (docs/SPEC.md §3).
+      assert(
+        report.checks.map((entry) => entry.id).join(',') ===
+          'password.default,providers.enabled,keys.active,models.enabled,version.schema,clock.skew,providers.cooldown',
+        `unexpected checks: ${report.checks.map((entry) => entry.id).join(',')}`,
+      );
+      assert(
+        report.checks.every((entry) => entry.status === 'ok' || entry.status === 'warn' || entry.status === 'fail'),
+        'every check needs an ok/warn/fail status',
+      );
+      assert(
+        report.checks.every((entry) => typeof entry.detail === 'string' && entry.detail.length > 0),
+        'every check needs a detail line',
+      );
+      // This run uses the default password and has providers/keys/models configured,
+      // so only the password check is expected to warn.
+      const warns = report.checks.filter((entry) => entry.status !== 'ok').map((entry) => entry.id);
+      assert(warns.includes('password.default'), `expected password.default to warn, warns=${warns.join(',') || 'none'}`);
+      assert(
+        !JSON.stringify(report).includes(MOCK_KEY),
+        'diagnostics leaked provider key material',
+      );
+      return `401 unauth, 7 checks, warns=${warns.join(',')}`;
+    });
+
+    await check('B-20: diagnostics on a fresh DB reports the documented warn checks', async () => {
+      let detail = '';
+      await withAltServer({}, async (base) => {
+        const altCookie = await altLogin(base);
+        const report = (await (
+          await fetch(`${base}/admin/api/diagnostics`, { headers: { cookie: altCookie } })
+        ).json()) as { scheduler: { running: boolean }; storage: { logRows: number }; checks: Array<{ id: string; status: string }> };
+        assert(report.scheduler.running === true, 'fresh server scheduler not running');
+        assert(report.storage.logRows === 0, `fresh DB has ${report.storage.logRows} log rows`);
+        const statuses = new Map(report.checks.map((entry) => [entry.id, entry.status]));
+        for (const id of ['password.default', 'providers.enabled', 'keys.active', 'models.enabled']) {
+          assert(statuses.get(id) === 'warn', `fresh DB check ${id}=${statuses.get(id)}, expected warn`);
+        }
+        assert(statuses.get('clock.skew') === 'ok', `fresh DB clock.skew=${statuses.get('clock.skew')}`);
+        detail = 'fresh DB warns on password/providers/keys/models';
+      });
+      return detail;
+    });
+
+    await check('B-15: cross-site mutations are rejected, same-origin and login are not', async () => {
+      const before = await adminJson<{ settings: Record<string, string> }>('/settings');
+      const originalRetention = before.settings.log_retention_days;
+
+      const crossSite = await admin('/settings', {
+        method: 'PATCH',
+        body: { log_retention_days: '11' },
+        headers: { origin: 'https://evil.example' },
+      });
+      const crossBody = (await crossSite.json()) as { error?: { code?: string } };
+      assert(crossSite.status === 403, `cross-origin PATCH expected 403, got ${crossSite.status}`);
+      assert(crossBody.error?.code === 'cross_site_request', `unexpected code ${crossBody.error?.code}`);
+      const afterReject = await adminJson<{ settings: Record<string, string> }>('/settings');
+      assert(
+        afterReject.settings.log_retention_days === originalRetention,
+        `the rejected cross-site mutation still changed the setting (${afterReject.settings.log_retention_days})`,
+      );
+
+      const secFetch = await admin('/settings', {
+        method: 'PATCH',
+        body: { log_retention_days: '11' },
+        headers: { 'sec-fetch-site': 'cross-site' },
+      });
+      await secFetch.text();
+      assert(secFetch.status === 403, `Sec-Fetch-Site: cross-site expected 403, got ${secFetch.status}`);
+
+      // Same-origin and header-less mutations keep working (curl, e2e, dashboard).
+      const sameOrigin = await admin('/settings', {
+        method: 'PATCH',
+        body: { log_retention_days: '12' },
+        headers: { origin: `http://127.0.0.1:${PORT}` },
+      });
+      assert(sameOrigin.ok, `same-origin PATCH failed: ${sameOrigin.status}`);
+      const afterAllowed = await adminJson<{ settings: Record<string, string> }>('/settings');
+      assert(afterAllowed.settings.log_retention_days === '12', `same-origin PATCH did not apply: ${afterAllowed.settings.log_retention_days}`);
+
+      const headerless = await admin('/settings', { method: 'PATCH', body: { log_retention_days: originalRetention ?? '30' } });
+      assert(headerless.ok, `header-less PATCH failed: ${headerless.status}`);
+
+      // The login endpoint must stay reachable cross-site (the guard covers sessions only).
+      const crossLogin = await admin('/login', {
+        body: { password: '123456' },
+        auth: false,
+        headers: { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
+      });
+      assert(crossLogin.ok, `cross-site login was gated: ${crossLogin.status}`);
+      return '403 cross_site_request (Origin + Sec-Fetch-Site), no state change; same-origin/header-less/login fine';
+    });
+
+    await check('B-11: apiKey validation rejects control characters, newlines and over-long values', async () => {
+      const cases: Array<[label: string, apiKey: string]> = [
+        ['control char', 'a\u0001b'],
+        ['newline', 'line\nbreak'],
+        ['over-long', 'k'.repeat(4_097)],
+      ];
+      for (const [label, apiKey] of cases) {
+        const response = await admin('/providers', {
+          body: { id: `bad-key-${label.replace(/\W+/g, '-')}`, name: 'Bad Key', baseUrl: MOCK_A, apiKey },
+        });
+        const text = await response.text();
+        assert(response.status === 400, `${label}: expected 400, got ${response.status}: ${text.slice(0, 200)}`);
+        // The rejection must never echo the submitted value.
+        assert(!text.includes(apiKey.slice(0, 20)), `${label}: the rejected apiKey was echoed back`);
+        assert(!text.includes('\u0001'), `${label}: a control character reached the response`);
+      }
+      // A clean key still saves.
+      const ok = await adminJson<{ provider: { id: string } }>('/providers', {
+        body: { id: 'good-key-e2e', name: 'Good Key', baseUrl: MOCK_A, apiKey: MOCK_KEY, enabled: false },
+      });
+      assert(ok.provider.id === 'good-key-e2e', 'a valid apiKey was rejected');
+      await adminJson('/providers/good-key-e2e', { method: 'DELETE' });
+      return '400 for control char / newline / 4097 chars, no echo; valid key accepted';
+    });
+
+    await check('B-12: the SSRF guard rejects CGNAT, protocol-assignment and benchmarking ranges', async () => {
+      let detail = '';
+      // The main harness allows private hosts for the loopback mocks; a throw-away
+      // server with the guard enabled is where the extended ranges are observable.
+      await withAltServer({}, async (base) => {
+        const altCookie = await altLogin(base);
+        const seen: string[] = [];
+        for (const [index, baseUrl] of ['http://100.64.0.1/v1', 'http://192.0.0.5/v1', 'http://198.18.0.7/v1'].entries()) {
+          const response = await fetch(`${base}/admin/api/providers`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', cookie: altCookie },
+            body: JSON.stringify({ id: `ssrf-${index}`, name: 'SSRF', baseUrl, apiKey: MOCK_KEY }),
+          });
+          const body = (await response.json()) as { error?: { code?: string } };
+          assert(response.status === 400, `${baseUrl} expected 400, got ${response.status}`);
+          assert(body.error?.code === 'invalid_request', `${baseUrl} code=${body.error?.code}`);
+          seen.push(baseUrl);
+        }
+        detail = `400 for ${seen.join(', ')}`;
+      });
+      return detail;
+    });
+
+    await check('B-13: the shared sync/probe path refuses a stored loopback provider (SSRF guard)', async () => {
+      // Route-level creation guards are covered above; this proves the *shared*
+      // `syncProviderModels`/`probeAndRecord` path that the scheduler also calls. The
+      // row has to be persisted by a guard-disabled harness first (this one allows
+      // private hosts for its mocks), then read back by a server with the guard on.
+      let detail = '';
+      const legacyId = 'legacy-loop';
+      await adminJson('/providers', {
+        body: { id: legacyId, name: 'Legacy Loopback', baseUrl: `http://127.0.0.1:${MOCK_A_PORT}/v1`, apiKey: MOCK_KEY, enabled: true, priority: 0 },
+      });
+      try {
+        const altPort = Number(process.env.E2E_ALT_PORT ?? (await freePort()));
+        const alt = startServer(dataDir, { port: altPort, env: { PROVIDER_ALLOW_PRIVATE_HOSTS: 'false' } });
+        collect(alt);
+        try {
+          await waitForReady(`http://127.0.0.1:${altPort}/health`, alt, `guarded server on ${altPort}`);
+          const altCookie = await altLogin(`http://127.0.0.1:${altPort}`);
+          const servedBefore = (await mockStats(MOCK_A_PORT)).served;
+          for (const path of ['/models/sync', '/providers/legacy-loop/sync-models']) {
+            const response = await fetch(`http://127.0.0.1:${altPort}/admin/api${path}`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', cookie: altCookie },
+              body: JSON.stringify(path === '/models/sync' ? { providerId: legacyId } : {}),
+            });
+            const body = (await response.json()) as { error?: { code?: string; message?: string } };
+            assert(
+              response.status === 400,
+              `${path} expected 400 from the SSRF guard, got ${response.status}: ${JSON.stringify(body).slice(0, 200)}`,
+            );
+            assert(body.error?.code === 'invalid_request', `${path} code=${body.error?.code}`);
+            assert(
+              (body.error?.message ?? '').includes('PROVIDER_ALLOW_PRIVATE_HOSTS'),
+              `${path} message is not the SSRF guard message: ${body.error?.message}`,
+            );
+          }
+          // The guard runs before the fetch: the mock upstream must see no traffic.
+          const servedAfter = (await mockStats(MOCK_A_PORT)).served;
+          assert(servedAfter === servedBefore, `the guarded sync reached the network (${servedBefore} → ${servedAfter})`);
+          detail = `both sync paths → 400 invalid_request, mock served ${servedBefore}→${servedAfter}`;
+        } finally {
+          await stop(alt);
+        }
+      } finally {
+        await adminJson(`/providers/${legacyId}`, { method: 'DELETE' }).catch(() => undefined);
+      }
+      return detail;
+    });
+
+    await check('B-05/B-06: sync handles an unrecognized catalog, prunes an explicit empty one, and covers every provider', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      let detail = '';
+      upstream.reset();
+      // Force a clean recorder state: earlier checks leave a canned status behind.
+      upstream.configure({ status: 200 });
+      // Substantial endpoint: the recorder answers `/models` with a real catalog.
+      await adminJson('/providers', {
+        body: { id: 'rec-sync', name: 'Recorder Sync', baseUrl: upstream.base, apiKey: MOCK_KEY, enabled: true, priority: 0 },
+      });
+      const baseline = await adminJson<{ providers: Array<{ id: string }>; syncProviderId: string | null; syncedAt: number | null }>('/models');
+      try {
+        // 1. `{}` is not an empty catalog: keep the rows and warn.
+        upstream.configure({ status: 200, body: '{}' });
+        const unrecognized = await adminJson<{ warning?: string; total: number }>('/models/sync', {
+          body: { providerId: 'rec-sync' },
+        });
+        assert(unrecognized.warning, 'an unrecognized catalog must carry a warning');
+        const afterUnrecognized = await adminJson<{ providers: Array<{ id: string }>; syncedAt: number | null }>('/models');
+        assert(
+          afterUnrecognized.providers.length === baseline.providers.length,
+          `an unrecognized catalog pruned rows: ${baseline.providers.length} → ${afterUnrecognized.providers.length}`,
+        );
+
+        // 2. A real catalog first, so the prune below has rows to remove.
+        upstream.configure({ status: 200 });
+        const populated = await adminJson<{ added: number; total: number }>('/models/sync', { body: { providerId: 'rec-sync' } });
+        assert(populated.total > 0, `the recorder catalog was not synced: ${JSON.stringify(populated)}`);
+
+        // 3. An explicit empty array is a legitimate empty catalog: it prunes.
+        upstream.configure({ status: 200, body: JSON.stringify({ data: [] }) });
+        const pruned = await adminJson<{ removed: number; total: number; warning?: string }>('/models/sync', {
+          body: { providerId: 'rec-sync' },
+        });
+        assert(!pruned.warning, `an explicit empty catalog must not warn: ${pruned.warning}`);
+        assert(pruned.removed > 0, `expected the explicit empty catalog to prune, removed=${pruned.removed}`);
+        // Manual rows are never pruned, so count only the synced catalog rows.
+        const afterPrune = await adminJson<{ models: Array<{ id: string; source?: string }> }>('/models');
+        const syncedAfter = afterPrune.models.filter((model) => model.id.startsWith('recorded/'));
+        assert(syncedAfter.length === 0, `synced catalog not emptied: ${syncedAfter.map((model) => model.id).join(',')}`);
+
+        // 4. A bare sync covers every enabled provider (AD-17/B-06).
+        upstream.configure({});
+        const all = await adminJson<{ providers: Array<{ providerId: string; ok: boolean }>; total: number }>('/models/sync', {
+          body: {},
+        });
+        assert(Array.isArray(all.providers) && all.providers.length >= 3, `expected >=3 provider outcomes, got ${all.providers?.length}`);
+        assert(all.providers.some((outcome) => outcome.providerId === 'rec-sync'), 'the recorder provider was not synced');
+        assert(all.providers.every((outcome) => typeof outcome.ok === 'boolean'), 'each outcome needs an ok flag');
+        detail = `{} kept ${afterUnrecognized.providers.length} rows + warning, {"data":[]} pruned ${pruned.removed}, bare sync covered ${all.providers.length} providers`;
+      } finally {
+        await adminJson('/providers/rec-sync', { method: 'DELETE' });
+        // Restore the canonical catalog for the checks that follow.
+        await adminJson('/models/sync', { body: { providerId: 'primary' } });
+        upstream.reset();
+      }
+      return detail;
+    });
+
+    await check('B-16: /audit and /activity reject junk limits like /logs', async () => {
+      for (const path of ['/audit?limit=abc', '/audit?limit=-1', '/activity?limit=0', '/activity?limit=1000']) {
+        const response = await admin(path);
+        const body = (await response.json()) as { error?: { code?: string } };
+        assert(response.status === 400, `${path} expected 400, got ${response.status}`);
+        assert(body.error?.code === 'invalid_request', `${path} code=${body.error?.code}`);
+      }
+      for (const path of ['/audit', '/audit?limit=20', '/activity?limit=20']) {
+        const response = await admin(path);
+        assert(response.ok, `${path} expected 200, got ${response.status}`);
+      }
+      return '400 for limit=abc/-1/0/1000, defaults still fine';
+    });
+
+    await check('B-18: the log model filter is a case-insensitive contains match with literal % and _', async () => {
+      // Produce one chat request so a row with `opencode/flint-40b-free` exists now.
+      await gateway('/v1/chat/completions', {
+        body: { model: MODEL, messages: [{ role: 'user', content: 'model filter' }], max_tokens: 8 },
+        userAgent: 'e2e-b18-model-filter',
+      });
+      const contains = await adminJson<{ logs: Array<{ model: string | null }>; total: number }>('/logs?model=flint&limit=50');
+      assert(contains.total > 0, 'model=flint matched nothing');
+      // `limit` is capped at 50 per page, so the page carries min(total, 50) rows.
+      assert(contains.logs.length > 0, 'model=flint returned an empty page');
+      assert(
+        contains.logs.length <= contains.total,
+        `page=${contains.logs.length} exceeds total=${contains.total}`,
+      );
+      assert(contains.logs.length === Math.min(contains.total, 50), `page=${contains.logs.length} vs total=${contains.total}`);
+      assert(
+        contains.logs.every((row) => (row.model ?? '').toLowerCase().includes('flint')),
+        'a contains filter returned a row without the substring',
+      );
+      const upper = await adminJson<{ total: number }>('/logs?model=FLINT&limit=5');
+      assert(upper.total === contains.total, `case-insensitive match failed: FLINT=${upper.total} vs flint=${contains.total}`);
+
+      // SQL LIKE metacharacters are literal, so `%` cannot match everything.
+      const wildcard = await adminJson<{ total: number; logs: Array<{ model: string | null }> }>('/logs?model=%25&limit=50');
+      const totalLogs = await logTotal();
+      assert(wildcard.total === 0, `model=% matched ${wildcard.total} rows; % must be literal`);
+      assert(wildcard.total < totalLogs, 'model=% behaved like a wildcard');
+      const underscore = await adminJson<{ total: number }>('/logs?model=_&limit=5');
+      assert(underscore.total === 0, `model=_ matched ${underscore.total} rows; _ must be literal`);
+      return `flint=${contains.total} (== page), FLINT=${upper.total}, %%=0, _=0`;
+    });
+
+    await check('B-10: deleting the syncing provider clears syncProviderId', async () => {
+      const created = await adminJson<{ provider: { id: string } }>('/providers', {
+        body: { id: 'sync-owner', name: 'Sync Owner', baseUrl: MOCK_B, apiKey: MOCK_KEY, enabled: true, priority: 0 },
+      });
+      assert(created.provider.id === 'sync-owner', 'provider not created');
+      await adminJson('/models/sync', { body: { providerId: 'sync-owner' } });
+      const synced = await adminJson<{ syncProviderId: string | null }>('/models');
+      assert(synced.syncProviderId === 'sync-owner', `syncProviderId=${synced.syncProviderId}, expected sync-owner`);
+
+      await adminJson('/providers/sync-owner', { method: 'DELETE' });
+      const after = await adminJson<{ syncProviderId: string | null }>('/models');
+      assert(after.syncProviderId === null, `syncProviderId still points at the deleted provider: ${after.syncProviderId}`);
+
+      // Leave a coherent catalog behind for the remaining checks.
+      await adminJson('/models/sync', { body: { providerId: 'primary' } });
+      const restored = await adminJson<{ syncProviderId: string | null }>('/models');
+      assert(restored.syncProviderId === 'primary', `catalog not restored: ${restored.syncProviderId}`);
+      return 'deleted syncing provider → syncProviderId null, catalog restored';
+    });
   } finally {
+    if (recorder) await recorder.close();
     for (const child of children.reverse()) await stop(child);
     rmSync(dataDir, { recursive: true, force: true });
   }

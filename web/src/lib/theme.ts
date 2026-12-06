@@ -67,12 +67,6 @@ export function setTheme(theme: Theme): void {
   applyTheme(theme);
 }
 
-export function toggleTheme(): Theme {
-  const next: Theme = getTheme() === 'dark' ? 'light' : 'dark';
-  applyTheme(next);
-  return next;
-}
-
 /** Called once from main.tsx before React renders. */
 export function initTheme(): Theme {
   const stored = readStored();

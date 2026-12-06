@@ -3,8 +3,21 @@ import { X } from 'lucide-react';
 import { Button } from './Button';
 import { IconButton } from './Button';
 import { useDialogFocus } from '../../lib/useDialogFocus';
+import { createScrollLock, type ScrollLock } from '../../lib/scroll-lock';
 
 export type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
+
+/**
+ * One lock shared by every modal: a second stacked modal must not capture `hidden` as
+ * its "original" overflow, and the page only scrolls again when the last one closes.
+ */
+let bodyScrollLock: ScrollLock | null = null;
+
+function acquireBodyScrollLock(): () => void {
+  if (typeof document === 'undefined') return () => {};
+  bodyScrollLock ??= createScrollLock(document.body);
+  return bodyScrollLock.acquire();
+}
 
 const widthFor: Record<ModalSize, string> = {
   sm: '26rem',
@@ -43,11 +56,7 @@ export function Modal({
 
   useEffect(() => {
     if (!open) return;
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = previous;
-    };
+    return acquireBodyScrollLock();
   }, [open]);
 
   if (!open) return null;

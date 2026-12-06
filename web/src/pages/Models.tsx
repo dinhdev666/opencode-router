@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Boxes,
   Check,
@@ -14,7 +14,7 @@ import {
 import { PageHeader, SectionCard } from '../components/ui/Card';
 import { Button, IconButton } from '../components/ui/Button';
 import { Pill, SourcePill } from '../components/ui/Badge';
-import { Checkbox, Field, Switch, TextInput } from '../components/ui/Input';
+import { Checkbox, Field, Select, Switch, TextInput } from '../components/ui/Input';
 import { CopyableId, Pagination, SegmentedControl } from '../components/ui/misc';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
 import { ConfirmDialog, Modal } from '../components/ui/Modal';
@@ -23,6 +23,7 @@ import { useToast } from '../components/ui/Toast';
 import { useReadiness } from '../lib/readiness';
 import { api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useDebounced, useResource } from '../lib/hooks';
+import { isAllSelected, pruneSelection } from '../lib/selection';
 import { formatCompact, formatNumber, formatRelative, titleCase } from '../lib/format';
 import {
   DEFAULT_MODEL_CAPABILITIES,
@@ -123,7 +124,10 @@ export function ModelsPage(): ReactNode {
   const [enabledPending, setEnabledPending] = useState<Set<string>>(new Set());
 
   const models = resource.data?.models ?? [];
-  const providers = resource.data?.providers ?? [];
+  // The sync picker needs `enabled`, which GET /models does not carry.
+  const providerResource = useResource((signal) => api.providers.list(signal), []);
+  const providerOptions = providerResource.data?.providers ?? [];
+  const enabledProviders = useMemo(() => providerOptions.filter((provider) => provider.enabled), [providerOptions]);
 
   const filtered = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
@@ -138,11 +142,48 @@ export function ModelsPage(): ReactNode {
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
-  const pageRows = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const pageRows = useMemo(
+    () => filtered.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filtered, safePage, pageSize],
+  );
   const enabledCount = models.filter((model) => model.enabled).length;
 
-  const allPageSelected = pageRows.length > 0 && pageRows.every((model) => selected.has(model.id));
+  const visibleIds = useMemo(() => pageRows.map((model) => model.id), [pageRows]);
+  const allPageSelected = isAllSelected([...selected], visibleIds);
   const somePageSelected = pageRows.some((model) => selected.has(model.id));
+
+  // C-02: a selection may only ever cover rows that are currently visible, so paging
+  // or filtering drops the ids that scrolled out of view (the bulk bar reads this set).
+  useEffect(() => {
+    setSelected((current) => {
+      const pruned = pruneSelection([...current], visibleIds);
+      return pruned.length === current.size ? current : new Set(pruned);
+    });
+  }, [visibleIds]);
+
+  // C-04: a provider deleted or disabled since it was picked must not stay selected.
+  useEffect(() => {
+    if (!syncOpen) return;
+    if (syncProvider && !enabledProviders.some((provider) => provider.id === syncProvider)) {
+      setSyncProvider(enabledProviders[0]?.id ?? '');
+    }
+  }, [syncOpen, syncProvider, enabledProviders]);
+
+  /** Opens the picker on an enabled provider instead of a stale/deleted id. */
+  const openSync = (): void => {
+    setSyncProvider((current) => {
+      if (current && enabledProviders.some((provider) => provider.id === current)) return current;
+      return enabledProviders[0]?.id ?? '';
+    });
+    setSyncOpen(true);
+  };
+
+  const syncHint =
+    enabledProviders.length === 0
+      ? 'Add or enable a provider first — sync needs a reachable upstream.'
+      : syncProvider
+        ? `This run targets ${providerOptions.find((provider) => provider.id === syncProvider)?.name ?? syncProvider}.`
+        : `Automatic: every enabled provider (${enabledProviders.map((provider) => provider.name).join(', ')}).`;
 
   const toggleSelection = (id: string): void => {
     setSelected((current) => {
@@ -326,10 +367,7 @@ export function ModelsPage(): ReactNode {
               icon={<RefreshCw className={`h-4 w-4 ${resource.refreshing ? 'spin' : ''}`} />}
               onClick={resource.refresh}
             />
-            <Button variant="secondary" icon={<Zap className="h-4 w-4" aria-hidden />} onClick={() => {
-              setSyncProvider('');
-              setSyncOpen(true);
-            }}>
+            <Button variant="secondary" icon={<Zap className="h-4 w-4" aria-hidden />} onClick={openSync}>
               Sync models
             </Button>
             <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden />} onClick={openCreate}>
@@ -359,7 +397,11 @@ export function ModelsPage(): ReactNode {
           <p className="mt-1.5 text-[15px] font-medium t-fg num">
             {resource.data?.syncedAt ? formatRelative(resource.data.syncedAt) : 'never'}
           </p>
-          <p className="hint mt-0.5 truncate">{resource.data?.syncProviderId ?? 'no provider synced yet'}</p>
+          <p className="hint mt-0.5 truncate">
+            {providerOptions.find((provider) => provider.id === resource.data?.syncProviderId)?.name ??
+              resource.data?.syncProviderId ??
+              'no provider synced yet'}
+          </p>
         </div>
       </div>
 
@@ -418,7 +460,7 @@ export function ModelsPage(): ReactNode {
             style={{ borderBottom: '1px solid var(--border)', background: 'var(--accent-soft)' }}
           >
             <Pill tone="accent" className="num">
-              {selected.size} selected
+              {selected.size} selected on this page
             </Pill>
             <Button size="sm" variant="secondary" onClick={() => setBulkPending('enable')}>
               Enable
@@ -448,7 +490,7 @@ export function ModelsPage(): ReactNode {
             }
             action={
               models.length === 0 ? (
-                <Button variant="primary" icon={<Zap className="h-4 w-4" aria-hidden />} onClick={() => setSyncOpen(true)}>
+                <Button variant="primary" icon={<Zap className="h-4 w-4" aria-hidden />} onClick={openSync}>
                   Sync models
                 </Button>
               ) : null
@@ -732,9 +774,8 @@ export function ModelsPage(): ReactNode {
                       error={errors.defaultEffort}
                       hint="Optional — leaves the provider default when unset."
                     >
-                      <select
+                      <Select
                         id="model-default-effort"
-                        className="select"
                         value={form.defaultEffort}
                         onChange={(event) => setForm({ ...form, defaultEffort: event.target.value })}
                       >
@@ -744,7 +785,7 @@ export function ModelsPage(): ReactNode {
                             {titleCase(effort)}
                           </option>
                         ))}
-                      </select>
+                      </Select>
                     </Field>
                   </div>
                 </div>
@@ -773,31 +814,32 @@ export function ModelsPage(): ReactNode {
             <Button variant="ghost" onClick={() => setSyncOpen(false)} disabled={syncing}>
               Cancel
             </Button>
-            <Button variant="primary" icon={<Zap className="h-4 w-4" aria-hidden />} onClick={() => void sync()} loading={syncing}>
+            <Button
+              variant="primary"
+              icon={<Zap className="h-4 w-4" aria-hidden />}
+              onClick={() => void sync()}
+              loading={syncing}
+              disabled={enabledProviders.length === 0}
+            >
               Sync now
             </Button>
           </>
         }
       >
-        <Field
-          label="Provider"
-          htmlFor="sync-provider"
-          hint={providers.length === 0 ? 'Add a provider first — sync needs an enabled upstream.' : 'Defaults to the first enabled provider when left on automatic.'}
-        >
-          <select
+        <Field label="Provider" htmlFor="sync-provider" hint={syncHint}>
+          <Select
             id="sync-provider"
-            className="select"
             value={syncProvider}
             onChange={(event) => setSyncProvider(event.target.value)}
-            disabled={providers.length === 0}
+            disabled={enabledProviders.length === 0}
           >
-            <option value="">Automatic (first enabled)</option>
-            {providers.map((provider) => (
+            <option value="">All enabled providers</option>
+            {enabledProviders.map((provider) => (
               <option key={provider.id} value={provider.id}>
-                {provider.name}
+                {provider.name} ({provider.id})
               </option>
             ))}
-          </select>
+          </Select>
         </Field>
       </Modal>
 

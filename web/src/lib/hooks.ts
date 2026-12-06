@@ -208,72 +208,8 @@ export function useCopy(resetMs = 1600): { copied: boolean; copy: (value: string
 
 /* ------------------------------------------------------------- misc helpers */
 
-export function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() => {
-    try {
-      return window.matchMedia(query).matches;
-    } catch {
-      return false;
-    }
-  });
-  useEffect(() => {
-    let list: MediaQueryList;
-    try {
-      list = window.matchMedia(query);
-    } catch {
-      return;
-    }
-    const handler = (event: MediaQueryListEvent): void => setMatches(event.matches);
-    setMatches(list.matches);
-    list.addEventListener('change', handler);
-    return () => list.removeEventListener('change', handler);
-  }, [query]);
-  return matches;
-}
-
-export function useLocalStorage<T>(key: string, initial: T): [T, (value: T) => void] {
-  const [value, setValue] = useState<T>(() => {
-    try {
-      const raw = localStorage.getItem(key);
-      return raw === null ? initial : (JSON.parse(raw) as T);
-    } catch {
-      return initial;
-    }
-  });
-  const update = useCallback(
-    (next: T) => {
-      setValue(next);
-      try {
-        localStorage.setItem(key, JSON.stringify(next));
-      } catch {
-        /* ignore quota / private mode */
-      }
-    },
-    [key],
-  );
-  return [value, update];
-}
-
 export function useDocumentTitle(title: string): void {
   useEffect(() => {
     document.title = title;
   }, [title]);
-}
-
-export function useEscape(handler: () => void, active = true): void {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
-  useEffect(() => {
-    if (!active) return;
-    const listener = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') handlerRef.current();
-    };
-    window.addEventListener('keydown', listener);
-    return () => window.removeEventListener('keydown', listener);
-  }, [active]);
-}
-
-/** Stable identity for arrays used as effect dependencies. */
-export function useKeyList(values: ReadonlyArray<string | number>): string {
-  return useMemo(() => values.join('|'), [values]);
 }

@@ -48,6 +48,66 @@ describe('joinUrl', () => {
     expect(joinUrl('https://x.example/v1/', 'chat/completions')).toBe('https://x.example/v1/chat/completions');
     expect(joinUrl('https://x.example', '/v1/models')).toBe('https://x.example/v1/models');
   });
+
+  it('A-08: keeps a base query string and appends a path query with &', () => {
+    expect(joinUrl('https://host/v1?key=x', '/messages')).toBe('https://host/v1/messages?key=x');
+    expect(joinUrl('https://host/v1?key=x', '/messages?beta=true')).toBe(
+      'https://host/v1/messages?beta=true&key=x',
+    );
+    expect(joinUrl('https://host/v1?', '/messages')).toBe('https://host/v1/messages');
+    expect(joinUrl('https://host', '/messages?beta=true')).toBe('https://host/messages?beta=true');
+  });
+});
+
+describe('provider credential validation (A-10)', () => {
+  it('A-10: fails with a fixed 502 that never embeds an invalid key', async () => {
+    const hits: string[] = [];
+    const server = await listen((req, res) => {
+      hits.push(req.url ?? '');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    const key = 'sk-bad\u0001key';
+    const error = await upstreamFetch({
+      baseUrl: server.base,
+      apiKey: key,
+      path: '/chat/completions',
+      body: { model: 'm' },
+      timeoutMs: 2_000,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(502);
+    expect((error as ApiError).code).toBe('invalid_provider_credentials');
+    expect((error as ApiError).message).toBe('Provider credentials are invalid');
+    expect((error as ApiError).message).not.toContain('sk-bad');
+    expect((error as ApiError).message).not.toContain('\u0001');
+    // The malformed credential never reached the network.
+    expect(hits).toEqual([]);
+  });
+
+  it('A-10: strips CR/LF/NUL from the key before building the auth headers', async () => {
+    let captured: IncomingMessage['headers'] | null = null;
+    const server = await listen((req, res) => {
+      captured = req.headers;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    const response = await upstreamFetch({
+      baseUrl: server.base,
+      apiKey: 'sk-abc\r\nx-injected: 1\0',
+      path: '/chat/completions',
+      body: { model: 'm' },
+      timeoutMs: 2_000,
+    });
+    await response.response.text();
+    response.dispose();
+
+    expect(captured).not.toBeNull();
+    expect(captured!['x-injected']).toBeUndefined();
+    expect(captured!['authorization']).toBe('Bearer sk-abcx-injected: 1');
+    expect(captured!['x-api-key']).toBe('sk-abcx-injected: 1');
+  });
 });
 
 describe('upstreamFetch redirects', () => {

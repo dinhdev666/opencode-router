@@ -81,10 +81,8 @@ function rejectUnauthenticated(
   const surface = surfaceForUrl(request.url);
   const userAgent = request.headers['user-agent'];
 
-  // Rejected calls still occupied an inbound socket; the pair keeps the counter
-  // accounting symmetric with the route handlers and floors at zero.
-  incActiveRequests();
-  decActiveRequests();
+  // The active-request counter is owned by the gateway onRequest/onResponse hooks
+  // (A-03), so a rejection here is already accounted for.
 
   // Every log row gets its paired start event, rejections included, so SSE
   // consumers never see an orphan `request:end`.
@@ -136,6 +134,21 @@ export function gatewayState(request: FastifyRequest): GatewayRequestState {
  * when the client body is not valid UTF-8.
  */
 export function installGatewayHooks(scope: FastifyInstance, ctx: AppContext): void {
+  // A-03: the whole gateway lifecycle (models routes and pre-attempt rejections
+  // included) is bracketed by exactly one inc/dec pair. The counting hook runs
+  // before authentication so a rejected request is still counted while in flight.
+  scope.addHook('onRequest', async (_request: FastifyRequest, reply: FastifyReply) => {
+    incActiveRequests();
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      decActiveRequests();
+    };
+    // `close` fires once for a finished, aborted, hijacked or injected response, so
+    // the counter is always released exactly once per request.
+    reply.raw.once('close', release);
+  });
   scope.addHook('onRequest', createPreAuthHook(ctx));
 
   // Encapsulated to this scope: admin keeps its own lenient parser.

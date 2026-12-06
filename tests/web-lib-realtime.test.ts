@@ -1,0 +1,97 @@
+import { describe, expect, it } from 'vitest';
+import {
+  LIVE_FRESHNESS_MS,
+  RETRY_BASE_MS,
+  RETRY_JITTER_RATIO,
+  RETRY_MAX_MS,
+  createPollOrderGuard,
+  isLiveAt,
+  nextRetryDelay,
+} from '../web/src/lib/realtime-policy.js';
+
+describe('C-11 fallback poll ordering', () => {
+  it('C-11: an out-of-order response never overwrites the newer value', () => {
+    const guard = createPollOrderGuard();
+    const slow = guard.begin();
+    const fast = guard.begin();
+    let applied: number | null = null;
+    const apply = (token: number, value: number): void => {
+      if (guard.accept(token)) applied = value;
+    };
+
+    apply(fast, 2);
+    apply(slow, 1);
+
+    expect(applied).toBe(2);
+  });
+
+  it('C-11: an in-order response is applied and advances the watermark', () => {
+    const guard = createPollOrderGuard();
+    const token = guard.begin();
+    expect(guard.newest()).toBe(0);
+    expect(guard.accept(token)).toBe(true);
+    expect(guard.newest()).toBe(token);
+    expect(guard.accept(token)).toBe(true);
+    expect(guard.accept(token - 1)).toBe(false);
+  });
+
+  it('C-11: tokens are strictly increasing', () => {
+    const guard = createPollOrderGuard();
+    const first = guard.begin();
+    const second = guard.begin();
+    expect(second).toBeGreaterThan(first);
+  });
+});
+
+describe('C-11/C-20 reconnect backoff with jitter', () => {
+  it('C-20: first retry is the base delay at the lower jitter bound', () => {
+    expect(nextRetryDelay(0, () => 0)).toBe(RETRY_BASE_MS);
+  });
+
+  it('C-20: jitter stays inside the documented bound', () => {
+    const upper = Math.round(RETRY_BASE_MS * (1 + RETRY_JITTER_RATIO));
+    expect(nextRetryDelay(0, () => 0.999_999)).toBe(upper);
+    expect(nextRetryDelay(0, () => 0.5)).toBe(Math.round(RETRY_BASE_MS * 1.125));
+  });
+
+  it('C-20: the schedule doubles per attempt and caps at RETRY_MAX_MS (+jitter)', () => {
+    expect(nextRetryDelay(1, () => 0)).toBe(RETRY_BASE_MS * 2);
+    expect(nextRetryDelay(2, () => 0)).toBe(RETRY_MAX_MS);
+    expect(nextRetryDelay(8, () => 0)).toBe(RETRY_MAX_MS);
+    for (let attempt = 0; attempt <= 10; attempt += 1) {
+      for (const sample of [0, 0.25, 0.5, 0.75, 0.999_999]) {
+        const delay = nextRetryDelay(attempt, () => sample);
+        expect(delay).toBeGreaterThan(0);
+        expect(delay).toBeLessThanOrEqual(Math.round(RETRY_MAX_MS * (1 + RETRY_JITTER_RATIO)));
+      }
+    }
+  });
+
+  it('C-20: a broken RNG cannot produce a negative or unbounded delay', () => {
+    expect(nextRetryDelay(0, () => Number.NaN)).toBe(RETRY_BASE_MS);
+    expect(nextRetryDelay(0, () => -5)).toBe(RETRY_BASE_MS);
+    expect(nextRetryDelay(-3, () => 0)).toBe(RETRY_BASE_MS);
+    expect(nextRetryDelay(Number.NaN, () => 0)).toBe(RETRY_BASE_MS);
+  });
+});
+
+describe('C-14 live freshness', () => {
+  const now = 1_700_000_000_000;
+
+  it('C-14: a payload inside the freshness window is live', () => {
+    expect(isLiveAt(now - 1_000, now)).toBe(true);
+    expect(isLiveAt(now, now)).toBe(true);
+  });
+
+  it('C-14: a silent feed is no longer live', () => {
+    expect(isLiveAt(now - LIVE_FRESHNESS_MS, now)).toBe(false);
+    expect(isLiveAt(now - LIVE_FRESHNESS_MS - 1, now)).toBe(false);
+  });
+
+  it('C-14: an absent payload is not live; small clock skew is tolerated', () => {
+    expect(isLiveAt(null, now)).toBe(false);
+    expect(isLiveAt(undefined, now)).toBe(false);
+    expect(isLiveAt(Number.NaN, now)).toBe(false);
+    expect(isLiveAt(now + 5_000, now)).toBe(true);
+  });
+});

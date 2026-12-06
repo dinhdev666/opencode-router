@@ -1,23 +1,9 @@
 import type { CSSProperties, ReactNode } from 'react';
-import { LoaderCircle, TriangleAlert } from 'lucide-react';
+import { TriangleAlert } from 'lucide-react';
 import { Button } from './Button';
-
-export function Spinner({ className = 'h-4 w-4' }: { className?: string }): ReactNode {
-  return <LoaderCircle className={`spin ${className}`} aria-hidden />;
-}
 
 export function Skeleton({ className = '', style }: { className?: string; style?: CSSProperties }): ReactNode {
   return <span className={`skeleton block ${className}`} style={style} aria-hidden />;
-}
-
-export function SkeletonText({ lines = 3, className = '' }: { lines?: number; className?: string }): ReactNode {
-  return (
-    <div className={`space-y-2 ${className}`} aria-hidden>
-      {Array.from({ length: lines }).map((_, index) => (
-        <Skeleton key={index} className="h-3" style={{ width: `${index === lines - 1 ? 62 : 100 - index * 7}%` }} />
-      ))}
-    </div>
-  );
 }
 
 export function SkeletonTable({ rows = 6, cols = 5 }: { rows?: number; cols?: number }): ReactNode {
@@ -102,17 +88,6 @@ export function ErrorNote({
           Retry
         </Button>
       ) : null}
-    </div>
-  );
-}
-
-/** Placeholder rows while a page's first payload loads. */
-export function LoadingRows({ rows = 4 }: { rows?: number }): ReactNode {
-  return (
-    <div className="space-y-2 p-4">
-      {Array.from({ length: rows }).map((_, index) => (
-        <Skeleton key={index} className="h-10 w-full" />
-      ))}
     </div>
   );
 }

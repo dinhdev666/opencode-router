@@ -1,5 +1,44 @@
-import { useEffect, useId, useRef, useState, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type SelectHTMLAttributes,
+  type TextareaHTMLAttributes,
+} from 'react';
 import { Check, Eye, EyeOff } from 'lucide-react';
+import { fieldAriaIds, mergeDescribedBy } from '../../lib/field-aria';
+
+interface FieldAriaContextValue {
+  describedBy: string | undefined;
+  invalid: boolean;
+}
+
+/**
+ * Set by `<Field>` and read by the control components it wraps, so error/hint text is
+ * announced without every call site having to thread `aria-describedby` by hand (C-08).
+ */
+const FieldAriaContext = createContext<FieldAriaContextValue | null>(null);
+
+function useFieldAria(): FieldAriaContextValue | null {
+  return useContext(FieldAriaContext);
+}
+
+/** Resolves `aria-invalid` / `aria-describedby` from explicit props and the Field context. */
+function useControlAria(
+  invalid: boolean | undefined,
+  describedBy: string | undefined,
+): { invalid: boolean | undefined; describedBy: string | undefined } {
+  const field = useFieldAria();
+  return {
+    invalid: invalid ?? field?.invalid,
+    describedBy: mergeDescribedBy(describedBy, field?.describedBy),
+  };
+}
 
 export function Field({
   label,
@@ -20,6 +59,8 @@ export function Field({
   className?: string;
   action?: ReactNode;
 }): ReactNode {
+  const generated = useId();
+  const aria = fieldAriaIds(htmlFor ?? generated, { hasError: Boolean(error), hasHint: Boolean(hint) });
   return (
     <div className={className}>
       {(label || action) && (
@@ -44,8 +85,18 @@ export function Field({
           {action}
         </div>
       )}
-      {children}
-      {error ? <p className="field-error mt-1">{error}</p> : hint ? <p className="hint mt-1">{hint}</p> : null}
+      <FieldAriaContext.Provider value={{ describedBy: aria.describedBy, invalid: aria.invalid }}>
+        {children}
+      </FieldAriaContext.Provider>
+      {error ? (
+        <p id={aria.errorId} className="field-error mt-1" role="alert">
+          {error}
+        </p>
+      ) : hint ? (
+        <p id={aria.hintId} className="hint mt-1">
+          {hint}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -56,11 +107,13 @@ export interface TextInputProps extends InputHTMLAttributes<HTMLInputElement> {
 }
 
 export function TextInput({ invalid, mono, className = '', ...rest }: TextInputProps): ReactNode {
+  const aria = useControlAria(invalid, rest['aria-describedby']);
   return (
     <input
       className={`input ${mono ? 'input-mono' : ''} ${className}`}
-      aria-invalid={invalid || undefined}
       {...rest}
+      aria-invalid={aria.invalid || undefined}
+      aria-describedby={aria.describedBy}
     />
   );
 }
@@ -71,11 +124,13 @@ export interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
 }
 
 export function TextArea({ invalid, mono, className = '', ...rest }: TextAreaProps): ReactNode {
+  const aria = useControlAria(invalid, rest['aria-describedby']);
   return (
     <textarea
       className={`textarea ${mono ? 'input-mono' : ''} ${className}`}
-      aria-invalid={invalid || undefined}
       {...rest}
+      aria-invalid={aria.invalid || undefined}
+      aria-describedby={aria.describedBy}
     />
   );
 }
@@ -85,46 +140,20 @@ export interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
 }
 
 export function Select({ invalid, className = '', children, ...rest }: SelectProps): ReactNode {
+  const aria = useControlAria(invalid, rest['aria-describedby']);
   return (
-    <select className={`select ${className}`} aria-invalid={invalid || undefined} {...rest}>
+    <select className={`select ${className}`} {...rest} aria-invalid={aria.invalid || undefined} aria-describedby={aria.describedBy}>
       {children}
     </select>
   );
 }
 
-/** Labelled select with the same validation surface as <Field>. */
-export function SelectField({
-  label,
-  hint,
-  error,
-  value,
-  onChange,
-  children,
-  id,
-  disabled,
-  className = '',
-}: {
-  label: string;
-  hint?: string;
-  error?: string | null;
-  value: string;
-  onChange: (value: string) => void;
-  children: ReactNode;
-  id?: string;
-  disabled?: boolean;
-  className?: string;
-}): ReactNode {
-  const generated = useId();
-  const inputId = id ?? generated;
-  return (
-    <Field label={label} htmlFor={inputId} hint={hint} error={error} className={className}>
-      <Select id={inputId} value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled} invalid={Boolean(error)}>
-        {children}
-      </Select>
-    </Field>
-  );
-}
-
+/**
+ * Toggle switch. The whole row is the click target and one `<button role="switch">`
+ * owns both the accessible name (`aria-labelledby`) and the description
+ * (`aria-describedby`), so Space/Enter and the visible text behave like a native control
+ * (C-09). A `<label htmlFor>` cannot target a button.
+ */
 export function Switch({
   checked,
   onChange,
@@ -132,6 +161,7 @@ export function Switch({
   label,
   description,
   id,
+  className = '',
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
@@ -139,30 +169,44 @@ export function Switch({
   label?: ReactNode;
   description?: ReactNode;
   id?: string;
+  className?: string;
 }): ReactNode {
   const generated = useId();
   const buttonId = id ?? generated;
+  const labelId = `${buttonId}-label`;
+  const descriptionId = `${buttonId}-description`;
   return (
-    <div className="flex items-start justify-between gap-4">
-      {(label || description) && (
-        <div className="min-w-0">
+    <button
+      id={buttonId}
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-labelledby={label ? labelId : undefined}
+      aria-label={label ? undefined : 'Toggle'}
+      aria-describedby={description ? descriptionId : undefined}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`flex w-full items-start justify-between gap-4 text-left disabled:cursor-not-allowed disabled:opacity-40 ${className}`}
+    >
+      {label || description ? (
+        <span className="min-w-0">
           {label ? (
-            <label htmlFor={buttonId} className="block text-[13px] font-medium t-fg">
+            <span id={labelId} className="block text-[13px] font-medium t-fg">
               {label}
-            </label>
+            </span>
           ) : null}
-          {description ? <p className="hint mt-0.5">{description}</p> : null}
-        </div>
+          {description ? (
+            <span id={descriptionId} className="hint mt-0.5 block">
+              {description}
+            </span>
+          ) : null}
+        </span>
+      ) : (
+        <span />
       )}
-      <button
-        id={buttonId}
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        aria-label={typeof label === 'string' ? label : undefined}
-        disabled={disabled}
-        onClick={() => onChange(!checked)}
-        className="relative mt-0.5 h-[1.35rem] w-[2.35rem] flex-none rounded-full border transition-colors disabled:opacity-40"
+      <span
+        aria-hidden
+        className="relative mt-0.5 h-[1.35rem] w-[2.35rem] flex-none rounded-full border transition-colors"
         style={{
           background: checked ? 'var(--accent)' : 'var(--panel-2)',
           borderColor: checked ? 'var(--accent)' : 'var(--border-strong)',
@@ -176,8 +220,8 @@ export function Switch({
             boxShadow: '0 1px 2px rgba(0,0,0,.3)',
           }}
         />
-      </button>
-    </div>
+      </span>
+    </button>
   );
 }
 

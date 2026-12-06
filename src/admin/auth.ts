@@ -10,8 +10,15 @@ import { clearSessionCookie, createSession, resolveSession, setSessionCookie } f
 
 export const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 export const LOGIN_MAX_ATTEMPTS = 10;
-/** FEAT-08: global failure cap, so one botnet cannot hammer the login from many IPs. */
-export const LOGIN_GLOBAL_MAX_ATTEMPTS = 50;
+/**
+ * FEAT-08/AD-21: process-wide failure cap. It stays well above the per-IP cap so a
+ * distributed bot cannot lock the operator out; 50 used to be reachable by a single
+ * attacker and turned the guard into a denial of service against the dashboard.
+ */
+export const LOGIN_GLOBAL_MAX_ATTEMPTS = 500;
+
+/** Methods whose execution must be same-origin when a dashboard session is present. */
+const MUTATING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
 interface AttemptRecord {
   count: number;
@@ -97,6 +104,50 @@ function pruneAttempts(): void {
   }
 }
 
+/**
+ * AD-21: CSRF defence in depth on top of `SameSite=Lax`. A mutation is rejected when
+ * the browser says it is cross-site or when the `Origin` host differs from the host
+ * the request was addressed to (an explicitly configured `PUBLIC_URL` wins, because
+ * a TLS-terminating proxy may rewrite `Host`).
+ *
+ * A missing `Origin` (curl, the e2e suite, same-origin `fetch` without the header) is
+ * allowed; this guard is a veto, never an authentication bypass.
+ */
+export function isCrossSiteRequest(ctx: AppContext, request: FastifyRequest): boolean {
+  const fetchSite = request.headers['sec-fetch-site'];
+  const site = Array.isArray(fetchSite) ? fetchSite[0] : fetchSite;
+  if (typeof site === 'string' && site.trim().toLowerCase() === 'cross-site') return true;
+
+  const originHeader = request.headers.origin;
+  const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (typeof origin !== 'string' || origin.length === 0) return false;
+
+  let originHost: string;
+  try {
+    originHost = new URL(origin).host.toLowerCase();
+  } catch {
+    // `Origin: null` (sandboxed frame, data: URL) and junk have no usable host.
+    return true;
+  }
+  if (originHost.length === 0) return true;
+  return originHost !== expectedHost(ctx, request);
+}
+
+function expectedHost(ctx: AppContext, request: FastifyRequest): string {
+  const publicUrl = ctx.config.publicUrl;
+  if (publicUrl) {
+    try {
+      const host = new URL(publicUrl).host.toLowerCase();
+      if (host.length > 0) return host;
+    } catch {
+      /* fall back to the Host header */
+    }
+  }
+  const hostHeader = request.headers.host;
+  const host = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
+  return typeof host === 'string' ? host.toLowerCase() : '';
+}
+
 /** `onRequest` hook: rejects unauthenticated requests with `401 unauthorized`. */
 export function createAuthGuard(ctx: AppContext) {
   return async function authGuard(request: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -111,6 +162,15 @@ export function createAuthGuard(ctx: AppContext) {
       return;
     }
     request.adminSession = resolved.session;
+    // Only session-authenticated mutations are gated: the public login/logout/session
+    // routes returned above, so a legitimate cross-site login page keeps working.
+    if (MUTATING_METHODS.has(request.method) && isCrossSiteRequest(ctx, request)) {
+      audit(ctx, 'auth.csrf.rejected', null, `${request.method} ${normalizeAdminPath(request.url)}`, request);
+      await reply.status(403).send({
+        error: { message: 'Cross-site request rejected', code: 'cross_site_request' },
+      });
+      return;
+    }
     ctx.repo.touchSession(resolved.session.id);
   };
 }

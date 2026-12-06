@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_RETRY_AFTER_MS,
+  MAX_UPSTREAM_RESPONSE_BYTES,
   bodyReadFailureStatus,
   forwardedResponseHeaders,
+  nextBoundary,
+  parseRetryAfter,
+  parseUpstreamResponseMaxBytes,
   retryAfterMs,
   retryAfterSeconds,
   rewriteSseFrame,
@@ -106,6 +111,74 @@ describe('retryAfterMs', () => {
     expect(retryAfterMs(null)).toBeNull();
     expect(retryAfterMs('')).toBeNull();
     expect(retryAfterMs('soon')).toBeNull();
+  });
+
+  it('A-01: clamps numeric and HTTP-date values above the one-hour cap', () => {
+    expect(MAX_RETRY_AFTER_MS).toBe(3_600_000);
+    expect(retryAfterMs('31536000')).toBe(MAX_RETRY_AFTER_MS);
+    expect(retryAfterMs('9'.repeat(400))).toBe(MAX_RETRY_AFTER_MS);
+    const now = 1_700_000_000_000;
+    const farFuture = new Date(now + 10 * 365 * 24 * 3600 * 1000).toUTCString();
+    expect(retryAfterMs(farFuture, now)).toBe(MAX_RETRY_AFTER_MS);
+    // Exactly at the cap is not clamped; below it is untouched.
+    expect(retryAfterMs('3600')).toBe(3_600_000);
+    expect(retryAfterMs('3599')).toBe(3_599_000);
+  });
+
+  it('A-01: reports whether the parsed value was capped', () => {
+    expect(parseRetryAfter('31536000')).toMatchObject({ ms: MAX_RETRY_AFTER_MS, capped: true });
+    expect(parseRetryAfter('2')).toMatchObject({ ms: 2_000, capped: false });
+    expect(parseRetryAfter('soon')).toBeNull();
+    expect(parseRetryAfter(null)).toBeNull();
+  });
+});
+
+describe('A-06 upstream_response_max_bytes parsing', () => {
+  it('A-06: accepts 0 and the 1 KiB..1 GiB range, ignoring everything else', () => {
+    expect(parseUpstreamResponseMaxBytes(null)).toBe(0);
+    expect(parseUpstreamResponseMaxBytes(undefined)).toBe(0);
+    expect(parseUpstreamResponseMaxBytes('0')).toBe(0);
+    expect(parseUpstreamResponseMaxBytes('1024')).toBe(1_024);
+    expect(parseUpstreamResponseMaxBytes(String(MAX_UPSTREAM_RESPONSE_BYTES))).toBe(MAX_UPSTREAM_RESPONSE_BYTES);
+    expect(parseUpstreamResponseMaxBytes('1023')).toBe(0);
+    expect(parseUpstreamResponseMaxBytes(String(MAX_UPSTREAM_RESPONSE_BYTES + 1))).toBe(0);
+    expect(parseUpstreamResponseMaxBytes('abc')).toBe(0);
+    expect(parseUpstreamResponseMaxBytes('-5')).toBe(0);
+  });
+});
+
+describe('A-07 SSE frame boundaries', () => {
+  it('A-07: recognises every supported terminator shape', () => {
+    const terminators: Array<[string, number]> = [
+      ['\n\n', 2],
+      ['\r\n\r\n', 4],
+      ['\r\n\n', 3],
+      ['\n\r\n', 3],
+      ['\r\r', 2],
+    ];
+    for (const [terminator, length] of terminators) {
+      const buffer = Buffer.from(`data: {"a":1}${terminator}rest`);
+      const boundary = nextBoundary(buffer);
+      expect(boundary, JSON.stringify(terminator)).not.toBeNull();
+      expect(boundary!.length).toBe(length);
+      expect(buffer.subarray(boundary!.index, boundary!.index + length).toString('utf8')).toBe(terminator);
+    }
+    expect(nextBoundary(Buffer.from('data: {"a":1}'))).toBeNull();
+  });
+
+  it('A-07: strips x_opencode from a frame with two data lines and rewrites one canonical line', () => {
+    const frame = 'data: {"id":"x",\ndata: "x_opencode":{"session_id":"s"}}';
+    const out = rewriteSseFrame(frame);
+    expect(out).not.toBe(frame);
+    expect(out).not.toContain('x_opencode');
+    expect(out.split('\n')).toHaveLength(1);
+    expect(JSON.parse(out.slice(5).trim())).toEqual({ id: 'x' });
+  });
+
+  it('A-07: leaves a frame without x_opencode byte-identical', () => {
+    const frame = 'event: message\ndata: {"id":"x","choices":[{"delta":"日本語"}]}';
+    expect(rewriteSseFrame(frame)).toBe(frame);
+    expect(rewriteSseFrame('data: {"x_opencode"')).toBe('data: {"x_opencode"');
   });
 });
 

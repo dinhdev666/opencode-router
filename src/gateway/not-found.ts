@@ -5,6 +5,33 @@ import { sendApiError, surfaceForUrl } from './errors.js';
 import { recordRequestLog } from './logging.js';
 import { gatewayState } from './preauth.js';
 
+interface KnownRoute {
+  /** Path (no query string) matcher. */
+  match: (path: string) => boolean;
+  methods: readonly string[];
+}
+
+/**
+ * A-13: real gateway routes keyed by path, so a known path called with the wrong
+ * method gets a `405` + `Allow` instead of a misleading `404 unknown_endpoint`.
+ * `HEAD` is implied by `GET`, matching Fastify's exposeHeadRoutes default.
+ */
+const KNOWN_GATEWAY_ROUTES: readonly KnownRoute[] = [
+  { match: (path) => path === '/v1/chat/completions', methods: ['POST'] },
+  { match: (path) => path === '/v1/responses', methods: ['POST'] },
+  { match: (path) => path === '/v1/messages', methods: ['POST'] },
+  { match: (path) => path === '/v1/messages/count_tokens', methods: ['POST'] },
+  { match: (path) => path === '/v1/models', methods: ['GET', 'HEAD'] },
+  { match: (path) => path.startsWith('/v1/models/'), methods: ['GET', 'HEAD'] },
+];
+
+function knownMethodsFor(path: string): readonly string[] | null {
+  for (const route of KNOWN_GATEWAY_ROUTES) {
+    if (route.match(path)) return route.methods;
+  }
+  return null;
+}
+
 /**
  * GW-04: unknown `/v1/*` paths used to fall through to the root not-found handler,
  * which runs outside the gateway scope — so the API-key hook never ran (anonymous
@@ -12,15 +39,27 @@ import { gatewayState } from './preauth.js';
  *
  * This catch-all lives inside the authenticated gateway scope and is registered
  * last, so real routes always win. It still writes exactly one log row and answers
- * with the surface-shaped error envelope.
+ * with the surface-shaped error envelope; a known path with an unsupported method
+ * answers `405` plus an `Allow` header (A-13).
  */
 export function registerUnknownGatewayRoutes(app: FastifyInstance, ctx: AppContext): void {
   const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const state = gatewayState(request);
     const surface = surfaceForUrl(request.url);
-    const error = new ApiError('not_found_error', `Unknown endpoint: ${request.method} ${request.url}`, {
-      code: 'unknown_endpoint',
-    });
+    const queryIndex = request.url.indexOf('?');
+    const path = queryIndex === -1 ? request.url : request.url.slice(0, queryIndex);
+    const allowed = knownMethodsFor(path);
+    const error =
+      allowed === null
+        ? new ApiError('not_found_error', `Unknown endpoint: ${request.method} ${request.url}`, {
+            code: 'unknown_endpoint',
+          })
+        : new ApiError(
+            'invalid_request_error',
+            `${request.method} is not allowed on ${path}; supported method(s): ${allowed.join(', ')}.`,
+            { status: 405, code: 'method_not_allowed' },
+          );
+    if (allowed !== null) reply.header('allow', allowed.join(', '));
     const userAgent = request.headers['user-agent'];
     state.logged = true;
     recordRequestLog(ctx, {

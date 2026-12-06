@@ -43,7 +43,7 @@ export function toModelObject(model: ModelRow): Record<string, unknown> {
  * Provider/attempts headers describe a proxied call, so they are never set here
  * (FIX-15); every `/v1/models*` response carries only the request id.
  */
-function finishModelsRequest(
+export function finishModelsRequest(
   ctx: AppContext,
   request: FastifyRequest,
   reply: FastifyReply,
@@ -73,7 +73,9 @@ function finishModelsRequest(
     return;
   }
   reply.header(ROUTER_REQUEST_ID_HEADER, state.requestId);
-  void reply.status(input.status);
+  // A-12: `reply.status()` returns the reply, so the call must not be discarded and
+  // the caller's status has to be applied before `send` runs.
+  reply.status(input.status);
 }
 
 export function registerModelsRoutes(app: FastifyInstance, ctx: AppContext): void {

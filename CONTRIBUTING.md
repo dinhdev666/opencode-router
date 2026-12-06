@@ -95,10 +95,13 @@ because tooling generates them. The linter fails when an explicitly supplied bas
 commits (an empty check must not pass), and CI lints pushes to `main` in addition to pull requests. Squash
 merges use the PR title, which is why the title must follow the same format.
 
-Optional local helper:
+Optional local helpers:
 
 ```bash
+pnpm lint:commits                                                   # origin/main..HEAD
 node scripts/check-commit-messages.mjs origin/main HEAD "feat(gateway): my change"
+node scripts/check-commit-messages.mjs --single "$(git rev-parse HEAD)"   # lint one commit
+node scripts/check-commit-messages.mjs --self-test                  # prove the rules still reject bad input
 ```
 
 ## Pull request flow
@@ -109,14 +112,21 @@ pull request that passes the required checks.
 1. Branch from `main` using a descriptive name, e.g. `feat/provider-rotation`,
    `fix/dashboard-session`, `docs/api-reference`.
 2. Make focused commits (the linter checks each one; keep history clean).
-3. Run the full verification locally:
+3. Run the full verification locally — `pnpm verify` runs exactly these stages in order
+   and stops at the first failure (`pnpm verify --fast` skips `build` + `test:e2e`):
    ```bash
+   pnpm verify
+   # equivalent one-by-one:
    pnpm typecheck
    pnpm test
-   pnpm check:docs
+   pnpm check:docs        # also checks .env.example and the documented defaults
+   pnpm check:env-example
    pnpm build
    pnpm test:e2e
    ```
+   The enforcement scripts have negative self-tests (`pnpm self-test:docs`,
+   `pnpm self-test:commits`, or the `--self-test` flags); they must exit 0 and must exit
+   non-zero when a fixture is deliberately broken. CI runs them in `Lint & test`.
 4. Push the branch and open a PR:
    ```bash
    git push -u origin feat/provider-rotation
@@ -131,6 +141,9 @@ pull request that passes the required checks.
 A PR that changes the gateway contract, the database schema or the admin API must also
 update `docs/SPEC.md` and call the change out in the PR description. New env vars, routes or
 `DEFAULT_SETTINGS` keys must be documented or `pnpm check:docs` fails — fix the docs, never the checker.
+That check also compares `.env.example` with the env vars read under `src/**` and the defaults
+documented in `docs/SPEC.md` with the code defaults, so a new variable needs an `.env.example`
+entry as well.
 
 ## Reporting bugs / requesting features
 
