@@ -40,12 +40,16 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
   `stream_options` normalization applies, and streamed frames keep the upstream bytes (invalid UTF-8 and a
   leading BOM included).
 - **Provider rotation**: round-robin (default), `priority` or `random` ordering with automatic failover on
-  retryable upstream errors (`408`/`409`/`425`/`429`/`5xx`), per-provider cooldowns, and per-attempt logging.
-- **Gateway API keys are mandatory** (`okr-…`, accepted as `Authorization: Bearer` or `x-api-key`).
+  retryable upstream errors (`408`/`409`/`425`/`429`/`5xx`, network errors and timeouts), per-provider
+  cooldowns, and per-attempt logging (timed-out attempts included).
+- **Gateway API keys are mandatory** (`okr-…`, accepted as `Authorization: Bearer` or `x-api-key`; other
+  `Authorization` schemes are rejected). Rotate a key without changing its id or counters.
 - **Model registry**: synced from any single provider (all providers expose the same catalogue) or added manually.
   Empty until you configure a provider.
-- **Dashboard** (login required, default password `123456`): Overview with live traffic, API Keys, Providers,
-  Models, Logs, Settings. Dark/light, Inter, Lucide, glassmorphism.
+- **Dashboard** (login required, default password `123456`): Overview with live traffic, API Keys (create,
+  enable/disable, rotate, revoke), Providers (test, sync, cooldown state), Models (filters, bulk actions),
+  Logs (filters, live tail, export), Settings (routing, retention, sessions, secret rotation, audit).
+  Dark/light, Inter, Lucide, glassmorphism.
 - **SQLite** storage via Node's built-in `node:sqlite` — no native build step.
 
 ## Requirements
@@ -91,8 +95,8 @@ enabled provider, one enabled model *and* one API key exist (the dashboard shows
 
 [.env.example](.env.example) is the same list as a copy-paste template.
 
-Runtime settings (rotation strategy, retry budget, provider cooldown, request timeout, auto model sync interval,
-log retention, …) live in **Dashboard → Settings**.
+Runtime settings (rotation strategy, retry budget, provider cooldown, request timeout, SSE idle timeout,
+auto model sync interval, log retention, audit retention, …) live in **Dashboard → Settings**.
 
 ## Using the gateway
 
@@ -143,9 +147,11 @@ curl http://127.0.0.1:20125/v1/messages \
 curl http://127.0.0.1:20125/v1/models -H "Authorization: Bearer okr-..."
 ```
 
-Every `/v1/*` response carries `x-opencode-router-request-id`. Responses served by an upstream provider also
-carry `x-opencode-router-provider` (winning provider id) and `x-opencode-router-attempts`; errors raised
-before an attempt (auth, routing, validation) carry the request id only.
+Every `/v1/*` response carries `x-opencode-router-request-id`. Responses served (or failed) by an upstream
+provider also carry `x-opencode-router-provider`, `x-opencode-router-name` and `x-opencode-router-attempts`;
+errors raised before an attempt (auth, routing, validation) carry the request id only. A `429
+all_providers_rate_limited` answer includes `Retry-After` and `x-opencode-router-cooldown-until`, and relayed
+upstream headers (`retry-after`, `x-ratelimit-*`, `openai-*`, `anthropic-*`, `x-stainless-*`) pass through.
 
 See [docs/API.md](docs/API.md) for the full gateway reference and [docs/SPEC.md](docs/SPEC.md) for the
 dashboard/admin API contract.
@@ -171,25 +177,29 @@ scripts/e2e.ts      full end-to-end acceptance run
 ## Verification
 
 ```bash
-pnpm typecheck              # server + dashboard type checks
-pnpm test                   # vitest unit suite (crypto, repos, stats, SSE, normalization)
+pnpm typecheck              # server + dashboard + tests/scripts type checks
+pnpm test                   # vitest unit suite (crypto, repos, stats, SSE, normalization, tooling)
+pnpm check:docs             # doc-drift checker (env vars, routes, settings vs docs/SPEC.md + docs/API.md)
 pnpm test:e2e               # boots a real server + mock providers; full acceptance suite
-pnpm test:live              # smoke-tests a real provider (skips when its quota is exhausted)
+pnpm test:live              # smoke-tests a real provider (skips when it answers 429)
 pnpm build                  # dist/ + web/dist/
-pnpm exec tsx scripts/screenshots.ts   # headless Chrome UI check + PNG screenshots (macOS; SKIPs without Chrome)
+pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check + PNG screenshots
 ```
 
-`pnpm test:e2e` is self-contained: it starts two deterministic mock upstreams that mimic the reference
-provider (OpenAI + Anthropic surfaces, streaming, tools, vision, reasoning, injectable 429s) and verifies
-routing, rotation, failover, logging, admin APIs, dashboard routing and the built dashboard shell.
+`pnpm test:e2e` is self-contained: it starts two deterministic mock upstreams (OpenAI + Anthropic surfaces,
+streaming, tools, vision, reasoning, injectable 429/5xx/delays) and verifies routing, rotation, failover,
+timeouts, byte fidelity, logging (exactly one row per request), auth, cookie flags, the brute-force guard,
+admin APIs and the built dashboard shell. It fails fast when a fixed port is occupied or a child exits before
+`/health`; the ports are overridable with `E2E_PORT`, `E2E_MOCK_A_PORT` and `E2E_MOCK_B_PORT`.
 
-`pnpm test:live` talks to a real provider (`LIVE_UPSTREAM`, default `http://127.0.0.1:20123/v1`); when the
-provider answers `429` every probe is reported as **SKIP** instead of failing.
+`pnpm test:live` talks to a real provider (`LIVE_UPSTREAM`, default `http://127.0.0.1:20123/v1`, plus
+`LIVE_KEY`, `LIVE_MODEL`, `LIVE_VISION_MODEL`, `LIVE_PORT`); when the provider answers `429` the affected
+probe is reported as **SKIP** instead of failing (decided from the upstream status, never from error text).
 
 `scripts/screenshots.ts` seeds demo data, drives headless Chrome over CDP, asserts each dashboard page
 renders its expected content and writes screenshots to `tmp/screenshots/`. It needs a Chrome/Chromium binary
-(`CHROME_PATH`, defaulting to the macOS Chrome path); when none is found the script prints `SKIP` and exits
-without checking anything. CI does not run this script, so the UI check is a local, macOS-oriented aid.
+(`CHROME_PATH`, defaulting to the macOS Chrome path); without one the script prints `SKIP` and exits 0, so
+CI-invoked runs use `--strict`, which fails instead of skipping. CI does not run the UI check.
 
 ## Contributing
 
@@ -199,6 +209,7 @@ wait for the required checks (`Commit messages`, `Lint & test`, `Build & e2e`) b
 
 ```bash
 pnpm lint:commits                     # validate your branch's commits locally
+pnpm check:docs                       # env vars / routes / settings vs docs/SPEC.md + docs/API.md
 node scripts/check-commit-messages.mjs origin/main HEAD "feat(gateway): example"
 ```
 

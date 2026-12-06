@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS providers (
   updated_at      INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_providers_enabled ON providers (enabled, priority);
+
 CREATE TABLE IF NOT EXISTS models (
   id                TEXT PRIMARY KEY,
   name              TEXT NOT NULL,
@@ -60,6 +62,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
   created_at    INTEGER NOT NULL,
   revoked_at    INTEGER
 );
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_active ON api_keys (enabled, revoked_at);
 
 CREATE TABLE IF NOT EXISTS request_logs (
   id              TEXT PRIMARY KEY,
@@ -92,6 +96,11 @@ CREATE INDEX IF NOT EXISTS idx_request_logs_key ON request_logs (key_id, ts DESC
 CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs (model, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs (provider_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_request_logs_latency ON request_logs (ts, latency_ms);
+-- OPT-02: indexes for real predicates (idempotent on existing databases).
+CREATE INDEX IF NOT EXISTS idx_request_logs_ts_ok ON request_logs (ts, ok);
+
+CREATE INDEX IF NOT EXISTS idx_models_enabled ON models (enabled);
+CREATE INDEX IF NOT EXISTS idx_models_provider ON models (provider_id);
 
 CREATE TABLE IF NOT EXISTS request_attempts (
   id            TEXT PRIMARY KEY,
@@ -118,6 +127,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   client_ip    TEXT,
   user_agent   TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
   id     TEXT PRIMARY KEY,

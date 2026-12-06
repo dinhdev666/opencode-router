@@ -3,7 +3,7 @@
  * encapsulated Fastify scope so the session guard applies to every route in
  * this module except the explicit public allowlist (login/logout/session).
  */
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { createAuthGuard, registerAuthRoutes } from './auth.js';
 import { registerProviderRoutes } from './providers.js';
@@ -14,28 +14,37 @@ import { registerSettingsRoutes } from './settings.js';
 import { registerStatsRoutes } from './stats.js';
 import { HttpError } from './util.js';
 
+/**
+ * AD-11: `reply.send()` is thenable and rejects when the socket is already gone;
+ * an unhandled rejection from an error handler can take the process down.
+ */
+function sendQuietly(reply: FastifyReply, status: number, payload: unknown): void {
+  void Promise.resolve(reply.status(status).send(payload)).catch(() => {});
+}
+
 export async function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): Promise<void> {
   await app.register(
     async (scope: FastifyInstance): Promise<void> => {
       scope.setErrorHandler((error, request, reply) => {
-        const status =
-          error instanceof HttpError
-            ? error.statusCode
-            : typeof (error as { statusCode?: number }).statusCode === 'number'
-              ? (error as { statusCode: number }).statusCode
-              : 500;
-        const code =
-          error instanceof HttpError
-            ? error.code
-            : ((error as { code?: string }).code ?? (status >= 500 ? 'internal_error' : 'invalid_request'));
-        if (status >= 500) {
+        const isHttpError = error instanceof HttpError;
+        const status = isHttpError
+          ? error.statusCode
+          : typeof (error as { statusCode?: number }).statusCode === 'number'
+            ? (error as { statusCode: number }).statusCode
+            : 500;
+        if (status >= 500) ctx.logger?.error?.({ err: error, url: request.url }, 'admin request failed');
+        if (!isHttpError && status >= 500) {
           // Driver/stack detail stays server-side; clients get a generic message.
-          ctx.logger?.error?.({ err: error, url: request.url }, 'admin request failed');
-          void reply.status(status).send({ error: { message: 'Internal server error', code: 'internal_error' } });
+          sendQuietly(reply, status, { error: { message: 'Internal server error', code: 'internal_error' } });
           return;
         }
+        // HttpError messages are authored for clients (surface-shaped, FEAT-09), so
+        // they are returned even for 5xx; only unexpected errors are masked above.
+        const code = isHttpError
+          ? error.code
+          : ((error as { code?: string }).code ?? (status >= 500 ? 'internal_error' : 'invalid_request'));
         const message = error instanceof Error ? error.message : String(error);
-        void reply.status(status).send({ error: { message, code } });
+        sendQuietly(reply, status, { error: { message, code } });
       });
 
       // Empty JSON bodies are legitimate for action routes (test, sync, revoke,

@@ -6,7 +6,7 @@ import { SseParser } from '../util/sse.js';
 import { upstreamFetch, type UpstreamResponse } from '../util/upstream.js';
 import { forwardHeaders } from './forward-headers.js';
 import { sendApiError } from './errors.js';
-import { newAttempt, recordRequestLog } from './logging.js';
+import { emitProvider, newAttempt, recordRequestLog } from './logging.js';
 import { normalizeBody } from './normalize.js';
 import { gatewayState } from './preauth.js';
 import { orderProviders, parseRotationStrategy } from './rotation.js';
@@ -18,6 +18,23 @@ export interface ProxyRoute {
   upstreamPath: string;
   countTokens?: boolean;
 }
+
+/** Hard cap on one unterminated SSE frame (GW-05); prevents unbounded buffering. */
+export const SSE_MAX_FRAME_BYTES = 1024 * 1024;
+/** `stream_idle_timeout_ms` bounds (SPEC §2.5). */
+const MIN_STREAM_IDLE_MS = 1_000;
+const DEFAULT_STREAM_IDLE_MS = 120_000;
+
+/** Upstream response headers that are meaningful to SDK clients (GW-09). */
+const RESPONSE_HEADER_ALLOWLIST = [
+  'retry-after',
+  'request-id',
+  'x-request-id',
+  'openai-processing-ms',
+  'openai-version',
+  'anthropic-version',
+] as const;
+const RESPONSE_HEADER_PREFIXES = ['x-ratelimit-', 'anthropic-ratelimit-', 'x-stainless-'] as const;
 
 const PROXY_ROUTES: ProxyRoute[] = [
   { url: '/v1/chat/completions', surface: 'chat', upstreamPath: '/chat/completions' },
@@ -51,6 +68,65 @@ function isTimeoutReason(reason: string | null): boolean {
 function isTimeoutFailure(error: ApiError | null | undefined): boolean {
   if (!error) return false;
   return error.type === 'timeout_error' || error.code === 'upstream_timeout';
+}
+
+/**
+ * HTTP status for a failure that happened while reading an upstream response body
+ * (GW-03). A truncated body on a `2xx` upstream response is a gateway-side failure
+ * and must never be answered with that 2xx status, or SDKs parse the error envelope
+ * as a completion. An upstream status that is already an error is kept as is.
+ */
+export function bodyReadFailureStatus(upstreamStatus: number, timedOut: boolean): number {
+  if (timedOut) return 504;
+  return upstreamStatus >= 400 ? upstreamStatus : 502;
+}
+
+/** Smallest still-active cooldown across enabled providers, or null (FEAT-06). */
+export function smallestCooldownUntil(providers: ProviderRow[], now = Date.now()): number | null {
+  let smallest: number | null = null;
+  for (const provider of providers) {
+    if (!provider.enabled) continue;
+    const until = provider.cooldownUntil;
+    if (until === null || until <= now) continue;
+    if (smallest === null || until < smallest) smallest = until;
+  }
+  return smallest;
+}
+
+/** `Retry-After` is whole seconds and never 0 for a rate-limit answer (FEAT-06). */
+export function retryAfterSeconds(cooldownUntil: number | null, now = Date.now()): number {
+  if (cooldownUntil === null) return 1;
+  return Math.max(1, Math.ceil((cooldownUntil - now) / 1000));
+}
+
+/**
+ * Drops every character Node refuses in a header value (`ERR_INVALID_CHAR`): control
+ * characters, CR/LF injection attempts and anything outside Latin-1 (GW-10).
+ */
+export function sanitizeHeaderValue(value: string): string {
+  return value.replace(/[^\t\x20-\x7E\x80-\xFF]/g, '');
+}
+
+/**
+ * Picks the upstream response headers worth forwarding to the SDK client (GW-09):
+ * retry/backoff and rate-limit signals plus request ids. `overrides` (router
+ * headers, content-type/length, SSE framing) always win, and `content-encoding`
+ * never ships because the gateway already decoded the body.
+ */
+export function forwardedResponseHeaders(
+  upstream: Headers,
+  overrides: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  upstream.forEach((value, name) => {
+    const lower = name.toLowerCase();
+    const allowed =
+      (RESPONSE_HEADER_ALLOWLIST as readonly string[]).includes(lower) ||
+      RESPONSE_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix));
+    if (allowed && value.length > 0) out[lower] = value;
+  });
+  for (const [name, value] of Object.entries(overrides)) out[name] = value;
+  return out;
 }
 
 interface SurfaceOutcome {
@@ -115,10 +191,12 @@ function readBody(request: FastifyRequest): Json {
 }
 
 function routerHeaders(provider: ProviderRow, requestId: string, attempts: number): Record<string, string> {
+  // GW-10: provider ids/names are operator supplied; a CR/LF or a non-Latin-1
+  // character would make Node throw ERR_INVALID_CHAR for every request.
   return {
-    'x-opencode-router-provider': provider.id,
-    'x-opencode-router-name': provider.name,
-    'x-opencode-router-request-id': requestId,
+    'x-opencode-router-provider': sanitizeHeaderValue(provider.id),
+    'x-opencode-router-name': sanitizeHeaderValue(provider.name),
+    'x-opencode-router-request-id': sanitizeHeaderValue(requestId),
     'x-opencode-router-attempts': String(attempts),
   };
 }
@@ -155,8 +233,8 @@ interface AttemptOptions {
   userAgent: string;
   signal: AbortSignal;
   headers: Record<string, string>;
-  /** Raw client body; forwarded verbatim so no bytes are rewritten (FIX-09). */
-  rawBody: string | null;
+  /** Raw client bytes; forwarded verbatim so no byte is rewritten (FIX-09/GW-08). */
+  rawBody: Buffer | null;
   body: Json;
   /** Streaming chat needs an SSE accept header when the client did not send one. */
   stream: boolean;
@@ -181,6 +259,9 @@ async function runAttempt(
       timeoutMs: options.timeoutMs,
       userAgent: options.userAgent,
       signal: options.signal,
+      stream: options.stream,
+      // GW-07: only the Anthropic Messages surface gets an anthropic-version default.
+      anthropic: route.surface === 'messages',
       // 3xx never followed: the provider key must not cross origins (FIX-08).
       redirect: 'manual',
     });
@@ -201,7 +282,7 @@ async function runAttempt(
         }),
       );
       ctx.repo.recordProviderSuccess(provider.id, latencyMs);
-      ctx.events.emitProvider({
+      emitProvider(ctx, {
         providerId: provider.id,
         state: 'ok',
         status: upstream.status,
@@ -241,7 +322,7 @@ async function runAttempt(
       // It is fatal for this request (single attempt, logged, cooled down) so the
       // credentials are never replayed to the redirect target.
       ctx.repo.recordProviderFailure(provider.id, upstream.status, mapped.message, options.cooldownMs);
-      ctx.events.emitProvider({
+      emitProvider(ctx, {
         providerId: provider.id,
         state: 'error',
         status: upstream.status,
@@ -257,7 +338,7 @@ async function runAttempt(
       const retryAfter = retryAfterMs(upstream.headers.get('retry-after'));
       const cooldownMs = retryAfter === null ? options.cooldownMs : Math.max(options.cooldownMs, retryAfter);
       ctx.repo.recordProviderFailure(provider.id, upstream.status, mapped.message, cooldownMs);
-      ctx.events.emitProvider({
+      emitProvider(ctx, {
         providerId: provider.id,
         state: 'cooldown',
         status: upstream.status,
@@ -281,17 +362,37 @@ async function runAttempt(
       };
     }
     if (isTimeoutReason(abortReason)) {
-      return {
-        kind: 'abort',
-        latencyMs,
-        timedOut: true,
-        error:
-          error instanceof ApiError
-            ? error
-            : new ApiError('timeout_error', `Upstream provider "${provider.name}" timed out.`, {
-                code: 'upstream_timeout',
-              }),
-      };
+      const timeoutError =
+        error instanceof ApiError
+          ? error
+          : new ApiError('timeout_error', `Upstream provider "${provider.name}" timed out.`, {
+              code: 'upstream_timeout',
+            });
+      // GW-02: a timed-out attempt is an ordinary failed attempt: it gets its
+      // `request_attempts` row, a provider cooldown and a provider event, so the
+      // provider is not retried first on the next request.
+      ctx.repo.insertAttempt(
+        newAttempt({
+          requestId: options.requestId,
+          providerId: provider.id,
+          providerName: provider.name,
+          attempt: options.attempt,
+          status: null,
+          ok: false,
+          errorCode: timeoutError.code ?? timeoutError.type,
+          errorMessage: timeoutError.message,
+          latencyMs,
+        }),
+      );
+      ctx.repo.recordProviderFailure(provider.id, null, timeoutError.message, options.cooldownMs);
+      emitProvider(ctx, {
+        providerId: provider.id,
+        state: 'error',
+        status: null,
+        message: timeoutError.message,
+        ts: Date.now(),
+      });
+      return { kind: 'abort', latencyMs, timedOut: true, error: timeoutError };
     }
     const apiError =
       error instanceof ApiError
@@ -311,7 +412,7 @@ async function runAttempt(
       }),
     );
     ctx.repo.recordProviderFailure(provider.id, null, apiError.message, options.cooldownMs);
-    ctx.events.emitProvider({
+    emitProvider(ctx, {
       providerId: provider.id,
       state: 'error',
       status: null,
@@ -462,19 +563,25 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   let ttfbMs: number | null = null;
   let aborted = false;
   let timedOut = false;
+  let frameTooLarge = false;
   let ok = true;
   let errorCode: string | null = null;
   let errorMessage: string | null = null;
 
   try {
     reply.hijack();
-    reply.raw.writeHead(upstream.status, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache',
-      connection: 'keep-alive',
-      'x-accel-buffering': 'no',
-      ...routerHeaders(provider, requestId, attempts),
-    });
+    // GW-09: forward the upstream retry/rate-limit/request-id headers alongside the
+    // SSE framing; content-length is intentionally absent (chunked stream).
+    reply.raw.writeHead(
+      upstream.status,
+      forwardedResponseHeaders(upstream.headers, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+        ...routerHeaders(provider, requestId, attempts),
+      }),
+    );
     reply.raw.flushHeaders();
   } catch (error) {
     disposeUpstream(upstream);
@@ -568,6 +675,13 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
         break;
       }
       pending = offset >= merged.length ? Buffer.alloc(0) : merged.subarray(offset);
+      // GW-05: a provider streaming bytes without `\n\n` would otherwise buffer the
+      // whole response in memory (the request bodyLimit does not apply here).
+      if (pending.length > SSE_MAX_FRAME_BYTES) {
+        frameTooLarge = true;
+        upstream.abort('upstream_frame_too_large');
+        break;
+      }
       if (reply.raw.writableNeedDrain) {
         const result = await waitForDrain(reply, guard, input.idleMs);
         if (result !== 'drain') {
@@ -577,7 +691,13 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
       }
     }
 
-    if (!aborted) {
+    if (frameTooLarge) {
+      try {
+        reply.raw.end();
+      } catch {
+        /* already closed */
+      }
+    } else if (!aborted) {
       if (pending.length > 0) {
         const text = pending.toString('utf8');
         for (const message of sse.push(`${text}\n\n`)) {
@@ -624,7 +744,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   } finally {
     clearIdle();
     guard.signal.removeEventListener('abort', onClientAbort);
-    if (aborted) {
+    if (aborted || frameTooLarge) {
       try {
         await reader.cancel();
       } catch {
@@ -639,6 +759,12 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
     disposeUpstream(upstream);
   }
 
+  if (frameTooLarge) {
+    ok = false;
+    errorCode = 'upstream_frame_too_large';
+    errorMessage = `Upstream SSE frame exceeded ${SSE_MAX_FRAME_BYTES} bytes without a frame delimiter.`;
+  }
+
   if (aborted) {
     ok = false;
     errorCode = 'client_aborted';
@@ -646,7 +772,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   }
 
   return {
-    status: aborted ? 499 : timedOut ? 504 : upstream.status,
+    status: aborted ? 499 : timedOut ? 504 : frameTooLarge ? 502 : upstream.status,
     ok,
     aborted,
     timedOut,
@@ -682,7 +808,7 @@ async function jsonSurface(
     // an error response; a timeout must not surface as the upstream's 2xx status.
     const timedOut = isTimeoutReason(upstream.abortReason);
     return {
-      status: timedOut ? 504 : upstream.status,
+      status: bodyReadFailureStatus(upstream.status, timedOut),
       ok: false,
       aborted: false,
       timedOut,
@@ -695,11 +821,13 @@ async function jsonSurface(
     disposeUpstream(upstream);
   }
   const usage = mergeUsage(emptyUsage(), extractUsageFromJson(parseJson(buffer.toString('utf8'))));
-  const headers: Record<string, string> = {
+  // GW-09: forward the upstream retry/rate-limit/request-id headers; the router and
+  // the rewritten body (content-type/length) always win.
+  const headers = forwardedResponseHeaders(upstream.headers, {
     'content-type': upstream.headers.get('content-type') ?? 'application/json',
     'content-length': String(buffer.byteLength),
     ...routerHeaders(provider, requestId, attempts),
-  };
+  });
   try {
     reply.hijack();
     reply.raw.writeHead(upstream.status, headers);
@@ -789,7 +917,7 @@ async function handleProxyRequest(
         { code: 'no_provider_configured', status: 503 },
       );
     }
-    if (ctx.repo.enabledModelIds().length === 0 && !allowUnknown) {
+    if (!ctx.repo.hasEnabledModel() && !allowUnknown) {
       throw new ApiError(
         'api_error',
         'No models are enabled. Sync or enable models in the dashboard (Models tab).',
@@ -815,6 +943,12 @@ async function handleProxyRequest(
     const cooldownMs = Math.max(0, ctx.repo.getInt('provider_cooldown_ms', 60_000));
     const maxRetries = Math.max(1, ctx.repo.getInt('max_retries', 3));
     const timeoutMs = Math.max(1_000, ctx.repo.getInt('request_timeout_ms', 600_000));
+    // GW-05: the stream idle gap is its own setting (min 1s); `timeoutMs` stays the
+    // total deadline enforced by upstreamFetch.
+    const streamIdleMs = Math.max(
+      MIN_STREAM_IDLE_MS,
+      ctx.repo.getInt('stream_idle_timeout_ms', DEFAULT_STREAM_IDLE_MS),
+    );
     const upstreamUserAgent = ctx.repo.getSetting('upstream_user_agent') ?? 'opencode-router/1.0';
     const strategy = parseRotationStrategy(ctx.repo.getSetting('rotation_strategy'));
     const requestHeaders = forwardHeaders(request.headers, { acceptJson: !stream || route.countTokens === true });
@@ -825,6 +959,7 @@ async function handleProxyRequest(
     let lastStatus: number | null = null;
     let lastError: ApiError | null = null;
     let fatalError: ApiError | null = null;
+    let lastAttemptProvider: ProviderRow | null = null;
     let everyFailureRateLimited = true;
     let everyFailureTimeout = true;
     let attemptNo = 0;
@@ -846,6 +981,7 @@ async function handleProxyRequest(
 
       attempts += 1;
       attemptNo += 1;
+      lastAttemptProvider = fresh;
       const attempt = await runAttempt(ctx, fresh, route, {
         requestId,
         attempt: attemptNo,
@@ -861,8 +997,13 @@ async function handleProxyRequest(
 
       if (attempt.kind === 'abort') {
         if (attempt.timedOut) {
-          // A timeout before any headers reached the client becomes a 504.
-          throw attempt.error ?? new ApiError('timeout_error', 'Upstream provider timed out.', { code: 'upstream_timeout' });
+          // GW-01: a timed-out attempt is already logged and cooled down by
+          // `runAttempt`; fail over to the next candidate and answer the aggregated
+          // 504 only after every candidate is exhausted.
+          lastStatus = null;
+          lastError = attempt.error;
+          everyFailureRateLimited = false;
+          continue;
         }
         aborted = true;
         break;
@@ -879,7 +1020,7 @@ async function handleProxyRequest(
               attempts,
               requestStartedAt: startedAt,
               guard,
-              idleMs: timeoutMs,
+              idleMs: streamIdleMs,
             })
           : await jsonSurface(reply, surface, requestId, fresh, attempt.response, attempts, attempt.latencyMs);
         usage = outcome.usage;
@@ -926,13 +1067,20 @@ async function handleProxyRequest(
         // Client error: surface the upstream error untouched, no failover.
         throw fatalError;
       } else if (attempts > 0 && everyFailureRateLimited && lastStatus === 429) {
+        // FEAT-06: hand SDK clients a concrete backoff instead of a hot retry loop.
+        const cooldownUntil = smallestCooldownUntil(ctx.repo.listProviders());
+        const retryAfter = retryAfterSeconds(cooldownUntil);
+        reply.header('retry-after', String(retryAfter));
+        reply.header('x-opencode-router-cooldown-until', String(cooldownUntil ?? Date.now() + retryAfter * 1000));
         throw new ApiError('rate_limit_error', 'All providers are rate limited (HTTP 429). Try again shortly.', {
           code: 'all_providers_rate_limited',
           status: 429,
         });
       } else if (attempts > 0 && everyFailureTimeout) {
         // Every provider failed on a network/timeout path: the deadline, not the
-        // provider, is what the client hit (FIX-04).
+        // provider, is what the client hit (FIX-04). GW-02: attribute the log row to
+        // the provider that actually timed out.
+        provider = lastAttemptProvider;
         throw new ApiError('timeout_error', lastError?.message ?? 'Every provider timed out.', {
           status: 504,
           code: 'upstream_timeout',

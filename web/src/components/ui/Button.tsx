@@ -35,7 +35,7 @@ export function Button({
     <button
       type={type}
       className={buttonClass(variant, size, className)}
-      disabled={disabled ?? loading}
+      disabled={Boolean(disabled) || loading}
       aria-busy={loading || undefined}
       {...rest}
     >
@@ -70,7 +70,8 @@ export function IconButton({
       aria-label={label}
       title={label}
       className={buttonClass(variant, 'icon', `${size === 'sm' ? 'btn-sm' : ''} ${className}`.trim())}
-      disabled={disabled ?? loading}
+      disabled={Boolean(disabled) || loading}
+      aria-busy={loading || undefined}
       {...rest}
     >
       {loading ? <LoaderCircle className="spin h-3.5 w-3.5" aria-hidden /> : icon}

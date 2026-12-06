@@ -3,6 +3,7 @@ import { openDatabase } from './db/index.js';
 import { Repo } from './db/repos.js';
 import { EventBus } from './core/events.js';
 import { seedDefaults, pruneLogs } from './core/seed.js';
+import { registerGracefulShutdown } from './core/shutdown.js';
 import { buildServer } from './server.js';
 import { startScheduler } from './admin/scheduler.js';
 
@@ -55,14 +56,12 @@ async function main(): Promise<void> {
   }, 6 * 60 * 60 * 1000);
   pruneTimer.unref();
 
-  const shutdown = async (signal: string): Promise<void> => {
-    app.log.info({ signal }, 'shutting down');
-    clearInterval(pruneTimer);
-    await app.close();
-    process.exit(0);
-  };
-  process.on('SIGINT', () => void shutdown('SIGINT'));
-  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  // FEAT-07: bound the drain; `app.close()` also runs the `onClose` hook that stops
+  // the scheduler and closes the database (flushing the WAL).
+  registerGracefulShutdown(app, {
+    timeoutMs: 10_000,
+    onShutdownStart: () => clearInterval(pruneTimer),
+  });
 }
 
 void main();

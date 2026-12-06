@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { hashApiKey, generateApiKey, uuid } from '../util/crypto.js';
 import type {
   ApiKeyRow,
@@ -39,8 +39,10 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   auto_sync_models: 'true',
   model_sync_interval_ms: '300000',
   log_retention_days: '30',
+  audit_retention_days: '90',
   model_allow_unknown: 'false',
   upstream_user_agent: 'opencode-router/1.0',
+  stream_idle_timeout_ms: '120000',
 };
 
 export interface LogQuery {
@@ -88,13 +90,59 @@ export interface StatsOverview {
   recentErrors: Array<{ ts: number; model: string | null; providerName: string | null; status: number; errorCode: string | null; errorMessage: string | null }>;
 }
 
+/** Fallbacks used when a model row is written without explicit capabilities. */
+const DEFAULT_MODEL_CAPABILITIES: ModelCapabilities = { tools: true, input: ['text'], output: ['text'], temperature: true };
+const DEFAULT_MODEL_REASONING: ModelReasoning = { supported: false, efforts: [], defaultEffort: null };
+
 export class Repo {
+  /** OPT-01: `node:sqlite` re-prepares on every `prepare()`; the gateway hot path prepares the same SQL per request. */
+  private readonly statements = new Map<string, StatementSync>();
+  private txDepth = 0;
+
   constructor(private readonly db: DatabaseSync) {}
+
+  /** Cached `prepare` — one `StatementSync` per distinct SQL string. */
+  private stmt(sql: string): StatementSync {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      // Filters build SQL dynamically (log queries), so bound the cache: clearing it
+      // is cheap and keeps a pathological caller from growing it without limit.
+      if (this.statements.size >= 256) this.statements.clear();
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+
+  /**
+   * Runs `fn` inside one transaction so multi-statement writes are all-or-nothing
+   * (AD-02/AD-05/AD-06). Re-entrant calls join the outer transaction instead of
+   * opening a nested `BEGIN` (SQLite rejects that).
+   */
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) return fn();
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth += 1;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* the transaction was already rolled back by SQLite */
+      }
+      throw error;
+    } finally {
+      this.txDepth -= 1;
+    }
+  }
 
   /* ------------------------------------------------------------------ settings */
 
   getSetting(key: string): string | null {
-    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as Row | undefined;
+    const row = this.stmt('SELECT value FROM settings WHERE key = ?').get(key) as Row | undefined;
     if (!row) return DEFAULT_SETTINGS[key] ?? null;
     return String(row.value);
   }
@@ -110,8 +158,7 @@ export class Repo {
   }
 
   setSetting(key: string, value: string): void {
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
       )
@@ -120,7 +167,7 @@ export class Repo {
 
   allSettings(): Record<string, string> {
     const out: Record<string, string> = { ...DEFAULT_SETTINGS };
-    for (const row of this.db.prepare('SELECT key, value FROM settings').all() as Row[]) {
+    for (const row of this.stmt('SELECT key, value FROM settings').all() as Row[]) {
       out[String(row.key)] = String(row.value);
     }
     return out;
@@ -149,14 +196,14 @@ export class Repo {
   }
 
   listProviders(): ProviderRow[] {
-    const rows = this.db
-      .prepare('SELECT * FROM providers ORDER BY priority ASC, created_at ASC')
+    const rows = this.stmt(
+      'SELECT * FROM providers ORDER BY priority ASC, created_at ASC')
       .all() as Row[];
     return rows.map((r) => this.mapProvider(r));
   }
 
   getProvider(id: string): ProviderRow | null {
-    const row = this.db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM providers WHERE id = ?').get(id) as Row | undefined;
     return row ? this.mapProvider(row) : null;
   }
 
@@ -170,8 +217,7 @@ export class Repo {
   }): ProviderRow {
     const now = Date.now();
     const id = input.id?.trim() || uuid();
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO providers (id, name, base_url, api_key, enabled, priority, status, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 'unknown', ?, ?)`,
       )
@@ -214,8 +260,7 @@ export class Repo {
       lastError: patch.lastError === undefined ? current.lastError : patch.lastError,
       updatedAt: Date.now(),
     };
-    this.db
-      .prepare(
+    this.stmt(
         `UPDATE providers SET name=?, base_url=?, api_key=?, enabled=?, priority=?, status=?,
            cooldown_until=?, last_error=?, updated_at=? WHERE id=?`,
       )
@@ -235,13 +280,24 @@ export class Repo {
   }
 
   deleteProvider(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
+    const res = this.stmt('DELETE FROM providers WHERE id = ?').run(id);
     return Number(res.changes) > 0;
   }
 
+  /**
+   * AD-02: `PRAGMA foreign_keys=ON` has no FK constraints, so deleting a provider
+   * used to leave its synced models with a dangling `provider_id` forever.
+   */
+  deleteProviderWithModels(id: string): { deleted: boolean; modelsRemoved: number } {
+    return this.transaction(() => {
+      const modelsRemoved = this.deleteModelsByProvider(id);
+      const res = this.stmt('DELETE FROM providers WHERE id = ?').run(id);
+      return { deleted: Number(res.changes) > 0, modelsRemoved };
+    });
+  }
+
   recordProviderSuccess(id: string, latencyMs: number): void {
-    this.db
-      .prepare(
+    this.stmt(
         `UPDATE providers SET status='ok', cooldown_until=NULL, last_error=NULL, last_checked_at=?,
            last_latency_ms=?, success_count=success_count+1, updated_at=? WHERE id=?`,
       )
@@ -251,19 +307,23 @@ export class Repo {
   recordProviderFailure(id: string, status: number | null, error: string, cooldownMs: number): void {
     const now = Date.now();
     const rateLimited = status === 429 || status === 503 || status === 529 || (status !== null && status >= 500);
-    this.db
-      .prepare(
-        `UPDATE providers SET status=?, cooldown_until=?, last_error=?, last_checked_at=?,
+    // GW-15: a network failure (`status === null`), 408/409/425 or a 3xx is retryable
+    // too, so the provider backs off instead of being re-hit on the next request.
+    // The `status` column keeps its previous rate-limit-only semantics.
+    const coolDown =
+      status === null ||
+      status === 408 ||
+      status === 409 ||
+      status === 425 ||
+      status === 429 ||
+      status === 503 ||
+      status === 529 ||
+      status >= 500 ||
+      (status >= 300 && status < 400);
+    this.stmt(
+      `UPDATE providers SET status=?, cooldown_until=?, last_error=?, last_checked_at=?,
            failure_count=failure_count+1, updated_at=? WHERE id=?`,
-      )
-      .run(
-        rateLimited ? 'cooldown' : 'error',
-        rateLimited ? now + cooldownMs : null,
-        error.slice(0, 500),
-        now,
-        now,
-        id,
-      );
+    ).run(rateLimited ? 'cooldown' : 'error', coolDown ? now + cooldownMs : null, error.slice(0, 500), now, now, id);
   }
 
   /* -------------------------------------------------------------------- models */
@@ -290,67 +350,98 @@ export class Repo {
   }
 
   listModels(): ModelRow[] {
-    const rows = this.db.prepare('SELECT * FROM models ORDER BY id ASC').all() as Row[];
+    const rows = this.stmt('SELECT * FROM models ORDER BY id ASC').all() as Row[];
     return rows.map((r) => this.mapModel(r));
   }
 
   getModel(id: string): ModelRow | null {
-    const row = this.db.prepare('SELECT * FROM models WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM models WHERE id = ?').get(id) as Row | undefined;
     return row ? this.mapModel(row) : null;
   }
 
-  upsertModel(input: {
-    id: string;
-    name?: string;
-    providerId?: string | null;
-    contextLength?: number | null;
-    maxOutputTokens?: number | null;
-    capabilities?: ModelCapabilities;
-    reasoning?: ModelReasoning;
-    enabled?: boolean;
-    source?: 'sync' | 'manual';
-  }): { row: ModelRow; created: boolean } {
-    const existing = this.getModel(input.id);
+  /**
+   * OPT-10: `known` lets a bulk caller (provider sync) pass the row it already
+   * loaded, so the upsert does not re-read every model. The returned row is built
+   * from the inputs — no trailing `getModel` round-trip either.
+   */
+  upsertModel(
+    input: {
+      id: string;
+      name?: string;
+      providerId?: string | null;
+      contextLength?: number | null;
+      maxOutputTokens?: number | null;
+      capabilities?: ModelCapabilities;
+      reasoning?: ModelReasoning;
+      enabled?: boolean;
+      source?: 'sync' | 'manual';
+    },
+    known?: ModelRow | null,
+  ): { row: ModelRow; created: boolean } {
+    const existing = known === undefined ? this.getModel(input.id) : known;
     const now = Date.now();
     if (!existing) {
-      this.db
-        .prepare(
-          `INSERT INTO models (id, name, provider_id, context_length, max_output_tokens, capabilities, reasoning, enabled, source, created_at, updated_at)
+      const capabilities = input.capabilities ?? DEFAULT_MODEL_CAPABILITIES;
+      const reasoning = input.reasoning ?? DEFAULT_MODEL_REASONING;
+      const row: ModelRow = {
+        id: input.id,
+        name: input.name ?? input.id,
+        providerId: input.providerId ?? null,
+        contextLength: input.contextLength ?? null,
+        maxOutputTokens: input.maxOutputTokens ?? null,
+        capabilities,
+        reasoning,
+        enabled: input.enabled !== false,
+        source: input.source ?? 'manual',
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.stmt(
+        `INSERT INTO models (id, name, provider_id, context_length, max_output_tokens, capabilities, reasoning, enabled, source, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          input.id,
-          input.name ?? input.id,
-          input.providerId ?? null,
-          input.contextLength ?? null,
-          input.maxOutputTokens ?? null,
-          JSON.stringify(input.capabilities ?? { tools: true, input: ['text'], output: ['text'], temperature: true }),
-          JSON.stringify(input.reasoning ?? { supported: false, efforts: [], defaultEffort: null }),
-          input.enabled === false ? 0 : 1,
-          input.source ?? 'manual',
-          now,
-          now,
-        );
-      return { row: this.getModel(input.id)!, created: true };
-    }
-    this.db
-      .prepare(
-        `UPDATE models SET name=?, provider_id=?, context_length=?, max_output_tokens=?, capabilities=?, reasoning=?,
-           enabled=?, source=?, updated_at=? WHERE id=?`,
-      )
-      .run(
-        input.name ?? existing.name,
-        input.providerId === undefined ? existing.providerId : input.providerId,
-        input.contextLength === undefined ? existing.contextLength : input.contextLength,
-        input.maxOutputTokens === undefined ? existing.maxOutputTokens : input.maxOutputTokens,
-        JSON.stringify(input.capabilities ?? existing.capabilities),
-        JSON.stringify(input.reasoning ?? existing.reasoning),
-        (input.enabled ?? existing.enabled) ? 1 : 0,
-        input.source ?? existing.source,
-        now,
-        input.id,
+      ).run(
+        row.id,
+        row.name,
+        row.providerId,
+        row.contextLength,
+        row.maxOutputTokens,
+        JSON.stringify(capabilities),
+        JSON.stringify(reasoning),
+        row.enabled ? 1 : 0,
+        row.source,
+        row.createdAt,
+        row.updatedAt,
       );
-    return { row: this.getModel(input.id)!, created: false };
+      return { row, created: true };
+    }
+    const row: ModelRow = {
+      ...existing,
+      name: input.name ?? existing.name,
+      providerId: input.providerId === undefined ? existing.providerId : input.providerId,
+      contextLength: input.contextLength === undefined ? existing.contextLength : input.contextLength,
+      maxOutputTokens: input.maxOutputTokens === undefined ? existing.maxOutputTokens : input.maxOutputTokens,
+      capabilities: input.capabilities ?? existing.capabilities,
+      reasoning: input.reasoning ?? existing.reasoning,
+      enabled: input.enabled ?? existing.enabled,
+      source: input.source ?? existing.source,
+      updatedAt: now,
+    };
+    this.stmt(
+      `UPDATE models SET name=?, provider_id=?, context_length=?, max_output_tokens=?, capabilities=?, reasoning=?,
+           enabled=?, source=?, updated_at=? WHERE id=?`,
+    ).run(
+      row.name,
+      row.providerId,
+      row.contextLength,
+      row.maxOutputTokens,
+      JSON.stringify(row.capabilities),
+      JSON.stringify(row.reasoning),
+      row.enabled ? 1 : 0,
+      row.source,
+      row.updatedAt,
+      row.id,
+    );
+    return { row, created: false };
   }
 
   updateModel(
@@ -366,8 +457,7 @@ export class Repo {
   ): ModelRow | null {
     const existing = this.getModel(id);
     if (!existing) return null;
-    this.db
-      .prepare(
+    this.stmt(
         `UPDATE models SET name=?, enabled=?, context_length=?, max_output_tokens=?, capabilities=?, reasoning=?,
            updated_at=? WHERE id=?`,
       )
@@ -385,18 +475,52 @@ export class Repo {
   }
 
   deleteModel(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM models WHERE id = ?').run(id);
+    const res = this.stmt('DELETE FROM models WHERE id = ?').run(id);
     return Number(res.changes) > 0;
   }
 
   deleteAllModels(): number {
-    const res = this.db.prepare('DELETE FROM models').run();
+    const res = this.stmt('DELETE FROM models').run();
     return Number(res.changes);
   }
 
   enabledModelIds(): string[] {
-    const rows = this.db.prepare('SELECT id FROM models WHERE enabled = 1').all() as Row[];
+    const rows = this.stmt('SELECT id FROM models WHERE enabled = 1').all() as Row[];
     return rows.map((r) => String(r.id));
+  }
+
+  /**
+   * Existence check for the gateway hot path: `enabledModelIds().length === 0`
+   * materialized every id just to answer a boolean question.
+   */
+  hasEnabledModel(): boolean {
+    const row = this.stmt('SELECT EXISTS(SELECT 1 FROM models WHERE enabled = 1) AS c').get() as Row;
+    return num(row.c) > 0;
+  }
+
+  /**
+   * AD-05: one set-based statement inside a transaction instead of a
+   * `getModel` + `UPDATE` per id. Returns the number of existing rows matched.
+   */
+  setModelsEnabled(ids: string[], enabled: boolean): number {
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => '?').join(',');
+    return this.transaction(() => {
+      const result = this.stmt(
+        `UPDATE models SET enabled = ?, updated_at = ? WHERE id IN (${placeholders})`,
+      ).run(enabled ? 1 : 0, Date.now(), ...ids);
+      return Number(result.changes);
+    });
+  }
+
+  /** AD-05: bulk delete counterpart of `setModelsEnabled`. */
+  deleteModels(ids: string[]): number {
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => '?').join(',');
+    return this.transaction(() => {
+      const result = this.stmt(`DELETE FROM models WHERE id IN (${placeholders})`).run(...ids);
+      return Number(result.changes);
+    });
   }
 
   /* ------------------------------------------------------------------ api keys */
@@ -417,23 +541,33 @@ export class Repo {
   }
 
   listApiKeys(): ApiKeyRow[] {
-    const rows = this.db.prepare('SELECT * FROM api_keys ORDER BY created_at DESC').all() as Row[];
+    const rows = this.stmt('SELECT * FROM api_keys ORDER BY created_at DESC').all() as Row[];
     return rows.map((r) => this.mapApiKey(r));
   }
 
   hasActiveApiKey(): boolean {
-    const row = this.db
-      .prepare('SELECT COUNT(*) AS c FROM api_keys WHERE enabled = 1 AND revoked_at IS NULL')
+    return this.countActiveApiKeys() > 0;
+  }
+
+  /** Cheaper than `listApiKeys().length` for the gateway hot path. */
+  countActiveApiKeys(): number {
+    const row = this.stmt(
+      'SELECT COUNT(*) AS c FROM api_keys WHERE enabled = 1 AND revoked_at IS NULL')
       .get() as Row;
-    return num(row.c) > 0;
+    return num(row.c);
+  }
+
+  /** Removes a provider's synced models when the provider itself is deleted. */
+  deleteModelsByProvider(providerId: string): number {
+    const res = this.stmt('DELETE FROM models WHERE provider_id = ?').run(providerId);
+    return Number(res.changes);
   }
 
   createApiKey(name: string): { row: ApiKeyRow; plaintext: string } {
     const plaintext = generateApiKey();
     const id = uuid();
     const now = Date.now();
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count, created_at)
          VALUES (?, ?, ?, ?, ?, 1, 0, ?)`,
       )
@@ -442,12 +576,12 @@ export class Repo {
   }
 
   getApiKey(id: string): ApiKeyRow | null {
-    const row = this.db.prepare('SELECT * FROM api_keys WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM api_keys WHERE id = ?').get(id) as Row | undefined;
     return row ? this.mapApiKey(row) : null;
   }
 
   findApiKeyByPlaintext(plaintext: string): ApiKeyRow | null {
-    const row = this.db.prepare('SELECT * FROM api_keys WHERE key_hash = ?').get(hashApiKey(plaintext)) as
+    const row = this.stmt('SELECT * FROM api_keys WHERE key_hash = ?').get(hashApiKey(plaintext)) as
       | Row
       | undefined;
     return row ? this.mapApiKey(row) : null;
@@ -456,8 +590,8 @@ export class Repo {
   updateApiKey(id: string, patch: { name?: string; enabled?: boolean; revoked?: boolean }): ApiKeyRow | null {
     const existing = this.getApiKey(id);
     if (!existing) return null;
-    this.db
-      .prepare('UPDATE api_keys SET name = ?, enabled = ?, revoked_at = ? WHERE id = ?')
+    this.stmt(
+      'UPDATE api_keys SET name = ?, enabled = ?, revoked_at = ? WHERE id = ?')
       .run(
         patch.name ?? existing.name,
         (patch.enabled ?? existing.enabled) ? 1 : 0,
@@ -474,20 +608,20 @@ export class Repo {
   rotateApiKey(id: string, plaintext: string): ApiKeyRow | null {
     const existing = this.getApiKey(id);
     if (!existing) return null;
-    this.db
-      .prepare('UPDATE api_keys SET key_hash = ?, key_prefix = ?, key_suffix = ? WHERE id = ?')
+    this.stmt(
+      'UPDATE api_keys SET key_hash = ?, key_prefix = ?, key_suffix = ? WHERE id = ?')
       .run(hashApiKey(plaintext), plaintext.slice(0, 8), plaintext.slice(-4), id);
     return this.getApiKey(id);
   }
 
   deleteApiKey(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM api_keys WHERE id = ?').run(id);
+    const res = this.stmt('DELETE FROM api_keys WHERE id = ?').run(id);
     return Number(res.changes) > 0;
   }
 
   touchApiKey(id: string): void {
-    this.db
-      .prepare('UPDATE api_keys SET last_used_at = ?, request_count = request_count + 1 WHERE id = ?')
+    this.stmt(
+      'UPDATE api_keys SET last_used_at = ?, request_count = request_count + 1 WHERE id = ?')
       .run(Date.now(), id);
   }
 
@@ -522,8 +656,7 @@ export class Repo {
   }
 
   insertLog(entry: RequestLogRow): void {
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO request_logs (id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream,
            status, ok, error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,
            reasoning_tokens, cached_tokens, attempts, client_ip, user_agent)
@@ -557,8 +690,7 @@ export class Repo {
   }
 
   insertAttempt(entry: AttemptRow): void {
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO request_attempts (id, request_id, ts, provider_id, provider_name, attempt, status, ok, error_code, error_message, latency_ms)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
@@ -578,8 +710,8 @@ export class Repo {
   }
 
   listAttempts(requestId: string): AttemptRow[] {
-    const rows = this.db
-      .prepare('SELECT * FROM request_attempts WHERE request_id = ? ORDER BY attempt ASC')
+    const rows = this.stmt(
+      'SELECT * FROM request_attempts WHERE request_id = ? ORDER BY attempt ASC')
       .all(requestId) as Row[];
     return rows.map((r) => ({
       id: String(r.id),
@@ -640,38 +772,51 @@ export class Repo {
       params.push(like, like, like, like);
     }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-    const totalRow = this.db.prepare(`SELECT COUNT(*) AS c FROM request_logs ${clause}`).get(...params) as Row;
+    const totalRow = this.stmt(`SELECT COUNT(*) AS c FROM request_logs ${clause}`).get(...params) as Row;
     const limit = Math.min(Math.max(query.limit ?? 50, 1), 500);
     const offset = Math.max(query.offset ?? 0, 0);
-    const rows = this.db
-      .prepare(`SELECT * FROM request_logs ${clause} ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?`)
+    const rows = this.stmt(
+      `SELECT * FROM request_logs ${clause} ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?`)
       .all(...params, limit, offset) as Row[];
     return { rows: rows.map((r) => this.mapLog(r)), total: num(totalRow.c) };
   }
 
   getLog(id: string): RequestLogRow | null {
-    const row = this.db.prepare('SELECT * FROM request_logs WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM request_logs WHERE id = ?').get(id) as Row | undefined;
     return row ? this.mapLog(row) : null;
   }
 
   deleteLogsBefore(ts: number): number {
-    const res = this.db.prepare('DELETE FROM request_logs WHERE ts < ?').run(ts);
-    this.db.prepare('DELETE FROM request_attempts WHERE ts < ?').run(ts);
+    const res = this.stmt('DELETE FROM request_logs WHERE ts < ?').run(ts);
+    this.stmt('DELETE FROM request_attempts WHERE ts < ?').run(ts);
     return Number(res.changes);
   }
 
   clearLogs(): number {
-    const res = this.db.prepare('DELETE FROM request_logs').run();
-    this.db.prepare('DELETE FROM request_attempts').run();
+    const res = this.stmt('DELETE FROM request_logs').run();
+    this.stmt('DELETE FROM request_attempts').run();
     return Number(res.changes);
   }
 
   /* --------------------------------------------------------------------- stats */
 
+  /**
+   * Nearest-rank percentile over the rows `ts >= since` with a non-null latency.
+   * `count` is the caller's `COUNT(latency_ms)` for the same predicate, so the
+   * OFFSET stays a single indexed lookup per percentile.
+   */
+  private latencyPercentile(since: number, count: number, p: number): number {
+    if (count <= 0) return 0;
+    const index = Math.min(count - 1, Math.floor((p / 100) * count));
+    const row = this.stmt(
+      'SELECT latency_ms FROM request_logs WHERE ts >= ? AND latency_ms IS NOT NULL ORDER BY latency_ms ASC LIMIT 1 OFFSET ?',
+    ).get(since, index) as Row | undefined;
+    return row ? num(row.latency_ms) : 0;
+  }
+
   statsOverview(windowMs: number, bucketMs: number, activeRequests: number): StatsOverview {
     const since = Date.now() - windowMs;
-    const totalsRow = this.db
-      .prepare(
+    const totalsRow = this.stmt(
         `SELECT COUNT(*) AS requests,
                 COALESCE(SUM(ok), 0) AS ok,
                 COALESCE(SUM(CASE WHEN stream = 1 THEN 1 ELSE 0 END), 0) AS streaming,
@@ -686,19 +831,13 @@ export class Repo {
       )
       .get(since) as Row;
 
-    const latencies = (
-      this.db
-        .prepare('SELECT latency_ms FROM request_logs WHERE ts >= ? AND latency_ms IS NOT NULL ORDER BY latency_ms ASC')
-        .all(since) as Row[]
-    ).map((r) => num(r.latency_ms));
-    const percentile = (p: number): number => {
-      if (latencies.length === 0) return 0;
-      const idx = Math.min(latencies.length - 1, Math.floor((p / 100) * latencies.length));
-      return latencies[idx] ?? 0;
-    };
+    const latencies = this.stmt('SELECT COUNT(latency_ms) AS c FROM request_logs WHERE ts >= ?').get(since) as Row;
+    const latencyCount = num(latencies.c);
+    // OPT-03: `ORDER BY latency_ms LIMIT 1 OFFSET k` uses the index instead of
+    // materializing and sorting every latency value of the window in JS.
+    const percentile = (p: number): number => this.latencyPercentile(since, latencyCount, p);
 
-    const seriesRows = this.db
-      .prepare(
+    const seriesRows = this.stmt(
         `SELECT CAST(ts / ? AS INTEGER) * ? AS bucket,
                 COUNT(*) AS requests,
                 COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS errors,
@@ -708,8 +847,7 @@ export class Repo {
       .all(bucketMs, bucketMs, since) as Row[];
 
     const byModel = (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT COALESCE(model, 'unknown') AS model, COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS tokens,
                   COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END),0) AS errors, COALESCE(AVG(latency_ms),0) AS avg_latency
            FROM request_logs WHERE ts >= ? GROUP BY model ORDER BY requests DESC LIMIT 12`,
@@ -724,8 +862,7 @@ export class Repo {
     }));
 
     const byProvider = (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT COALESCE(provider_id, '') AS provider_id, COALESCE(provider_name, 'unknown') AS provider_name,
                   COUNT(*) AS requests, COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END),0) AS errors,
                   COALESCE(AVG(latency_ms),0) AS avg_latency
@@ -741,8 +878,7 @@ export class Repo {
     }));
 
     const bySurface = (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT surface, COUNT(*) AS requests, COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END),0) AS errors
            FROM request_logs WHERE ts >= ? GROUP BY surface`,
         )
@@ -750,8 +886,7 @@ export class Repo {
     ).map((r) => ({ surface: String(r.surface), requests: num(r.requests), errors: num(r.errors) }));
 
     const byKey = (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT COALESCE(key_id, '') AS key_id, COALESCE(key_name, 'unknown') AS key_name, COUNT(*) AS requests,
                   COALESCE(SUM(total_tokens),0) AS tokens
            FROM request_logs WHERE ts >= ? GROUP BY key_id ORDER BY requests DESC LIMIT 12`,
@@ -765,14 +900,13 @@ export class Repo {
     }));
 
     const byStatus = (
-      this.db
-        .prepare('SELECT status, COUNT(*) AS requests FROM request_logs WHERE ts >= ? GROUP BY status ORDER BY requests DESC LIMIT 12')
+      this.stmt(
+        'SELECT status, COUNT(*) AS requests FROM request_logs WHERE ts >= ? GROUP BY status ORDER BY requests DESC LIMIT 12')
         .all(since) as Row[]
     ).map((r) => ({ status: num(r.status), requests: num(r.requests) }));
 
     const recentErrors = (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT ts, model, provider_name, status, error_code, error_message FROM request_logs
            WHERE ts >= ? AND ok = 0 ORDER BY ts DESC LIMIT 10`,
         )
@@ -786,8 +920,7 @@ export class Repo {
       errorMessage: strOrNull(r.error_message),
     }));
 
-    const last60 = this.db
-      .prepare(
+    const last60 = this.stmt(
         `SELECT COUNT(*) AS requests, COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END),0) AS errors
          FROM request_logs WHERE ts >= ?`,
       )
@@ -840,8 +973,7 @@ export class Repo {
   }): SessionRow {
     const now = Date.now();
     const expiresAt = now + input.ttlMs;
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO sessions (id, created_at, expires_at, last_seen_at, client_ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`,
       )
       .run(input.id, now, expiresAt, now, input.clientIp, input.userAgent);
@@ -849,7 +981,7 @@ export class Repo {
   }
 
   getSession(id: string): SessionRow | null {
-    const row = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as Row | undefined;
+    const row = this.stmt('SELECT * FROM sessions WHERE id = ?').get(id) as Row | undefined;
     if (!row) return null;
     return {
       id: String(row.id),
@@ -862,32 +994,32 @@ export class Repo {
   }
 
   touchSession(id: string): void {
-    this.db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(Date.now(), id);
+    this.stmt('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(Date.now(), id);
   }
 
   deleteSession(id: string): void {
-    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+    this.stmt('DELETE FROM sessions WHERE id = ?').run(id);
   }
 
   deleteAllSessions(): void {
-    this.db.prepare('DELETE FROM sessions').run();
+    this.stmt('DELETE FROM sessions').run();
   }
 
   /** Deletes every session except `keepId` in one statement (no LIMIT 50 pitfall). */
   deleteOtherSessions(keepId: string | null): number {
     const result =
       keepId === null
-        ? this.db.prepare('DELETE FROM sessions').run()
-        : this.db.prepare('DELETE FROM sessions WHERE id <> ?').run(keepId);
+        ? this.stmt('DELETE FROM sessions').run()
+        : this.stmt('DELETE FROM sessions WHERE id <> ?').run(keepId);
     return Number(result.changes);
   }
 
   purgeExpiredSessions(): void {
-    this.db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
+    this.stmt('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
   }
 
   listSessions(): SessionRow[] {
-    const rows = this.db.prepare('SELECT * FROM sessions ORDER BY last_seen_at DESC LIMIT 50').all() as Row[];
+    const rows = this.stmt('SELECT * FROM sessions ORDER BY last_seen_at DESC LIMIT 50').all() as Row[];
     return rows.map((r) => ({
       id: String(r.id),
       createdAt: num(r.created_at),
@@ -901,19 +1033,19 @@ export class Repo {
   /* --------------------------------------------------------------------- audit */
 
   deleteAuditBefore(ts: number): number {
-    const result = this.db.prepare('DELETE FROM audit_logs WHERE ts < ?').run(ts);
+    const result = this.stmt('DELETE FROM audit_logs WHERE ts < ?').run(ts);
     return Number(result.changes);
   }
 
   audit(actor: string, action: string, target: string | null, detail: string | null): void {
-    this.db
-      .prepare('INSERT INTO audit_logs (id, ts, actor, action, target, detail) VALUES (?, ?, ?, ?, ?, ?)')
+    this.stmt(
+      'INSERT INTO audit_logs (id, ts, actor, action, target, detail) VALUES (?, ?, ?, ?, ?, ?)')
       .run(uuid(), Date.now(), actor, action, target, detail);
   }
 
   listAudit(limit = 100): AuditRow[] {
-    const rows = this.db
-      .prepare('SELECT * FROM audit_logs ORDER BY ts DESC LIMIT ?')
+    const rows = this.stmt(
+      'SELECT * FROM audit_logs ORDER BY ts DESC LIMIT ?')
       .all(Math.min(Math.max(limit, 1), 500)) as Row[];
     return rows.map((r) => ({
       id: String(r.id),
@@ -929,7 +1061,7 @@ export class Repo {
     const tables = ['providers', 'models', 'api_keys', 'request_logs', 'sessions'];
     const out: Record<string, number> = {};
     for (const table of tables) {
-      const row = this.db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as Row;
+      const row = this.stmt(`SELECT COUNT(*) AS c FROM ${table}`).get() as Row;
       out[table] = num(row.c);
     }
     return out;

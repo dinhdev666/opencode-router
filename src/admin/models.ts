@@ -18,7 +18,15 @@ import {
   stringList,
   requireString,
 } from './util.js';
-import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT, syncProviderModels } from './sync.js';
+import {
+  SETTING_MODELS_SYNC_PROVIDER_ID,
+  SETTING_MODELS_SYNCED_AT,
+  syncFailureMessage,
+  syncProviderModels,
+} from './sync.js';
+
+/** AD-05: the global body limit is 128 MB, so the id list needs its own cap. */
+export const MAX_BULK_MODEL_IDS = 1_000;
 
 function loadModel(ctx: AppContext, id: string): ModelRow {
   const model = ctx.repo.getModel(id);
@@ -57,7 +65,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
       enabled,
       source: 'manual',
     });
-    audit(ctx, 'model.create', id, `source=manual name=${name}`);
+    audit(ctx, 'model.create', id, `source=manual name=${name}`, request);
     return { model: created.row };
   });
 
@@ -98,7 +106,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     if (changed.length === 0) fail(400, 'invalid_request', 'No supported fields to update');
     const updated = ctx.repo.updateModel(id, patch);
     if (!updated) throw new HttpError(404, 'model_not_found', `Model "${id}" not found`);
-    audit(ctx, 'model.update', id, `fields=${changed.join(',')}`);
+    audit(ctx, 'model.update', id, `fields=${changed.join(',')}`, request);
     return { model: updated };
   });
 
@@ -106,7 +114,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     const id = (request.params as { '*': string })['*'];
     loadModel(ctx, id);
     ctx.repo.deleteModel(id);
-    audit(ctx, 'model.delete', id, null);
+    audit(ctx, 'model.delete', id, null, request);
     return { ok: true };
   });
 
@@ -118,15 +126,14 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     }
     const ids = stringList(body.ids);
     if (!ids || ids.length === 0) fail(400, 'invalid_request', 'ids must be a non-empty array of model ids');
-    let updated = 0;
-    for (const id of ids) {
-      if (action === 'delete') {
-        if (ctx.repo.deleteModel(id)) updated += 1;
-      } else if (ctx.repo.updateModel(id, { enabled: action === 'enable' })) {
-        updated += 1;
-      }
+    if (ids.length > MAX_BULK_MODEL_IDS) {
+      fail(400, 'invalid_request', `ids must contain at most ${MAX_BULK_MODEL_IDS} entries`);
     }
-    audit(ctx, `model.bulk.${action}`, null, `requested=${ids.length} updated=${updated}`);
+    // AD-05: one set-based statement in a transaction — no per-id event-loop work
+    // and no partial application if the write fails.
+    const updated =
+      action === 'delete' ? ctx.repo.deleteModels(ids) : ctx.repo.setModelsEnabled(ids, action === 'enable');
+    audit(ctx, `model.bulk.${action}`, null, `requested=${ids.length} updated=${updated}`, request);
     return { updated };
   });
 
@@ -144,7 +151,14 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     try {
       result = await syncProviderModels(ctx, provider);
     } catch (error) {
-      throw new HttpError(502, 'sync_failed', error instanceof Error ? error.message : String(error));
+      if (error instanceof HttpError) throw error;
+      // FEAT-09: parity with the provider sync route — log the detail, return the
+      // client-safe message; never echo driver/upstream internals.
+      ctx.logger?.warn?.(
+        { providerId: provider.id, detail: error instanceof Error ? error.message : String(error) },
+        'model sync failed',
+      );
+      throw new HttpError(502, 'sync_failed', syncFailureMessage(provider.name));
     }
     ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
     ctx.events.emitProvider({
@@ -159,6 +173,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
       'model.sync',
       provider.id,
       `added=${result.added} updated=${result.updated} removed=${result.removed} total=${result.total}`,
+      request,
     );
     return result;
   });

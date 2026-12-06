@@ -87,6 +87,15 @@ function toggleValue(list: string[], value: string): string[] {
   return list.includes(value) ? list.filter((entry) => entry !== value) : [...list, value];
 }
 
+/**
+ * Keeps the form consistent: the default effort must always be one of the supported
+ * efforts, otherwise the `<select>` shows "Provider default" while a stale value is sent.
+ */
+function withEfforts(form: ModelForm, efforts: string[]): ModelForm {
+  const defaultEffort = form.defaultEffort && !efforts.includes(form.defaultEffort) ? '' : form.defaultEffort;
+  return { ...form, efforts, defaultEffort };
+}
+
 export function ModelsPage(): ReactNode {
   useDocumentTitle('Models · OpenCode Router');
   const toast = useToast();
@@ -110,6 +119,8 @@ export function ModelsPage(): ReactNode {
   const [bulkPending, setBulkPending] = useState<'enable' | 'disable' | 'delete' | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ModelRow | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
+  /** Ids with an enable/disable PATCH in flight: the switch is disabled until it settles. */
+  const [enabledPending, setEnabledPending] = useState<Set<string>>(new Set());
 
   const models = resource.data?.models ?? [];
   const providers = resource.data?.providers ?? [];
@@ -179,7 +190,10 @@ export function ModelsPage(): ReactNode {
     const reasoning = {
       supported: draft.reasoningSupported,
       efforts: draft.reasoningSupported ? draft.efforts : [],
-      defaultEffort: draft.reasoningSupported && draft.defaultEffort ? draft.defaultEffort : null,
+      defaultEffort:
+        draft.reasoningSupported && draft.defaultEffort && draft.efforts.includes(draft.defaultEffort)
+          ? draft.defaultEffort
+          : null,
     };
     return {
       name: draft.name.trim() || draft.id.trim(),
@@ -198,6 +212,9 @@ export function ModelsPage(): ReactNode {
     if (form.contextLength.trim() && !Number.isFinite(Number(form.contextLength))) next.contextLength = 'Must be a number.';
     if (form.maxOutputTokens.trim() && !Number.isFinite(Number(form.maxOutputTokens))) next.maxOutputTokens = 'Must be a number.';
     if (form.reasoningSupported && form.efforts.length === 0) next.efforts = 'Pick at least one reasoning effort or disable reasoning.';
+    if (form.reasoningSupported && form.defaultEffort && !form.efforts.includes(form.defaultEffort)) {
+      next.defaultEffort = 'Pick a default effort from the supported list, or leave it on the provider default.';
+    }
     setErrors(next);
     if (Object.keys(next).length > 0) return;
 
@@ -272,13 +289,27 @@ export function ModelsPage(): ReactNode {
     }
   };
 
-  const toggleEnabled = async (model: ModelRow): Promise<void> => {
+  const toggleEnabled = async (model: ModelRow, enabled: boolean): Promise<void> => {
+    if (enabledPending.has(model.id)) return;
+    setEnabledPending((current) => new Set(current).add(model.id));
+    // Optimistic: two fast clicks must not both PATCH from the same stale value.
+    resource.setData((current) =>
+      current
+        ? { ...current, models: current.models.map((row) => (row.id === model.id ? { ...row, enabled } : row)) }
+        : current,
+    );
     try {
-      await api.models.update(model.id, { enabled: !model.enabled });
-      resource.refresh();
+      await api.models.update(model.id, { enabled });
       refreshReadiness();
     } catch (cause) {
       toast.error('Update failed', extractErrorMessage(cause));
+      resource.refresh();
+    } finally {
+      setEnabledPending((current) => {
+        const next = new Set(current);
+        next.delete(model.id);
+        return next;
+      });
     }
   };
 
@@ -489,9 +520,11 @@ export function ModelsPage(): ReactNode {
                           type="button"
                           role="switch"
                           aria-checked={model.enabled}
+                          aria-busy={enabledPending.has(model.id) || undefined}
                           aria-label={`${model.enabled ? 'Disable' : 'Enable'} ${model.id}`}
-                          onClick={() => void toggleEnabled(model)}
-                          className="relative inline-flex h-[1.2rem] w-[2.1rem] items-center rounded-full border align-middle transition-colors"
+                          disabled={enabledPending.has(model.id)}
+                          onClick={() => void toggleEnabled(model, !model.enabled)}
+                          className="relative inline-flex h-[1.2rem] w-[2.1rem] items-center rounded-full border align-middle transition-colors disabled:cursor-wait disabled:opacity-60"
                           style={{
                             background: model.enabled ? 'var(--accent)' : 'var(--panel-2)',
                             borderColor: model.enabled ? 'var(--accent)' : 'var(--border-strong)',
@@ -665,7 +698,9 @@ export function ModelsPage(): ReactNode {
             <div className="panel-flat p-3.5">
               <Switch
                 checked={form.reasoningSupported}
-                onChange={(next) => setForm({ ...form, reasoningSupported: next })}
+                onChange={(next) =>
+                  setForm({ ...form, reasoningSupported: next, defaultEffort: next ? form.defaultEffort : '' })
+                }
                 label="Reasoning model"
                 description="Expose reasoning metadata and accept effort hints"
               />
@@ -680,7 +715,7 @@ export function ModelsPage(): ReactNode {
                           key={effort}
                           type="button"
                           aria-pressed={active}
-                          onClick={() => setForm({ ...form, efforts: toggleValue(form.efforts, effort) })}
+                          onClick={() => setForm(withEfforts(form, toggleValue(form.efforts, effort)))}
                           className={`pill cursor-pointer ${active ? 'pill-accent' : ''}`}
                         >
                           {active ? <Check className="h-3 w-3" aria-hidden /> : null}
@@ -691,7 +726,12 @@ export function ModelsPage(): ReactNode {
                   </div>
                   {errors.efforts ? <p className="field-error mt-1.5">{errors.efforts}</p> : null}
                   <div className="mt-3">
-                    <Field label="Default effort" htmlFor="model-default-effort" hint="Optional — leaves the provider default when unset.">
+                    <Field
+                      label="Default effort"
+                      htmlFor="model-default-effort"
+                      error={errors.defaultEffort}
+                      hint="Optional — leaves the provider default when unset."
+                    >
                       <select
                         id="model-default-effort"
                         className="select"

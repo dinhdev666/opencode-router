@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   HttpError,
   asTimestamp,
+  assertNoControlChars,
   assertPublicProviderUrl,
   csvEscape,
+  httpBaseUrl,
   maskApiKey,
   queryInt,
   queryTimestamp,
@@ -108,6 +110,13 @@ describe('assertPublicProviderUrl', () => {
     'http://169.254.169.254/latest/meta-data',
     'http://localhost:20125/v1',
     'http://api.localhost/v1',
+    // AD-01: a trailing dot used to defeat every literal check.
+    'http://localhost./v1',
+    'http://api.localhost./v1',
+    'http://127.0.0.1./v1',
+    'http://10.0.0.5./v1',
+    'http://192.168.1.1./v1',
+    'http://169.254.169.254./latest/meta-data',
     'http://[::ffff:127.0.0.1]/v1',
     'http://[::ffff:7f00:1]/v1',
     'http://[fc00::1]/v1',
@@ -148,7 +157,46 @@ describe('maskApiKey', () => {
     expect(maskApiKey('')).toBe('');
     expect(maskApiKey('short')).toBe('****');
     expect(maskApiKey('12345678')).toBe('****');
-    expect(maskApiKey('sk-abcdefghijkl')).toBe('sk-a...ijkl');
+    expect(maskApiKey('sk-abcdefghijkl')).toBe('sk...kl');
     expect(maskApiKey('sk-abcdefghijkl')).not.toContain('bcdefgh');
+  });
+
+  // AD-08: `sk-123456` (9 chars) used to reveal 8 of its 9 characters.
+  it('reveals at most 4 characters and fully masks anything below 12', () => {
+    expect(maskApiKey('sk-123456')).toBe('****');
+    expect(maskApiKey('a'.repeat(11))).toBe('****');
+    expect(maskApiKey('a'.repeat(12))).toBe('aa...aa');
+    const masked = maskApiKey('sk-abcdefghijkl');
+    expect(masked.replace(/[^a-z0-9]/gi, '')).toHaveLength(4);
+    expect(masked).toBe('sk...kl');
+  });
+});
+
+describe('httpBaseUrl', () => {
+  it('accepts http(s) URLs without credentials and strips trailing slashes', () => {
+    expect(httpBaseUrl('https://api.openai.com/v1/')).toBe('https://api.openai.com/v1');
+    expect(httpBaseUrl('http://8.8.8.8:8080/v1')).toBe('http://8.8.8.8:8080/v1');
+  });
+
+  it('rejects non-http schemes, junk and control characters', () => {
+    expect(() => httpBaseUrl('ftp://api.openai.com/v1')).toThrow(HttpError);
+    expect(() => httpBaseUrl('not a url')).toThrow(HttpError);
+    expect(() => httpBaseUrl('https://api.openai.com/v1\r\nX-Evil: 1')).toThrow(HttpError);
+    expect(() => httpBaseUrl(123)).toThrow(HttpError);
+  });
+
+  // GW-12: credentials in the URL would be echoed back in upstream error messages.
+  it('rejects userinfo in the URL', () => {
+    expect(() => httpBaseUrl('https://user:pass@api.openai.com/v1')).toThrow(HttpError);
+    expect(() => httpBaseUrl('https://user@api.openai.com/v1')).toThrow(HttpError);
+  });
+});
+
+describe('assertNoControlChars', () => {
+  it('accepts printable values and rejects CR/LF and NUL', () => {
+    expect(() => assertNoControlChars('openrouter/1.0 (linux)', 'upstream_user_agent')).not.toThrow();
+    for (const value of ['a\r', 'a\n', 'a\r\nb', 'a\u0000b', 'a\u007fb']) {
+      expect(() => assertNoControlChars(value, 'name'), JSON.stringify(value)).toThrow(HttpError);
+    }
   });
 });

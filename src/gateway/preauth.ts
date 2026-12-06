@@ -5,7 +5,7 @@ import { uuid } from '../util/crypto.js';
 import { ApiError } from '../util/errors.js';
 import { authenticate } from './auth.js';
 import { sendApiError, surfaceForUrl } from './errors.js';
-import { recordRequestLog } from './logging.js';
+import { emitRequestStart, recordRequestLog } from './logging.js';
 
 /** Per-request state produced by the pre-body authentication hook. */
 export interface GatewayRequestState {
@@ -15,8 +15,12 @@ export interface GatewayRequestState {
   key: ApiKeyRow | null;
   /** True once the single request_logs row for this request has been written. */
   logged: boolean;
-  /** Raw body text captured by the gateway JSON parser (FIX-09). */
-  rawBody: string | null;
+  /**
+   * Raw client bytes captured by the gateway JSON parser (FIX-09/GW-08). Kept as a
+   * Buffer: decoding to a string would rewrite invalid UTF-8 into U+FFFD and break
+   * the documented byte-for-byte forwarding.
+   */
+  rawBody: Buffer | null;
 }
 
 declare module 'fastify' {
@@ -46,7 +50,7 @@ export function createPreAuthHook(ctx: AppContext) {
       return;
     }
     state.key = key;
-    ctx.events.emitRequestStart({
+    emitRequestStart(ctx, {
       id: state.requestId,
       ts: state.startedAt,
       surface: surfaceForUrl(request.url),
@@ -84,7 +88,7 @@ function rejectUnauthenticated(
 
   // Every log row gets its paired start event, rejections included, so SSE
   // consumers never see an orphan `request:end`.
-  ctx.events.emitRequestStart({
+  emitRequestStart(ctx, {
     id: state.requestId,
     ts: state.startedAt,
     surface,
@@ -127,23 +131,24 @@ export function gatewayState(request: FastifyRequest): GatewayRequestState {
 
 /**
  * Registers the gateway pre-auth hook plus the raw-body JSON parser on the
- * encapsulated gateway scope. The parser keeps the verbatim body text so
- * unmodified payloads can be forwarded byte-for-byte (FIX-09).
+ * encapsulated gateway scope. The parser keeps the verbatim bytes (GW-08:
+ * `parseAs: 'buffer'`) so unmodified payloads are forwarded byte-for-byte, even
+ * when the client body is not valid UTF-8.
  */
 export function installGatewayHooks(scope: FastifyInstance, ctx: AppContext): void {
   scope.addHook('onRequest', createPreAuthHook(ctx));
 
   // Encapsulated to this scope: admin keeps its own lenient parser.
-  scope.addContentTypeParser('application/json', { parseAs: 'string' }, (request, body, done) => {
-    const text = typeof body === 'string' ? body : String(body ?? '');
-    if (request.gateway) request.gateway.rawBody = text;
-    if (text.trim().length === 0) {
+  scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (request, body, done) => {
+    const bytes = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ''), 'utf8');
+    if (request.gateway) request.gateway.rawBody = bytes;
+    if (bytes.length === 0) {
       // The handler reports the missing body with the surface-shaped error.
       done(null, undefined);
       return;
     }
     try {
-      const parsed: unknown = JSON.parse(text);
+      const parsed: unknown = JSON.parse(bytes.toString('utf8'));
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
         done(
           new ApiError('invalid_request_error', 'Request body must be a JSON object.', {

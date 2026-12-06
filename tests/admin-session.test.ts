@@ -3,9 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   SESSION_COOKIE,
   buildSessionCookie,
+  isSecureRequest,
   parseSessionCookie,
   resolveSession,
+  sessionCookieOptions,
   signSession,
+  trustProxyEnabled,
 } from '../src/admin/session.js';
 import type { AppContext } from '../src/core/context.js';
 import type { SessionRow } from '../src/types.js';
@@ -108,5 +111,54 @@ describe('resolveSession', () => {
   it('rejects a request with no cookie at all', () => {
     const { ctx } = contextWith(row('sid-1'));
     expect(resolveSession(ctx, requestWith())).toBeNull();
+  });
+});
+
+describe('isSecureRequest (AD-09) and trustProxy', () => {
+  function request(protocol: string, headers: Record<string, string> = {}): FastifyRequest {
+    return { protocol, headers } as unknown as FastifyRequest;
+  }
+
+  function ctxWith(patch: { trustProxy?: boolean | string | string[]; publicUrl?: string | null }): AppContext {
+    return { config: { ...testConfig('/tmp/okr-session-secure'), ...patch } } as unknown as AppContext;
+  }
+
+  it('trusts the socket protocol unconditionally', () => {
+    expect(isSecureRequest(request('https'))).toBe(true);
+    expect(isSecureRequest(request('http'))).toBe(false);
+  });
+
+  it('ignores x-forwarded-proto unless TRUST_PROXY is enabled', () => {
+    const untrusted = ctxWith({ trustProxy: false });
+    expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'https' }), untrusted)).toBe(false);
+    expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'https' }))).toBe(false);
+
+    const trusted = ctxWith({ trustProxy: true });
+    expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'https' }), trusted)).toBe(true);
+    expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'https, http' }), trusted)).toBe(true);
+    expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'http' }), trusted)).toBe(false);
+  });
+
+  it('honours an https PUBLIC_URL as a TLS-terminating deployment', () => {
+    expect(isSecureRequest(request('http'), ctxWith({ publicUrl: 'https://router.example.com' }))).toBe(true);
+    expect(isSecureRequest(request('http'), ctxWith({ publicUrl: 'http://router.example.com' }))).toBe(false);
+  });
+
+  it('treats only a configured trustProxy value as enabled', () => {
+    expect(trustProxyEnabled(undefined)).toBe(false);
+    expect(trustProxyEnabled(ctxWith({ trustProxy: false }))).toBe(false);
+    expect(trustProxyEnabled(ctxWith({ trustProxy: true }))).toBe(true);
+    expect(trustProxyEnabled(ctxWith({ trustProxy: '1' }))).toBe(true);
+    expect(trustProxyEnabled(ctxWith({ trustProxy: '' }))).toBe(false);
+    expect(trustProxyEnabled(ctxWith({ trustProxy: [] }))).toBe(false);
+    expect(trustProxyEnabled(ctxWith({ trustProxy: ['10.0.0.1'] }))).toBe(true);
+  });
+
+  it('sets the Secure cookie attribute from the same check', () => {
+    const trusted = ctxWith({ trustProxy: true });
+    expect(sessionCookieOptions(trusted, request('http', { 'x-forwarded-proto': 'https' })).secure).toBe(true);
+    const untrusted = ctxWith({ trustProxy: false });
+    expect(sessionCookieOptions(untrusted, request('http', { 'x-forwarded-proto': 'https' })).secure).toBe(false);
+    expect(sessionCookieOptions(untrusted, request('https')).secure).toBe(true);
   });
 });

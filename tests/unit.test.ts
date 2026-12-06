@@ -1,7 +1,11 @@
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pruneLogs } from '../src/core/seed.js';
+import { registerGracefulShutdown, type ShutdownHost } from '../src/core/shutdown.js';
+import type { AppContext } from '../src/core/context.js';
 import { openDatabase, type DbHandle } from '../src/db/index.js';
 import { Repo } from '../src/db/repos.js';
 import { generateApiKey, hashApiKey, hashPassword, hmacSign, verifyPassword } from '../src/util/crypto.js';
@@ -332,5 +336,145 @@ describe('errors', () => {
     const error = new ApiError('invalid_request_error', 'bad', { code: 'x' });
     expect(error.toJSON('chat')).toMatchObject({ error: { message: 'bad', code: 'x' } });
     expect(error.toJSON('messages')).toMatchObject({ type: 'error', error: { type: 'invalid_request_error', message: 'bad' } });
+  });
+});
+
+describe('pruneLogs retention (FEAT-05)', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+
+  function auditRow(id: string, ts: number): void {
+    handle.db.prepare('INSERT INTO audit_logs (id, ts, actor, action, target, detail) VALUES (?, ?, ?, ?, ?, ?)').run(
+      id,
+      ts,
+      'dashboard',
+      'test.action',
+      null,
+      null,
+    );
+  }
+
+  function ctx(): AppContext {
+    return { repo } as unknown as AppContext;
+  }
+
+  it('keeps audit rows on their own retention window', () => {
+    repo.setSetting('log_retention_days', '1');
+    auditRow('old-2d', Date.now() - 2 * DAY);
+    auditRow('fresh', Date.now());
+    const removed = pruneLogs(ctx());
+    expect(removed).toBe(0);
+    expect(repo.listAudit(10).map((item) => item.id).sort()).toEqual(['fresh', 'old-2d']);
+  });
+
+  it('prunes audit rows past audit_retention_days and request logs past log_retention_days', () => {
+    repo.setSetting('log_retention_days', '1');
+    repo.setSetting('audit_retention_days', '1');
+    auditRow('stale-audit', Date.now() - 2 * DAY);
+    auditRow('fresh-audit', Date.now());
+    repo.insertLog({
+      id: 'stale-log',
+      ts: Date.now() - 2 * DAY,
+      keyId: null,
+      keyName: null,
+      providerId: null,
+      providerName: null,
+      model: 'a/model',
+      surface: 'chat',
+      stream: false,
+      status: 200,
+      ok: true,
+      errorCode: null,
+      errorMessage: null,
+      latencyMs: 1,
+      ttfbMs: 1,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      reasoningTokens: 0,
+      cachedTokens: 0,
+      attempts: 1,
+      clientIp: null,
+      userAgent: null,
+    });
+
+    expect(pruneLogs(ctx())).toBe(1);
+    expect(repo.listAudit(10).map((item) => item.id)).toEqual(['fresh-audit']);
+    expect(repo.listLogs({ limit: 10 }).total).toBe(0);
+  });
+});
+
+describe('graceful shutdown (FEAT-07)', () => {
+  function makeHost(close: () => Promise<void>): { host: ShutdownHost; forced: number[] } {
+    const forced: number[] = [];
+    const host = {
+      close,
+      server: { closeAllConnections: () => forced.push(Date.now()) },
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    } as unknown as ShutdownHost;
+    return { host, forced };
+  }
+
+  it('drains in-flight requests and exits 0', async () => {
+    let closed = 0;
+    const { host } = makeHost(async () => {
+      closed += 1;
+    });
+    const exits: number[] = [];
+    const started: string[] = [];
+    const controller = registerGracefulShutdown(host, {
+      signals: new EventEmitter(),
+      exit: (code) => exits.push(code),
+      onShutdownStart: () => started.push('start'),
+    });
+    await controller.shutdown('SIGTERM');
+    expect(closed).toBe(1);
+    expect(started).toEqual(['start']);
+    expect(exits).toEqual([0]);
+    expect(controller.started).toBe(true);
+  });
+
+  it('force-closes connections after the drain timeout, then closes', async () => {
+    vi.useFakeTimers();
+    try {
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const { host, forced } = makeHost(() => pending);
+      const exits: number[] = [];
+      const controller = registerGracefulShutdown(host, {
+        timeoutMs: 1_000,
+        signals: new EventEmitter(),
+        exit: (code) => exits.push(code),
+      });
+
+      const running = controller.shutdown('SIGINT');
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(forced).toHaveLength(1);
+      expect(exits).toEqual([]);
+
+      release();
+      await running;
+      expect(exits).toEqual([0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports a failed close and runs only once per process', async () => {
+    const signals = new EventEmitter();
+    let closes = 0;
+    const { host } = makeHost(async () => {
+      closes += 1;
+      throw new Error('close failed');
+    });
+    const exits: number[] = [];
+    registerGracefulShutdown(host, { signals, exit: (code) => exits.push(code) });
+
+    signals.emit('SIGINT');
+    signals.emit('SIGTERM');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closes).toBe(1);
+    expect(exits).toEqual([1]);
   });
 });

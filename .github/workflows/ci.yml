@@ -20,14 +20,15 @@ env:
 jobs:
   commit-messages:
     name: Commit messages
-    if: github.event_name == 'pull_request'
+    # Runs on PRs and on pushes to main: a required PR check that is skipped reports
+    # success without linting anything, so main must be linted too.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # Full history so every commit of the PR can be inspected.
+          # Full history so the whole commit range is available.
           fetch-depth: 0
 
       - name: Set up Node.js
@@ -38,11 +39,19 @@ jobs:
       - name: Lint commit messages and PR title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
-          node scripts/check-commit-messages.mjs \
-            "${{ github.event.pull_request.base.sha }}" \
-            "${{ github.event.pull_request.head.sha }}" \
-            "$PR_TITLE"
+          # A brand-new branch can push with an all-zero "before" sha; fall back to the
+          # default range instead of failing the range check.
+          if [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            BASE_SHA=""
+          fi
+          if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            node scripts/check-commit-messages.mjs
+          else
+            node scripts/check-commit-messages.mjs "$BASE_SHA" "$HEAD_SHA" "${PR_TITLE:-}"
+          fi
 
   quality:
     # Job name is a required branch-protection status check: do not rename it.
@@ -72,6 +81,10 @@ jobs:
       - name: Unit tests
         run: pnpm test
 
+      - name: Documentation drift
+        # Fails while SPEC.md/API.md and the code disagree (env vars, routes, settings).
+        run: pnpm check:docs
+
   build-and-e2e:
     name: Build & e2e
     runs-on: ubuntu-latest
@@ -96,14 +109,47 @@ jobs:
       - name: Build server and dashboard
         run: pnpm build
 
+      - name: Smoke-test the built server
+        # The e2e suite boots src/index.ts through tsx; this proves dist/ actually runs.
+        run: |
+          DATA_DIR="$(mktemp -d)"
+          PORT=20198 HOST=127.0.0.1 LOG_LEVEL=warn NODE_ENV=production \
+            node dist/src/index.js > "$RUNNER_TEMP/smoke.log" 2>&1 &
+          SERVER_PID=$!
+          READY=0
+          for _ in $(seq 1 100); do
+            if curl -fsS "http://127.0.0.1:20198/health" -o "$RUNNER_TEMP/health.json"; then READY=1; break; fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "server exited during boot"; cat "$RUNNER_TEMP/smoke.log"; exit 1
+            fi
+            sleep 0.2
+          done
+          if [ "$READY" != "1" ]; then echo "server never became healthy"; cat "$RUNNER_TEMP/smoke.log"; exit 1; fi
+          grep -q '"status":"ok"' "$RUNNER_TEMP/health.json"
+          DASHBOARD_STATUS="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:20198/dashboard)"
+          if [ "$DASHBOARD_STATUS" != "302" ]; then echo "/dashboard → $DASHBOARD_STATUS (expected 302)"; exit 1; fi
+          DASHBOARD_LOCATION="$(curl -s -o /dev/null -w '%{redirect_url}' http://127.0.0.1:20198/dashboard)"
+          if [ "$DASHBOARD_LOCATION" != "http://127.0.0.1:20198/login" ]; then
+            echo "/dashboard redirect → $DASHBOARD_LOCATION (expected /login)"; exit 1
+          fi
+          kill -TERM "$SERVER_PID"
+          for _ in $(seq 1 50); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.2; done
+          if kill -0 "$SERVER_PID" 2>/dev/null; then echo "server did not exit on SIGTERM"; exit 1; fi
+          wait "$SERVER_PID" || true
+          echo "dist smoke test passed (health 200, /dashboard 302 → /login, clean SIGTERM)"
+          cat "$RUNNER_TEMP/smoke.log"
+
       - name: End-to-end acceptance suite
         run: pnpm test:e2e
 
       - name: Upload build artifacts
-        if: github.event_name == 'push'
+        # Always upload so a failing e2e run still leaves the built dist/ for debugging;
+        # a missing artifact is an error instead of a silent no-op.
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: opencode-router-build
+          if-no-files-found: error
           path: |
             dist/
             web/dist/

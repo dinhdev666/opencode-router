@@ -8,8 +8,10 @@ import { verifyDashboardPassword } from '../core/seed.js';
 import { ADMIN_CREDENTIAL_BODY_LIMIT, ADMIN_VERSION, HttpError, asString, assertPasswordLength, audit, clientIp, jsonBody, userAgent } from './util.js';
 import { clearSessionCookie, createSession, resolveSession, setSessionCookie } from './session.js';
 
-const LOGIN_WINDOW_MS = 5 * 60 * 1000;
-const LOGIN_MAX_ATTEMPTS = 10;
+export const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+export const LOGIN_MAX_ATTEMPTS = 10;
+/** FEAT-08: global failure cap, so one botnet cannot hammer the login from many IPs. */
+export const LOGIN_GLOBAL_MAX_ATTEMPTS = 50;
 
 interface AttemptRecord {
   count: number;
@@ -17,6 +19,7 @@ interface AttemptRecord {
 }
 
 const attempts = new Map<string, AttemptRecord>();
+let globalAttempts: AttemptRecord = { count: 0, firstAt: 0 };
 
 export const PUBLIC_ADMIN_ROUTES = new Set([
   'POST /admin/api/login',
@@ -27,6 +30,7 @@ export const PUBLIC_ADMIN_ROUTES = new Set([
 /** Test/ops helper: forget every recorded failed login. */
 export function resetLoginAttempts(): void {
   attempts.clear();
+  globalAttempts = { count: 0, firstAt: 0 };
 }
 
 export function normalizeAdminPath(url: string): string {
@@ -40,36 +44,56 @@ export function isPublicAdminRoute(method: string, url: string): boolean {
   return PUBLIC_ADMIN_ROUTES.has(`${method.toUpperCase()} ${normalizeAdminPath(url)}`);
 }
 
-interface RateLimitHit {
+export interface RateLimitHit {
   retryAfterMs: number;
+  /** Which bucket tripped: the caller's IP or the process-wide failure cap. */
+  scope: 'ip' | 'global';
 }
 
-function checkLoginRateLimit(ip: string): RateLimitHit | null {
-  const record = attempts.get(ip);
-  if (!record) return null;
+function windowHit(record: AttemptRecord | undefined, now: number, max: number): number | null {
+  if (!record || record.count < max) return null;
+  const elapsed = now - record.firstAt;
+  if (elapsed > LOGIN_WINDOW_MS) return null;
+  return LOGIN_WINDOW_MS - elapsed;
+}
+
+/** Per-IP guard first (dashboards), then the FEAT-08 global cap (distributed bots). */
+export function checkLoginRateLimit(ip: string): RateLimitHit | null {
   const now = Date.now();
-  if (now - record.firstAt > LOGIN_WINDOW_MS) {
+  const record = attempts.get(ip);
+  if (record && now - record.firstAt > LOGIN_WINDOW_MS) {
     attempts.delete(ip);
-    return null;
+  } else {
+    const retryAfterMs = windowHit(record, now, LOGIN_MAX_ATTEMPTS);
+    if (retryAfterMs !== null) return { retryAfterMs, scope: 'ip' };
   }
-  if (record.count < LOGIN_MAX_ATTEMPTS) return null;
-  return { retryAfterMs: LOGIN_WINDOW_MS - (now - record.firstAt) };
+  const globalRetry = windowHit(globalAttempts, now, LOGIN_GLOBAL_MAX_ATTEMPTS);
+  if (globalRetry !== null) return { retryAfterMs: globalRetry, scope: 'global' };
+  return null;
 }
 
-function recordLoginFailure(ip: string): void {
+export function recordLoginFailure(ip: string): void {
   const now = Date.now();
   const record = attempts.get(ip);
   if (!record || now - record.firstAt > LOGIN_WINDOW_MS) {
     attempts.set(ip, { count: 1, firstAt: now });
-    return;
+  } else {
+    record.count += 1;
   }
-  record.count += 1;
+  if (now - globalAttempts.firstAt > LOGIN_WINDOW_MS) {
+    globalAttempts = { count: 1, firstAt: now };
+  } else {
+    globalAttempts.count += 1;
+  }
 }
 
 function pruneAttempts(): void {
   const now = Date.now();
   for (const [ip, record] of attempts) {
     if (now - record.firstAt > LOGIN_WINDOW_MS) attempts.delete(ip);
+  }
+  if (globalAttempts.count > 0 && now - globalAttempts.firstAt > LOGIN_WINDOW_MS) {
+    globalAttempts = { count: 0, firstAt: 0 };
   }
 }
 
@@ -98,7 +122,17 @@ export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): voi
     const limited = checkLoginRateLimit(ip);
     if (limited) {
       const seconds = Math.max(1, Math.ceil(limited.retryAfterMs / 1000));
-      throw new HttpError(429, 'too_many_attempts', `Too many failed login attempts. Try again in ${seconds}s.`);
+      // FEAT-08: standard `Retry-After` plus the same value in the JSON envelope, so
+      // both HTTP clients and the dashboard can back off correctly.
+      reply.header('retry-after', String(seconds));
+      await reply.status(429).send({
+        error: {
+          message: `Too many failed login attempts. Try again in ${seconds}s.`,
+          code: 'too_many_attempts',
+          retryAfter: seconds,
+        },
+      });
+      return;
     }
 
     const body = jsonBody(request);
@@ -108,14 +142,14 @@ export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): voi
 
     if (!verifyDashboardPassword(ctx, password)) {
       recordLoginFailure(ip);
-      audit(ctx, 'auth.login.failed', ip, `userAgent=${userAgent(request) ?? '-'}`);
+      audit(ctx, 'auth.login.failed', ip, `userAgent=${userAgent(request) ?? '-'}`, request);
       throw new HttpError(401, 'invalid_password', 'Invalid password');
     }
 
     attempts.delete(ip);
     const session = createSession(ctx, request);
     setSessionCookie(ctx, request, reply, session.id, session.expiresAt);
-    audit(ctx, 'auth.login', session.id, `ip=${ip}`);
+    audit(ctx, 'auth.login', session.id, `ip=${ip}`, request);
     return { ok: true, expiresAt: session.expiresAt, sessionId: session.id };
   });
 
@@ -123,7 +157,7 @@ export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): voi
     const resolved = resolveSession(ctx, request);
     if (resolved) {
       ctx.repo.deleteSession(resolved.session.id);
-      audit(ctx, 'auth.logout', resolved.session.id, null);
+      audit(ctx, 'auth.logout', resolved.session.id, null, request);
     }
     clearSessionCookie(ctx, request, reply);
     return { ok: true };

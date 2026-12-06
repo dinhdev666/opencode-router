@@ -1,8 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, eventStreamUrl } from './api';
 import type { LiveStats, ProviderUpdateEvent, RequestEndEvent, RequestLog, RequestStartEvent } from './types';
 
 export type RealtimeMode = 'off' | 'connecting' | 'sse' | 'poll';
+
+/** First SSE reconnect delay; doubles per consecutive failure up to `RETRY_MAX_MS`. */
+const RETRY_BASE_MS = 15_000;
+const RETRY_MAX_MS = 60_000;
+const RETRY_JITTER_RATIO = 0.25;
 
 export interface RealtimeOptions {
   /** Disable entirely (e.g. on the login page). */
@@ -57,6 +62,9 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
     let source: EventSource | null = null;
     let retryTimer: number | null = null;
     let pollTimer: number | null = null;
+    let retryAttempt = 0;
+    /** True while the fallback poll is the active mode (survives a hidden-tab pause). */
+    let pollingWanted = false;
 
     const publish = (next: LiveStats): void => {
       if (disposed) return;
@@ -87,8 +95,11 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
 
     const startPolling = (): void => {
       if (disposed) return;
+      pollingWanted = true;
       setMode((current) => (current === 'off' ? 'off' : 'poll'));
-      if (pollTimer === null) {
+      // Hidden tabs keep no timers: the fallback poll resumes (with one immediate
+      // fetch) as soon as the tab becomes visible again.
+      if (pollTimer === null && !document.hidden) {
         pollTimer = window.setInterval(() => void pollOnce(), pollMs);
         void pollOnce();
       }
@@ -101,12 +112,22 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
       }
     };
 
+    const onVisibilityChange = (): void => {
+      if (document.hidden) stopPolling();
+      else if (pollingWanted) startPolling();
+    };
+
     const scheduleRetry = (): void => {
       if (disposed || retryTimer !== null) return;
+      // Exponential backoff with jitter: a router that is down must not collect a
+      // synchronised retry storm from every open dashboard tab.
+      const base = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** retryAttempt);
+      retryAttempt += 1;
+      const delay = Math.round(base * (1 + Math.random() * RETRY_JITTER_RATIO));
       retryTimer = window.setTimeout(() => {
         retryTimer = null;
         connect();
-      }, 15_000);
+      }, delay);
     };
 
     const connect = (): void => {
@@ -124,6 +145,8 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
 
       stream.addEventListener('open', () => {
         if (disposed) return;
+        retryAttempt = 0;
+        pollingWanted = false;
         setMode('sse');
         stopPolling();
       });
@@ -171,10 +194,12 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
       });
     };
 
+    document.addEventListener('visibilitychange', onVisibilityChange);
     connect();
 
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       stopPolling();
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (source) {
@@ -188,12 +213,11 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
     };
   }, [enabled, pollMs]);
 
-  return {
-    mode,
-    stats,
-    feed,
-    clearFeed: () => setFeed([]),
-  };
+  const clearFeed = useCallback(() => setFeed([]), []);
+
+  // Memoised so a context provider built on this hook keeps a stable value between
+  // heartbeats; consumers only re-render when mode/stats/feed actually change.
+  return useMemo(() => ({ mode, stats, feed, clearFeed }), [mode, stats, feed, clearFeed]);
 }
 
 /** True when the dashboard recently observed traffic (used by the live indicator). */

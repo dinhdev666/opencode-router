@@ -1,14 +1,19 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /**
  * Visual verification harness: boots OpenCode Router with seeded demo data (mocked
  * upstreams), drives headless Chrome over CDP, captures every dashboard tab in dark
  * and light mode and reports console errors.
  *
- * Usage: pnpm exec tsx scripts/screenshots.ts [--out ./tmp/screenshots] [--port 20193]
+ * Usage: pnpm exec tsx scripts/screenshots.ts [--out ./tmp/screenshots] [--port 20193] [--strict]
+ *
+ * --strict turns an unrunnable check (no Chrome) into a failure instead of a silent
+ * `SKIP` exit 0; CI runs the harness with it. Env: CHROME_PATH overrides the binary.
  */
 
 const args = process.argv.slice(2);
@@ -16,6 +21,7 @@ function arg(name: string, fallback: string): string {
   const index = args.indexOf(`--${name}`);
   return index >= 0 ? (args[index + 1] ?? fallback) : fallback;
 }
+const STRICT = args.includes('--strict');
 
 const OUT_DIR = resolve(arg('out', './tmp/screenshots'));
 const PORT = Number(arg('port', '20193'));
@@ -36,6 +42,23 @@ const SHOTS: Array<{ path: string; name: string; theme: 'dark' | 'light' }> = [
 ];
 
 /* --------------------------------------------------------------------- helpers */
+
+/**
+ * Verifies a Chrome binary is usable. Without `--strict` a missing browser is a silent
+ * `SKIP` exit 0; with it (CI) the run fails, so a check that captured nothing cannot
+ * pass. `CHROME_PATH` is trusted as-is.
+ */
+export async function ensureChrome(chromePath: string, strict: boolean): Promise<'ok' | 'skip'> {
+  if (process.env.CHROME_PATH) return 'ok';
+  try {
+    await access(chromePath);
+    return 'ok';
+  } catch {
+    if (strict) throw new Error(`Chrome not found at ${chromePath}; --strict refuses to skip the UI check`);
+    console.log(`SKIP  Chrome not found at ${chromePath}`);
+    return 'skip';
+  }
+}
 
 async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -181,14 +204,7 @@ class Cdp {
 /* ------------------------------------------------------------------------ main */
 
 async function main(): Promise<void> {
-  if (!process.env.CHROME_PATH) {
-    try {
-      await (await import('node:fs/promises')).access(CHROME);
-    } catch {
-      console.log(`SKIP  Chrome not found at ${CHROME}`);
-      return;
-    }
-  }
+  if ((await ensureChrome(CHROME, STRICT)) === 'skip') return;
   mkdirSync(OUT_DIR, { recursive: true });
   const dataDir = mkdtempSync(join(tmpdir(), 'okr-shots-'));
   const profile = mkdtempSync(join(tmpdir(), 'okr-chrome-'));
@@ -207,6 +223,8 @@ async function main(): Promise<void> {
       DATA_DIR: dataDir,
       LOG_LEVEL: 'warn',
       NODE_ENV: 'production',
+      // The harness seeds loopback providers; without this the SSRF guard rejects them.
+      PROVIDER_ALLOW_PRIVATE_HOSTS: 'true',
     });
     children.push(mock, server);
     await waitFor(`http://127.0.0.1:${MOCK_PORT}/__stats`);
@@ -388,7 +406,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
-  console.error('screenshot run failed:', error);
-  process.exitCode = 1;
-});
+/** True only when this file is the process entry point (keeps the module importable). */
+const isDirectRun =
+  process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch((error) => {
+    console.error('screenshot run failed:', error);
+    process.exitCode = 1;
+  });
+}

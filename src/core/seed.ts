@@ -27,12 +27,25 @@ export function seedDefaults(ctx: AppContext): void {
   repo.purgeExpiredSessions();
 }
 
-/** Removes old request logs and audit entries according to the retention setting. */
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function retentionDays(ctx: AppContext, key: string, fallback: number): number {
+  const configured = ctx.repo.getInt(key, fallback);
+  if (!Number.isFinite(configured)) return fallback;
+  return Math.min(Math.max(configured, 1), 3_650);
+}
+
+/**
+ * Removes old request logs and audit entries according to their retention settings.
+ * FEAT-05: the security trail is pruned by `audit_retention_days` (default 90), so a
+ * 1-day log retention can no longer wipe the audit history.
+ */
 export function pruneLogs(ctx: AppContext): number {
-  const days = Math.max(1, ctx.repo.getInt('log_retention_days', 30));
-  const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
-  ctx.repo.deleteAuditBefore(cutoff);
-  return ctx.repo.deleteLogsBefore(cutoff);
+  const now = Date.now();
+  const auditDays = retentionDays(ctx, 'audit_retention_days', 90);
+  const logDays = retentionDays(ctx, 'log_retention_days', 30);
+  ctx.repo.deleteAuditBefore(now - auditDays * DAY_MS);
+  return ctx.repo.deleteLogsBefore(now - logDays * DAY_MS);
 }
 
 export function verifyDashboardPassword(ctx: AppContext, password: string): boolean {

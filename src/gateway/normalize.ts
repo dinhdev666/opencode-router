@@ -64,6 +64,11 @@ export function normalizeBody(
   options: { countTokens?: boolean } = {},
 ): NormalizedBody {
   const next: Json = { ...body };
+  // GW-11: the gateway routes and logs the trimmed model id, so the trimmed id is
+  // also what the provider must receive (`" x "` would otherwise be rejected).
+  if (typeof next.model === 'string' && next.model !== next.model.trim() && next.model.trim().length > 0) {
+    next.model = next.model.trim();
+  }
   let requestedEffort = requestedEffortFor(surface, body);
   let appliedEffort: string | null = null;
 

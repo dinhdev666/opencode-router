@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { NavLink, Link } from 'react-router-dom';
 import { X, Zap } from 'lucide-react';
 import { NAV_ITEMS } from './nav';
@@ -28,7 +28,7 @@ function BrandMark(): ReactNode {
   );
 }
 
-export function Sidebar({ mobileOpen, onClose }: { mobileOpen: boolean; onClose: () => void }): ReactNode {
+function SidebarBase({ mobileOpen, onClose }: { mobileOpen: boolean; onClose: () => void }): ReactNode {
   const { bootstrap } = useReadiness();
   const steps = setupSteps(bootstrap);
   const ready = Boolean(bootstrap?.gatewayReady);
@@ -115,3 +115,5 @@ export function Sidebar({ mobileOpen, onClose }: { mobileOpen: boolean; onClose:
     </>
   );
 }
+/** Always-mounted navigation: memo keeps it out of page-level re-render cascades. */
+export const Sidebar = memo(SidebarBase);

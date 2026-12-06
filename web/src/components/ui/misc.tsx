@@ -145,7 +145,7 @@ export function SegmentedControl<T extends string>({
     <div
       className={`inline-flex items-center gap-0.5 rounded-lg border p-0.5 ${className}`}
       style={{ borderColor: 'var(--border)', background: 'var(--panel-2)' }}
-      role="tablist"
+      role="group"
       aria-label={ariaLabel}
     >
       {options.map((option) => {
@@ -154,8 +154,7 @@ export function SegmentedControl<T extends string>({
           <button
             key={option.value}
             type="button"
-            role="tab"
-            aria-selected={active}
+            aria-pressed={active}
             onClick={() => onChange(option.value)}
             className="rounded-[0.4rem] px-2.5 py-1 text-[11.5px] font-medium transition-colors"
             style={{
@@ -240,13 +239,12 @@ export function TabStrip<T extends string>({
   onChange: (value: T) => void;
 }): ReactNode {
   return (
-    <div className="flex gap-1 border-b" style={{ borderColor: 'var(--border)' }} role="tablist">
+    <div className="flex gap-1 border-b" style={{ borderColor: 'var(--border)' }} role="group" aria-label="Detail sections">
       {tabs.map((tab) => (
         <button
           key={tab.value}
           type="button"
-          role="tab"
-          aria-selected={tab.value === value}
+          aria-pressed={tab.value === value}
           className="-mb-px border-b-2 px-3 py-2 text-[12px] font-medium transition-colors"
           style={{
             borderColor: tab.value === value ? 'var(--fg)' : 'transparent',

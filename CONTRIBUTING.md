@@ -7,7 +7,8 @@ coding standards, the commit-message convention enforced by CI, and the pull-req
 
 Requirements:
 
-- Node.js **≥ 22.13** (the gateway uses the built-in `node:sqlite` module without an experimental flag)
+- Node.js **≥ 22.13** (the gateway uses the built-in `node:sqlite` module without an experimental flag;
+  `.nvmrc` pins the CI major, so `nvm use` is enough)
 - pnpm **10+** (the repo pins `pnpm@10.18.0` through `packageManager`; CI uses pnpm 10)
 - A reachable OpenAI/Anthropic-compatible provider for manual testing (optional — the
   e2e suite ships deterministic mock upstreams)
@@ -62,9 +63,9 @@ on a pull request **and the pull request title** must match:
 | Part | Rules |
 | --- | --- |
 | `type` | one of `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert` |
-| `scope` | optional; short noun such as `gateway`, `admin`, `web`, `db`, `ci`, `docs`, `repo` |
+| `scope` | optional; matches `[a-z0-9][a-z0-9._/-]*`, short noun such as `gateway`, `admin`, `web`, `db`, `ci`, `docs`, `repo` |
 | `!` | optional; marks a breaking change (add a `BREAKING CHANGE:` footer) |
-| `description` | imperative, lowercase, no trailing period, whole subject ≤ 100 chars |
+| `description` | starts with a lowercase letter (Unicode-aware), imperative, no trailing period, whole subject ≤ 100 chars |
 
 Valid examples:
 
@@ -82,12 +83,17 @@ Invalid examples (CI will reject):
 ```
 update stuff
 Fix: Some Thing.
+feat: ✨ add sparkles          # must start with a lowercase letter
+feat: 修正 bug                 # caseless/uppercase first letters are rejected
 feat: Add a very long subject ...
 feature(gateway): unsupported type
 ```
 
-Merge commits created by GitHub are skipped by the linter; squash merges use the PR title,
-which is why the title must follow the same format.
+Real merge commits are excluded via `git log --no-merges`; a normal commit whose subject merely starts with
+`Merge ` is still linted. `fixup!`/`squash!`/`amend!` and `Revert "…"`/`Initial commit` subjects are skipped
+because tooling generates them. The linter fails when an explicitly supplied base/head range contains zero
+commits (an empty check must not pass), and CI lints pushes to `main` in addition to pull requests. Squash
+merges use the PR title, which is why the title must follow the same format.
 
 Optional local helper:
 
@@ -107,6 +113,7 @@ pull request that passes the required checks.
    ```bash
    pnpm typecheck
    pnpm test
+   pnpm check:docs
    pnpm build
    pnpm test:e2e
    ```
@@ -116,13 +123,14 @@ pull request that passes the required checks.
    gh pr create --fill
    ```
 5. Wait for CI to go green. Required checks:
-   - **Commit messages** — Conventional Commits validation (commits + PR title)
-   - **Lint & test** — typecheck and unit tests
-   - **Build & e2e** — production build plus the end-to-end acceptance suite
+   - **Commit messages** — Conventional Commits validation (commits + PR title; also linted on pushes to `main`)
+   - **Lint & test** — typecheck, unit tests and the `pnpm check:docs` drift check
+   - **Build & e2e** — production build, `dist/` boot smoke test and the end-to-end acceptance suite
 6. Squash-merge the PR (the squashed commit message is the PR title). Delete the branch.
 
 A PR that changes the gateway contract, the database schema or the admin API must also
-update `docs/SPEC.md` and call the change out in the PR description.
+update `docs/SPEC.md` and call the change out in the PR description. New env vars, routes or
+`DEFAULT_SETTINGS` keys must be documented or `pnpm check:docs` fails — fix the docs, never the checker.
 
 ## Reporting bugs / requesting features
 
