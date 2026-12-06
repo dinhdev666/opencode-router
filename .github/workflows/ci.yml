@@ -42,13 +42,12 @@ jobs:
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
-          # A brand-new branch can push with an all-zero "before" sha; fall back to the
-          # default range instead of failing the range check.
-          if [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            BASE_SHA=""
-          fi
-          if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
-            node scripts/check-commit-messages.mjs
+          # A brand-new branch can push with an all-zero "before" sha. Linting the
+          # default range then may check nothing while reporting success, so the fallback
+          # lints the pushed commit explicitly (and fails if it cannot be read).
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "no usable base sha; linting the pushed commit ${HEAD_SHA} via --single"
+            node scripts/check-commit-messages.mjs --single "$HEAD_SHA"
           else
             node scripts/check-commit-messages.mjs "$BASE_SHA" "$HEAD_SHA" "${PR_TITLE:-}"
           fi
@@ -82,8 +81,20 @@ jobs:
         run: pnpm test
 
       - name: Documentation drift
-        # Fails while SPEC.md/API.md and the code disagree (env vars, routes, settings).
+        # Fails while SPEC.md/API.md and the code disagree (env vars, routes, settings)
+        # and while .env.example / documented defaults disagree with src/config.ts.
         run: pnpm check:docs
+
+      - name: Env template parity
+        run: pnpm check:env-example
+
+      - name: Negative self-tests (the enforcement scripts must still fail on bad input)
+        # Each self-test builds throw-away fixtures and exits non-zero when a bad case is
+        # wrongly accepted, so a silently disabled check cannot pass CI.
+        run: |
+          pnpm exec tsx scripts/check-docs.ts --self-test
+          pnpm exec tsx scripts/check-env-example.ts --self-test
+          node scripts/check-commit-messages.mjs --self-test
 
   build-and-e2e:
     name: Build & e2e
@@ -113,7 +124,10 @@ jobs:
         # The e2e suite boots src/index.ts through tsx; this proves dist/ actually runs.
         run: |
           DATA_DIR="$(mktemp -d)"
+          # Keep the smoke test off the checkout and the developer/runner data dir.
+          WEB_DIST_DIR="$PWD/web/dist"
           PORT=20198 HOST=127.0.0.1 LOG_LEVEL=warn NODE_ENV=production \
+            DATA_DIR="$DATA_DIR" WEB_DIST_DIR="$WEB_DIST_DIR" \
             node dist/src/index.js > "$RUNNER_TEMP/smoke.log" 2>&1 &
           SERVER_PID=$!
           READY=0

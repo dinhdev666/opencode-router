@@ -40,9 +40,12 @@ React 19 + Tailwind CSS 4. Default port **20125**.
 pnpm install               # install dependencies (Node 22+, pnpm 10+; see .nvmrc)
 pnpm dev                   # API with watch (port 20125, serves web/dist)
 pnpm dev:web               # dashboard dev server (proxies /admin and /v1)
+pnpm verify                # one local gate mirroring CI (typecheck → test → check:docs → build → test:e2e)
+pnpm verify --fast         # same gate without build + test:e2e (pre-commit loop)
 pnpm typecheck             # server + web + tests/scripts type checks (tsconfig.test.json)
 pnpm test                  # vitest unit suite
-pnpm check:docs            # doc-drift check: env vars, routes, settings vs docs/SPEC.md + docs/API.md
+pnpm check:docs            # doc-drift check: env vars, routes, settings vs docs/SPEC.md + docs/API.md + .env.example
+pnpm check:env-example     # .env.example ↔ src/config.ts parity + documented-default comparison
 pnpm test:e2e              # full acceptance: real server + deterministic mock upstreams
 pnpm test:live             # smoke test against a real provider (skips on upstream 429)
 pnpm build                 # tsc -> dist/ and vite -> web/dist/
@@ -50,13 +53,53 @@ pnpm start                 # run the compiled server (node dist/src/index.js)
 pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check; fails (not SKIP) without Chrome
 ```
 
-Script env knobs: `E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT` (e2e, defaults 20197/20196/20195),
-`MOCK_PORT`/`MOCK_NAME`/`MOCK_KEY` (mock upstream), `LIVE_PORT`/`LIVE_UPSTREAM`/`LIVE_KEY`/`LIVE_MODEL`/
-`LIVE_VISION_MODEL` (live check), `CHROME_PATH` (screenshots). `pnpm lint:commits` runs the commit-message
-linter against `origin/main..HEAD`.
+Negative self-tests (they build throw-away fixtures and must reject every bad case; CI runs
+them in the `Lint & test` job):
 
-Before opening a PR run at least:
-`pnpm typecheck && pnpm test && pnpm check:docs && pnpm build && pnpm test:e2e`.
+```bash
+pnpm self-test:docs                          # check-docs + check-env-example fixtures
+pnpm self-test:commits                       # commit-linter fixtures
+pnpm exec tsx scripts/check-docs.ts --self-test
+pnpm exec tsx scripts/check-env-example.ts --self-test
+node scripts/check-commit-messages.mjs --self-test
+```
+
+Commit linting locally:
+
+```bash
+pnpm lint:commits                            # origin/main..HEAD
+node scripts/check-commit-messages.mjs <base-sha> <head-sha> "<pr title>"
+node scripts/check-commit-messages.mjs --single <sha>   # lint exactly one commit
+node scripts/check-commit-messages.mjs --self-test
+```
+
+### Script env knobs
+
+Every knob read by a script (this list is complete; defaults in parentheses):
+
+| Script | Knob | Meaning |
+| --- | --- | --- |
+| `scripts/e2e.ts` | `E2E_PORT` (20197) | Gateway port of the main harness |
+| `scripts/e2e.ts` | `E2E_MOCK_A_PORT` (20196) | Mock upstream A port |
+| `scripts/e2e.ts` | `E2E_MOCK_B_PORT` (20195) | Mock upstream B port |
+| `scripts/e2e.ts` | `E2E_ALT_PORT` | Fixed port for the auxiliary SSRF/brute-force server (default: a free ephemeral port) |
+| `scripts/mock-upstream.ts` | `MOCK_PORT` (20196) | Mock upstream port (`pnpm mock`) |
+| `scripts/mock-upstream.ts` | `MOCK_NAME` (`mock`) | Provider/model name the mock advertises |
+| `scripts/mock-upstream.ts` | `MOCK_KEY` (`sk-dummy-123`) | API key the mock expects |
+| `scripts/live-check.ts` | `LIVE_PORT` (20194) | Router port for the live check |
+| `scripts/live-check.ts` | `LIVE_UPSTREAM` (fallback `E2E_UPSTREAM`, default `http://127.0.0.1:20123/v1`) | Real provider base URL |
+| `scripts/live-check.ts` | `LIVE_KEY` (fallback `E2E_UPSTREAM_KEY`, default `sk-dummy-123`) | Real provider API key |
+| `scripts/live-check.ts` | `LIVE_MODEL` (`opencode/flint-40b-free`) | Chat/responses model under test |
+| `scripts/live-check.ts` | `LIVE_VISION_MODEL` (`opencode/hy4-flash-free`) | Vision model under test |
+| `scripts/screenshots.ts` | `CHROME_PATH` | Chrome/Chromium binary (default: the macOS Chrome path) |
+
+`scripts/screenshots.ts` flags: `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193),
+`--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` (fail instead of skipping when
+Chrome is unusable). No CI job runs this harness — it needs a browser and is explicitly
+deferred (see `README.md` → Verification).
+
+Before opening a PR run `pnpm verify` (or at least
+`pnpm typecheck && pnpm test && pnpm check:docs && pnpm build && pnpm test:e2e`).
 
 ## Layout
 
@@ -70,7 +113,7 @@ Before opening a PR run at least:
 | `src/gateway/` | `/v1/*` auth, rotation, pass-through proxy, `/v1/models` |
 | `src/admin/` | `/admin/api/*` (auth, providers, models, keys, logs, settings), scheduler |
 | `web/` | React 19 + Tailwind dashboard (Vite root, builds to `web/dist`) |
-| `scripts/` | e2e, live check, mock upstream, commit-message linter, doc-drift checker, screenshots |
+| `scripts/` | e2e, live check, mock upstream, commit-message linter, doc-drift + `.env.example` checkers, `verify.ts` gate, screenshots |
 | `tests/` | vitest unit tests (incl. `tooling.test.ts` for the repo scripts) |
 | `docs/` | `SPEC.md` (contract), `API.md` (gateway reference), screenshots |
 | `.github/workflows/` | CI |

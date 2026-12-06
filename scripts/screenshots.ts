@@ -1,6 +1,6 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { access } from 'node:fs/promises';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { access, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,10 +10,12 @@ import { fileURLToPath } from 'node:url';
  * upstreams), drives headless Chrome over CDP, captures every dashboard tab in dark
  * and light mode and reports console errors.
  *
- * Usage: pnpm exec tsx scripts/screenshots.ts [--out ./tmp/screenshots] [--port 20193] [--strict]
+ * Usage: pnpm exec tsx scripts/screenshots.ts [--out ./tmp/screenshots] [--port 20193]
+ *        [--mockPort 20192] [--cdpPort 9333] [--strict]
  *
  * --strict turns an unrunnable check (no Chrome) into a failure instead of a silent
- * `SKIP` exit 0; CI runs the harness with it. Env: CHROME_PATH overrides the binary.
+ * `SKIP` exit 0; local runs without a browser print SKIP and exit 0. Env: CHROME_PATH
+ * overrides the binary. No CI job runs this harness (see README.md "Verification").
  */
 
 const args = process.argv.slice(2);
@@ -44,20 +46,56 @@ const SHOTS: Array<{ path: string; name: string; theme: 'dark' | 'light' }> = [
 /* --------------------------------------------------------------------- helpers */
 
 /**
- * Verifies a Chrome binary is usable. Without `--strict` a missing browser is a silent
- * `SKIP` exit 0; with it (CI) the run fails, so a check that captured nothing cannot
- * pass. `CHROME_PATH` is trusted as-is.
+ * True when `--version` output looks like a Chromium browser. The check is deliberately
+ * loose about the product name (Chrome/Chromium/HeadlessChrome/Edge all work) but
+ * strict about the version shape, so the Node binary or a random executable is rejected.
+ */
+export function isChromeVersionOutput(text: string): boolean {
+  // `Google Chrome 141.0.7390.54`, `Chromium 141.0.7390.54`, `edg/141.0.0.0`.
+  return /(chrome|chromium|edg)[a-z-]*[\/ ]v?[0-9]+/i.test(text);
+}
+
+/**
+ * Runs `<binary> --version` and returns its output, or null when it cannot run or does
+ * not identify as a browser. A non-zero exit or a timeout counts as "not Chrome".
+ */
+export function chromeVersion(binary: string, timeoutMs = 10_000): string | null {
+  try {
+    const result = spawnSync(binary, ['--version'], { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' });
+    if (result.error || result.status !== 0) return null;
+    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
+    return isChromeVersionOutput(output) ? output : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies a Chrome binary is usable. A path must be a *regular executable file* that
+ * answers `--version` as a browser: a directory, a non-executable file or a different
+ * program (for example the Node binary) must not make the UI check report success.
+ * Without `--strict` a missing browser is a silent `SKIP` exit 0; with it the run fails,
+ * so a check that captured nothing cannot pass. `CHROME_PATH` is trusted as-is.
  */
 export async function ensureChrome(chromePath: string, strict: boolean): Promise<'ok' | 'skip'> {
   if (process.env.CHROME_PATH) return 'ok';
+  let problem = '';
   try {
-    await access(chromePath);
-    return 'ok';
-  } catch {
-    if (strict) throw new Error(`Chrome not found at ${chromePath}; --strict refuses to skip the UI check`);
-    console.log(`SKIP  Chrome not found at ${chromePath}`);
-    return 'skip';
+    const info = await stat(chromePath);
+    if (!info.isFile()) problem = 'is not a regular file';
+    else {
+      await access(chromePath, constants.X_OK);
+      if (chromeVersion(chromePath) === null) problem = 'is not a Chromium browser (--version did not identify one)';
+    }
+  } catch (error) {
+    problem = `is not usable (${error instanceof Error ? error.message : String(error)})`;
   }
+  if (problem.length === 0) return 'ok';
+
+  const message = `Chrome unusable at ${chromePath}: ${problem}`;
+  if (strict) throw new Error(`${message}; --strict refuses to skip the UI check`);
+  console.log(`SKIP  ${message}`);
+  return 'skip';
 }
 
 async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {

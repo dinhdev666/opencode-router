@@ -1,9 +1,12 @@
 #!/usr/bin/env node
+/// <reference types="node" />
 /**
  * Conventional Commits linter used by CI (`.github/workflows/ci.yml`).
  *
  * Usage:
  *   node scripts/check-commit-messages.mjs [<base-sha>] [<head-sha>] [<pr-title>]
+ *   node scripts/check-commit-messages.mjs --single <sha>
+ *   node scripts/check-commit-messages.mjs --self-test
  *
  * Defaults: `origin/main..HEAD` for the range, no PR-title check.
  * Exits non-zero and prints every offending message when validation fails.
@@ -14,10 +17,16 @@
  * - the lowercase rule is Unicode-aware: the description must start with a lowercase
  *   letter (`\p{Ll}`), so `feat: Ädd`, `feat: 修正` and `feat: ✨ sparkle` all fail;
  * - an explicitly supplied base+head range that contains zero commits fails instead of
- *   silently passing a check that validated nothing.
+ *   silently passing a check that validated nothing;
+ * - `--single <sha>` lints exactly that one commit and fails when the sha cannot be
+ *   resolved, so CI's all-zero `before` fallback can never lint an empty range;
+ * - `--self-test` builds throw-away repositories and requires every known bad message
+ *   to be rejected, so the rules above cannot be silently disabled.
  */
 import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const ALLOWED_TYPES = [
@@ -49,10 +58,58 @@ const IGNORED_PREFIXES = ['Revert "', 'fixup!', 'squash!', 'amend!', 'Initial co
 /** Description must begin with a lowercase letter, in any script (Unicode-aware). */
 const LOWERCASE_LETTER = /^\p{Ll}$/u;
 
+/**
+ * Git identity for the throw-away repositories built by `--self-test`: a runner without
+ * a global `user.name`/`user.email` would otherwise fail to create a commit.
+ */
+const FIXTURE_ENV = {
+  GIT_AUTHOR_NAME: 'opencode-router self-test',
+  GIT_AUTHOR_EMAIL: 'self-test@localhost',
+  GIT_COMMITTER_NAME: 'opencode-router self-test',
+  GIT_COMMITTER_EMAIL: 'self-test@localhost',
+};
+
+/** Repository the linter reads from; only `--self-test` points it somewhere else. */
+let repoCwd = process.cwd();
+
+/**
+ * Runs git and returns its trimmed stdout.
+ * @param {string[]} args
+ * @returns {string}
+ */
 export function git(args) {
-  return execFileSync('git', args, { encoding: 'utf8' }).trim();
+  try {
+    return execFileSync('git', args, {
+      encoding: 'utf8',
+      cwd: repoCwd,
+      env: { ...process.env, ...FIXTURE_ENV },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (error) {
+    // Surface git's own message without the "Command failed:" wrapper and its usage dump.
+    const stderr = error instanceof Error && 'stderr' in error ? String(error.stderr).trim() : '';
+    const message = stderr.split('\n').find((line) => line.startsWith('fatal:') || line.startsWith('error:')) ?? stderr;
+    throw new Error(message.length > 0 ? message : error instanceof Error ? error.message : String(error));
+  }
 }
 
+/**
+ * Sets the directory `git` runs in (used by the self-test fixtures).
+ * @param {string} cwd
+ * @returns {void}
+ */
+export function setRepoCwd(cwd) {
+  repoCwd = cwd;
+}
+
+/**
+ * @typedef {{ sha: string, subject: string, body: string }} CommitRecord
+ */
+
+/**
+ * @param {string} range
+ * @returns {CommitRecord[]}
+ */
 function readCommits(range) {
   const fieldSeparator = '\u001f';
   const recordSeparator = '\u001e';
@@ -72,7 +129,7 @@ function readCommits(range) {
     .map((record) => {
       const [sha, subject, ...bodyParts] = record.split(fieldSeparator);
       return {
-        sha,
+        sha: sha ?? '',
         subject: (subject ?? '').trim(),
         body: bodyParts.join(fieldSeparator),
       };
@@ -80,9 +137,58 @@ function readCommits(range) {
 }
 
 /**
+ * Resolves one sha to its exact object and reports its parent count.
+ *
+ * `git rev-list --parents -n1 <sha>` never rewrites the revision, so it cannot
+ * silently substitute an ancestor the way `git log -1 --no-merges` does on a merge.
+ * @param {string} sha
+ * @returns {{ sha: string, parents: string[] }}
+ */
+function resolveSingleSha(sha) {
+  const raw = git(['rev-list', '--parents', '-n1', sha]).trim();
+  if (raw.length === 0) throw new Error(`Commit "${sha}" could not be read.`);
+  const [resolved, ...parents] = raw.split(/\s+/);
+  return { sha: resolved ?? sha, parents };
+}
+
+/**
+ * Reads one commit by sha. The sha is resolved to the exact object (never to an
+ * ancestor) and a merge commit is refused: the range path excludes merges via
+ * `--no-merges`, and linting a merge's first parent would silently validate an
+ * unrelated commit.
+ * @param {string} sha
+ * @returns {CommitRecord[]}
+ */
+function readSingleCommit(sha) {
+  const fieldSeparator = '\u001f';
+  const recordSeparator = '\u001e';
+  const resolved = resolveSingleSha(sha);
+  if (resolved.parents.length > 1) {
+    throw new Error(`Commit "${sha}" is a merge commit; lint the squashed/branch commit instead.`);
+  }
+  const raw = git([
+    'log',
+    '-1',
+    `--format=%H${fieldSeparator}%s${fieldSeparator}%b${recordSeparator}`,
+    resolved.sha,
+  ]);
+  if (!raw) return [];
+  const [record] = raw.split(recordSeparator);
+  const [resolvedSha, subject, ...bodyParts] = (record ?? '').split(fieldSeparator);
+  return [
+    {
+      sha: resolvedSha ?? resolved.sha,
+      subject: (subject ?? '').trim(),
+      body: bodyParts.join(fieldSeparator),
+    },
+  ];
+}
+
+/**
  * Build the Git range to lint.
  * @param {string | undefined} base
  * @param {string | undefined} head
+ * @returns {string}
  */
 export function commitRange(base, head) {
   return base && head ? `${base}..${head}` : 'origin/main..HEAD';
@@ -93,6 +199,7 @@ export function commitRange(base, head) {
  * linted nothing is worse than failing it.
  * @param {string | undefined} base
  * @param {string | undefined} head
+ * @returns {boolean}
  */
 export function emptyRangeFails(base, head) {
   return Boolean(base && head);
@@ -108,6 +215,7 @@ export function validateSubject(subject, body) {
   if (IGNORED_PREFIXES.some((prefix) => subject.startsWith(prefix))) return [];
   if (subject.length === 0) return ['empty subject'];
 
+  /** @type {string[]} */
   const problems = [];
   if (subject.length > MAX_SUBJECT_LENGTH) {
     problems.push(`subject is ${subject.length} chars (max ${MAX_SUBJECT_LENGTH})`);
@@ -120,7 +228,7 @@ export function validateSubject(subject, body) {
   }
 
   const [, , , breaking, description] = match;
-  const text = description.trim();
+  const text = (description ?? '').trim();
   if (text.length === 0) problems.push('empty description');
   // First code point, not first UTF-16 unit: emoji and astral letters must not slip past.
   const firstCharacter = Array.from(text)[0] ?? '';
@@ -134,59 +242,276 @@ export function validateSubject(subject, body) {
   return problems;
 }
 
-function main() {
-  const [baseArg, headArg, titleArg] = process.argv.slice(2);
-  const range = commitRange(baseArg, headArg);
+/**
+ * @typedef {{ label: string, subject: string, problems: string[] }} Failure
+ * @typedef {{ failures: Failure[], linted: number, lintedTitle: boolean }} LintResult
+ */
+
+/**
+ * Lints a range or a single commit.
+ * @param {{ base?: string, head?: string, single?: string, prTitle?: string }} options
+ * @returns {LintResult}
+ */
+export function lint({ base, head, single, prTitle } = {}) {
+  const title = (prTitle ?? '').trim();
+  const singleSha = single?.trim() ?? '';
+  const range = singleSha ? singleSha : commitRange(base, head);
 
   let commits;
   try {
-    commits = readCommits(range);
+    commits = singleSha ? readSingleCommit(singleSha) : readCommits(range);
   } catch (error) {
-    console.error(`Unable to read commits for range "${range}": ${error.message}`);
-    process.exit(1);
+    const message = error instanceof Error ? error.message : String(error);
+    // `readSingleCommit` already produces a complete, authored message (merge refusal,
+    // or "could not be read" for an unresolvable sha); never wrap it twice.
+    if (singleSha && !message.startsWith(`Commit "${singleSha}"`)) {
+      throw new Error(`Commit "${singleSha}" could not be read: ${message}`);
+    }
+    if (singleSha) throw new Error(message);
+    // `git log` reports an unresolvable revision as a bare "fatal: bad object" line; the
+    // caller needs to know which range failed, not that git failed.
+    throw new Error(`Unable to read commits for range "${range}": ${message}`);
   }
 
-  const prTitle = (titleArg ?? process.env.PR_TITLE ?? '').trim();
-  if (commits.length === 0 && emptyRangeFails(baseArg, headArg)) {
-    console.error(`No commits found in range "${range}" although a base and head were supplied.`);
-    console.error('Refusing to pass a commit-message check that linted nothing.');
-    process.exit(1);
-  }
-  if (commits.length === 0 && prTitle.length === 0) {
-    console.log(`No commits found in range "${range}"; nothing to validate.`);
-    return;
+  if (commits.length === 0) {
+    if (singleSha) throw new Error(`Commit "${singleSha}" could not be read; refusing to pass a check that linted nothing.`);
+    if (emptyRangeFails(base, head)) {
+      throw new Error(`No commits found in range "${range}" although a base and head were supplied; refusing to pass a check that linted nothing.`);
+    }
+    if (title.length === 0) return { failures: [], linted: 0, lintedTitle: false };
   }
 
+  /** @type {Failure[]} */
   const failures = [];
   for (const commit of commits) {
     const problems = validateSubject(commit.subject, commit.body);
     if (problems.length > 0) failures.push({ label: commit.sha.slice(0, 8), subject: commit.subject, problems });
   }
-  if (prTitle.length > 0) {
+  if (title.length > 0) {
     // A PR title has no body of its own (the squash body is written at merge time),
     // so only the subject rules apply here.
-    const problems = validateSubject(prTitle);
-    if (problems.length > 0) failures.push({ label: 'PR title', subject: prTitle, problems });
+    const problems = validateSubject(title);
+    if (problems.length > 0) failures.push({ label: 'PR title', subject: title, problems });
+  }
+  return { failures, linted: commits.length, lintedTitle: title.length > 0 };
+}
+
+/* ------------------------------------------------------------------- self-test */
+
+/**
+ * @typedef {{
+ *   name: string,
+ *   sha?: string,
+ *   base?: string,
+ *   head?: string,
+ *   title?: string,
+ *   expectFailure: boolean,
+ *   expect?: string,
+ * }} SelfTestCase
+ */
+
+/**
+ * @typedef {{ dir: string, root: string, good: string, bad: string, trailingPeriod: string, missingFooter: string, merge: string }} FixtureRepo
+ */
+
+/**
+ * Builds a throw-away repository and returns the sampling of commits the cases need.
+ * Exported so the unit tests can exercise `lint({single})` against a real history
+ * (including a real merge commit) instead of the repository under test.
+ * @returns {FixtureRepo}
+ */
+export function buildFixtureRepo() {
+  const dir = mkdtempSync(join(tmpdir(), 'okr-commit-lint-'));
+  const previous = process.cwd();
+  setRepoCwd(dir);
+  try {
+    git(['init', '-q', '-b', 'main', dir]);
+    setRepoCwd(dir);
+    /**
+     * @param {string} subject
+     * @param {string} [body]
+     * @returns {string}
+     */
+    const commit = (subject, body) => {
+      git(['commit', '-q', '--allow-empty', '-m', subject, ...(body ? ['-m', body] : [])]);
+      return git(['rev-parse', 'HEAD']);
+    };
+    const root = commit('feat: bootstrap fixture repository');
+    const good = commit('feat(gateway): add rotation');
+    const bad = commit('feature: unsupported type');
+    const trailingPeriod = commit('fix: close the loop.');
+    const missingFooter = commit('feat!: drop the legacy surface');
+    // A real merge commit: `git log -1 --no-merges <merge>` resolves to one of its
+    // ancestors, which is exactly the substitution `--single` must refuse.
+    git(['checkout', '-q', '-b', 'side']);
+    commit('fix(side): side branch work');
+    git(['checkout', '-q', 'main']);
+    git(['merge', '-q', '--no-ff', 'side', '-m', "Merge branch 'side' into main"]);
+    const merge = git(['rev-parse', 'HEAD']);
+    return { dir, root, good, bad, trailingPeriod, missingFooter, merge };
+  } finally {
+    setRepoCwd(previous);
+  }
+}
+
+/**
+ * The bad inputs the linter must keep rejecting, plus the good inputs it must accept.
+ * Exported so `tests/tooling.test.ts` can prove a mutated fixture makes the self-test fail.
+ * @param {FixtureRepo} repo
+ * @returns {SelfTestCase[]}
+ */
+export function createSelfTestCases(repo) {
+  return [
+    { name: 'good commit via --single', sha: repo.good, expectFailure: false },
+    { name: 'bad type via --single', sha: repo.bad, expectFailure: true, expect: 'does not match' },
+    { name: 'unknown sha via --single', sha: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', expectFailure: true, expect: 'could not be read' },
+    { name: 'merge commit via --single', sha: repo.merge, expectFailure: true, expect: 'is a merge commit' },
+    { name: 'trailing period', sha: repo.trailingPeriod, expectFailure: true, expect: 'should not end with a period' },
+    { name: 'missing BREAKING CHANGE footer', sha: repo.missingFooter, expectFailure: true, expect: 'BREAKING CHANGE' },
+    { name: 'empty explicit range', base: repo.good, head: repo.good, expectFailure: true, expect: 'No commits found' },
+    { name: 'range covering a bad commit', base: repo.root, head: repo.bad, expectFailure: true, expect: 'does not match' },
+    { name: 'bad PR title', base: repo.root, head: repo.good, title: 'Fix: Some Thing.', expectFailure: true, expect: 'PR title' },
+    { name: 'uppercase description', base: repo.root, head: repo.good, title: 'feat: Add sparkle', expectFailure: true, expect: 'lowercase' },
+  ];
+}
+
+/**
+ * Verifies a single case: build the same lint call the CLI makes, then invert the
+ * expectation when asked so a caller can prove the self-test detects a wrong result.
+ * @param {SelfTestCase} testCase
+ * @param {boolean} [invert]
+ * @returns {{ ok: boolean, detail: string }}
+ */
+export function runSelfTestCase(testCase, invert = false) {
+  /** @type {string} */
+  let detail = '';
+  let failed = false;
+  /** Problems from every failure in the result, including a rejected PR title. */
+  /** @type {string} */
+  let problems = '';
+  try {
+    const result = lint({ base: testCase.base, head: testCase.head, single: testCase.sha, prTitle: testCase.title });
+    failed = result.failures.length > 0;
+    problems = result.failures.map((failure) => `${failure.label}: ${failure.problems.join('; ')}`).join('\n');
+    detail = failed
+      ? `rejected: ${result.failures.map((failure) => `${failure.label} → ${failure.problems[0] ?? ''}`).join(' | ')}`
+      : `accepted ${result.linted} commit(s)${result.lintedTitle ? ' + PR title' : ''}`;
+  } catch (error) {
+    failed = true;
+    problems = error instanceof Error ? error.message : String(error);
+    detail = `error: ${problems}`;
+  }
+  if (testCase.expect !== undefined && !problems.includes(testCase.expect)) {
+    return { ok: false, detail: `${detail} (expected a problem containing "${testCase.expect}")` };
+  }
+  const expected = invert ? !testCase.expectFailure : testCase.expectFailure;
+  return { ok: failed === expected, detail: `${detail}${invert ? ' [inverted expectation]' : ''}` };
+}
+
+/**
+ * @param {{ invertCase?: string }} [options] `invertCase` deliberately flips one case's
+ *   expectation so a caller can prove the self-test fails when the checker regresses.
+ * @returns {number} exit code
+ */
+export function runSelfTest({ invertCase } = {}) {
+  let repo;
+  try {
+    repo = buildFixtureRepo();
+  } catch (error) {
+    console.error(`commit-message self-test could not build a fixture repository: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  try {
+    const cases = createSelfTestCases(repo);
+    const previous = process.cwd();
+    setRepoCwd(repo.dir);
+    let failed = 0;
+    try {
+      for (const testCase of cases) {
+        const inverted = invertCase === testCase.name;
+        const { ok, detail } = runSelfTestCase(testCase, inverted);
+        console.log(`${ok ? 'ok  ' : 'FAIL'}  ${testCase.name} — ${detail}`);
+        if (!ok) failed += 1;
+      }
+    } finally {
+      setRepoCwd(previous);
+    }
+    console.log(
+      failed === 0
+        ? `\ncommit-message self-test passed (${cases.length} case(s)).`
+        : `\ncommit-message self-test failed: ${failed} case(s) did not behave as required.`,
+    );
+    return failed === 0 ? 0 : 1;
+  } finally {
+    setRepoCwd(process.cwd());
+    rmSync(repo.dir, { recursive: true, force: true });
+  }
+}
+
+/* ------------------------------------------------------------------------- main */
+
+/**
+ * @param {string[]} argv
+ * @returns {number} exit code
+ */
+function main(argv) {
+  let single = '';
+  let invertCase;
+  const positional = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === '--single') {
+      single = argv[index + 1] ?? '';
+      index += 1;
+    } else if (argument === '--self-test') {
+      return runSelfTest();
+    } else if (argument === '--self-test-invert') {
+      invertCase = argv[index + 1] ?? '';
+      index += 1;
+    } else {
+      positional.push(argument ?? '');
+    }
   }
 
-  if (failures.length === 0) {
-    const parts = [`${commits.length} commit(s)`];
-    if (prTitle.length > 0) parts.push('PR title');
-    console.log(`Conventional Commits check passed for ${parts.join(' + ')}.`);
-    return;
+  if (invertCase !== undefined) return runSelfTest({ invertCase });
+  if (argv.includes('--single') && single.length === 0) {
+    console.error('--single requires a commit sha.');
+    return 1;
   }
 
-  console.error('Conventional Commits check failed:\n');
-  for (const failure of failures) {
-    console.error(`  ${failure.label}: ${failure.subject}`);
-    for (const problem of failure.problems) console.error(`      - ${problem}`);
+  const [baseArg, headArg, titleArg] = positional;
+  const prTitle = (titleArg ?? process.env.PR_TITLE ?? '').trim();
+  const range = single ? single : commitRange(baseArg, headArg);
+
+  try {
+    const { failures, linted, lintedTitle } = lint({ base: baseArg, head: headArg, single, prTitle });
+    if (failures.length === 0) {
+      if (linted === 0 && !lintedTitle) {
+        console.log(`No commits found in range "${range}"; nothing to validate.`);
+        return 0;
+      }
+      const parts = [single ? `commit ${single.slice(0, 8)}` : `${linted} commit(s)`];
+      if (lintedTitle) parts.push('PR title');
+      console.log(`Conventional Commits check passed for ${parts.join(' + ')}.`);
+      return 0;
+    }
+    console.error('Conventional Commits check failed:\n');
+    for (const failure of failures) {
+      console.error(`  ${failure.label}: ${failure.subject}`);
+      for (const problem of failure.problems) console.error(`      - ${problem}`);
+    }
+    console.error('\nSee CONTRIBUTING.md#commit-message-convention for the accepted format.');
+    return 1;
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 1;
   }
-  console.error('\nSee CONTRIBUTING.md#commit-message-convention for the accepted format.');
-  process.exit(1);
 }
 
 /** True only when this file is the process entry point (so it stays importable by tests). */
 export const isDirectRun =
   process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 
-if (isDirectRun) main();
+if (isDirectRun) {
+  process.exitCode = main(process.argv.slice(2));
+}

@@ -59,6 +59,11 @@ interface Control {
   omitUsage: boolean;
   /** Inject a top-level `x_opencode` key into the first chat SSE data frame. */
   chatStreamXOpencode: boolean;
+  /**
+   * D-16: frame terminator the chat stream emits. `\n\n` is the canonical form;
+   * `\r\n\n` proves the gateway's boundary scanner handles mixed line endings.
+   */
+  frameTerminator: string;
   served: number;
   total: number;
 }
@@ -72,6 +77,7 @@ const control: Control = {
   fidelityFrames: false,
   omitUsage: false,
   chatStreamXOpencode: false,
+  frameTerminator: '\n\n',
   served: 0,
   total: 0,
 };
@@ -110,7 +116,9 @@ function sse(res: ServerResponse, event: string | null, data: unknown): void {
   const lines: string[] = [];
   if (event) lines.push(`event: ${event}`);
   lines.push(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}`);
-  res.write(`${lines.join('\n')}\n\n`);
+  // D-16: the terminator is configurable so the e2e suite can exercise the gateway's
+  // mixed-line-ending frame scanner (`\r\n\n`, `\n\r\n`, `\r\r`).
+  res.write(`${lines.join('\n')}${control.frameTerminator}`);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -593,6 +601,7 @@ const server = createServer(async (req, res) => {
         control.fidelityFrames = false;
         control.omitUsage = false;
         control.chatStreamXOpencode = false;
+        control.frameTerminator = '\n\n';
       }
       if (body.failAfter !== undefined) control.failAfter = body.failAfter;
       if (body.alwaysStatus !== undefined) control.alwaysStatus = body.alwaysStatus;
@@ -602,6 +611,7 @@ const server = createServer(async (req, res) => {
       if (body.fidelityFrames !== undefined) control.fidelityFrames = body.fidelityFrames;
       if (body.omitUsage !== undefined) control.omitUsage = body.omitUsage;
       if (body.chatStreamXOpencode !== undefined) control.chatStreamXOpencode = body.chatStreamXOpencode;
+      if (body.frameTerminator !== undefined) control.frameTerminator = String(body.frameTerminator);
       json(res, 200, { ...control, authFailures: authFailures.slice(-5) });
       return;
     }

@@ -67,6 +67,9 @@ pnpm start            # http://127.0.0.1:20125
 # development
 pnpm dev              # API with watch mode (port 20125)
 pnpm dev:web          # dashboard dev server (proxies /admin and /v1)
+
+# before opening a pull request
+pnpm verify           # typecheck → unit tests → docs drift → build → e2e
 ```
 
 Open <http://127.0.0.1:20125> → you are redirected to the dashboard login. Default password **`123456`**
@@ -92,8 +95,12 @@ enabled provider, one enabled model *and* one API key exist (the dashboard shows
 | `PROVIDER_ALLOW_PRIVATE_HOSTS` | `false` | Allow provider test/sync to reach loopback/link-local/private hosts (SSRF guard off) |
 | `WEB_DIST_DIR` | `<repo>/web/dist` | Directory served as the dashboard build |
 | `PUBLIC_URL` | unset | Optional absolute public base URL of this deployment |
+| `NODE_ENV` | unset | Read by `src/server.ts`: `production` selects the production server behaviour (set by the runner, not by `config.ts`) |
 
-[.env.example](.env.example) is the same list as a copy-paste template.
+[.env.example](.env.example) is the same list as a copy-paste template. It binds to
+`127.0.0.1` by default — set `HOST=0.0.0.0` only behind a reverse proxy with TLS and after
+changing the dashboard password. `pnpm check:docs` fails when the template and
+`src/config.ts` disagree, or when a documented default contradicts the code.
 
 Runtime settings (rotation strategy, retry budget, provider cooldown, request timeout, SSE idle timeout,
 auto model sync interval, log retention, audit retention, …) live in **Dashboard → Settings**.
@@ -177,29 +184,55 @@ scripts/e2e.ts      full end-to-end acceptance run
 ## Verification
 
 ```bash
+pnpm verify                 # one local gate mirroring CI (typecheck → test → check:docs → build → test:e2e)
+pnpm verify --fast          # same gate without build + test:e2e (pre-commit loop)
 pnpm typecheck              # server + dashboard + tests/scripts type checks
 pnpm test                   # vitest unit suite (crypto, repos, stats, SSE, normalization, tooling)
-pnpm check:docs             # doc-drift checker (env vars, routes, settings vs docs/SPEC.md + docs/API.md)
+pnpm check:docs             # doc drift: env vars, routes, settings, .env.example and documented defaults
+pnpm check:env-example      # .env.example ↔ src/config.ts parity only
 pnpm test:e2e               # boots a real server + mock providers; full acceptance suite
 pnpm test:live              # smoke-tests a real provider (skips when it answers 429)
 pnpm build                  # dist/ + web/dist/
+pnpm self-test:docs         # negative self-tests for the docs/env checkers
+pnpm self-test:commits      # negative self-tests for the commit-message linter
 pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check + PNG screenshots
 ```
+
+`pnpm verify` stops at the first failing stage, prints a per-stage timing line and exits non-zero; CI runs the
+same commands as separate steps (`Lint & test`, `Build & e2e`).
+
+The enforcement scripts ship negative self-tests: `--self-test` builds throw-away fixture trees/commits and
+requires every known bad input (undocumented env var/route/setting, missing route, bad `.env.example` entry,
+contradicting documented default, bad commit type, uppercase description, trailing period, missing
+`BREAKING CHANGE:` footer, empty range, unknown `--single` sha) to be rejected. CI runs them, so a silently
+disabled check cannot pass.
+
+### Scripts reference
+
+| Command | Purpose | Env knobs / flags |
+| --- | --- | --- |
+| `pnpm dev` / `pnpm start` | Run the server from source / from `dist/` | `HOST`, `PORT`, `DATA_DIR`, `LOG_LEVEL`, `WEB_DIST_DIR` |
+| `pnpm mock` | Standalone mock upstream | `MOCK_PORT` (20196), `MOCK_NAME` (`mock`), `MOCK_KEY` (`sk-dummy-123`) |
+| `pnpm test:e2e` | Full acceptance run | `E2E_PORT` (20197), `E2E_MOCK_A_PORT` (20196), `E2E_MOCK_B_PORT` (20195), `E2E_ALT_PORT` (free port) |
+| `pnpm test:live` | Smoke test a real provider | `LIVE_PORT` (20194), `LIVE_UPSTREAM`/`E2E_UPSTREAM`, `LIVE_KEY`/`E2E_UPSTREAM_KEY`, `LIVE_MODEL`, `LIVE_VISION_MODEL` |
+| `pnpm exec tsx scripts/screenshots.ts` | Chrome/CDP UI check + screenshots | `CHROME_PATH`; `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193), `--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` |
+| `pnpm check:docs` / `pnpm check:env-example` | Documentation and env-template drift | `--self-test` |
+| `pnpm lint:commits` | Conventional Commits check | `<base-sha> <head-sha> "<pr title>"`, `--single <sha>`, `--self-test` |
 
 `pnpm test:e2e` is self-contained: it starts two deterministic mock upstreams (OpenAI + Anthropic surfaces,
 streaming, tools, vision, reasoning, injectable 429/5xx/delays) and verifies routing, rotation, failover,
 timeouts, byte fidelity, logging (exactly one row per request), auth, cookie flags, the brute-force guard,
 admin APIs and the built dashboard shell. It fails fast when a fixed port is occupied or a child exits before
-`/health`; the ports are overridable with `E2E_PORT`, `E2E_MOCK_A_PORT` and `E2E_MOCK_B_PORT`.
+`/health`. Its SSE lifecycle checks wait for the endpoint's deterministic initial frame instead of sleeping.
 
-`pnpm test:live` talks to a real provider (`LIVE_UPSTREAM`, default `http://127.0.0.1:20123/v1`, plus
-`LIVE_KEY`, `LIVE_MODEL`, `LIVE_VISION_MODEL`, `LIVE_PORT`); when the provider answers `429` the affected
-probe is reported as **SKIP** instead of failing (decided from the upstream status, never from error text).
+`pnpm test:live` talks to a real provider; when the provider answers `429` the affected probe is reported as
+**SKIP** instead of failing (decided from the upstream status, never from error text).
 
 `scripts/screenshots.ts` seeds demo data, drives headless Chrome over CDP, asserts each dashboard page
 renders its expected content and writes screenshots to `tmp/screenshots/`. It needs a Chrome/Chromium binary
-(`CHROME_PATH`, defaulting to the macOS Chrome path); without one the script prints `SKIP` and exits 0, so
-CI-invoked runs use `--strict`, which fails instead of skipping. CI does not run the UI check.
+(`CHROME_PATH`, defaulting to the macOS Chrome path) that is a real executable and answers `--version` as a
+browser; without one the script prints `SKIP` and exits 0, so local CI-style runs use `--strict`, which fails
+instead of skipping. **No CI job runs the UI check** — a browser job is explicitly deferred.
 
 ## Contributing
 
@@ -208,9 +241,12 @@ documented in [CONTRIBUTING.md](CONTRIBUTING.md). `main` is protected: open a pu
 wait for the required checks (`Commit messages`, `Lint & test`, `Build & e2e`) before merging.
 
 ```bash
+pnpm verify                           # the full CI-mirroring gate
 pnpm lint:commits                     # validate your branch's commits locally
-pnpm check:docs                       # env vars / routes / settings vs docs/SPEC.md + docs/API.md
+pnpm check:docs                       # env vars / routes / settings / .env.example vs the docs
+pnpm self-test:docs                   # prove the documentation checkers still fail on bad input
 node scripts/check-commit-messages.mjs origin/main HEAD "feat(gateway): example"
+node scripts/check-commit-messages.mjs --single "$(git rev-parse HEAD)"
 ```
 
 Agents and automated contributors should read [AGENTS.md](AGENTS.md) first.

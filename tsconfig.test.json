@@ -1,4 +1,6 @@
 {
+  // Type-checks the test files and the repo scripts (including the enforcement
+  // scripts) that tsconfig.json does not cover.
   "compilerOptions": {
     "target": "ES2023",
     "lib": ["ES2023"],
@@ -11,7 +13,11 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
     "allowJs": true,
-    "checkJs": false,
+    // D-12: the commit linter (scripts/check-commit-messages.mjs) is load-bearing, so it
+    // is type-checked rather than silently skipped. Keep this `true`; the JSDoc types in
+    // that file are part of the contract. If a future script cannot stay clean, exclude
+    // the individual file below with a written reason instead of turning checkJs off.
+    "checkJs": true,
     "noEmit": true,
     "types": ["node"]
   },
