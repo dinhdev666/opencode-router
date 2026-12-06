@@ -1,10 +1,35 @@
-import { ApiError } from './errors.js';
+import { ApiError, scrubSecrets } from './errors.js';
 
+/**
+ * Joins a provider base URL with an upstream path, keeping a query string that is
+ * already part of the base and appending with `&` instead of a second `?` (A-08).
+ */
 export function joinUrl(baseUrl: string, path: string): string {
-  const base = baseUrl.replace(/\/+$/, '');
   const suffix = path.startsWith('/') ? path : `/${path}`;
+  const queryIndex = baseUrl.indexOf('?');
+  const basePath = queryIndex === -1 ? baseUrl : baseUrl.slice(0, queryIndex);
+  const baseQuery = queryIndex === -1 ? '' : baseUrl.slice(queryIndex + 1);
+  const base = basePath.replace(/\/+$/, '');
   // A base that already ends in /v1 should not get a duplicated prefix.
-  return `${base}${suffix}`;
+  const joined = `${base}${suffix}`;
+  if (baseQuery.length === 0) return joined;
+  return joined.includes('?') ? `${joined}&${baseQuery}` : `${joined}?${baseQuery}`;
+}
+
+/**
+ * A-10: a provider key with CR/LF/NUL would be smuggled into a header value; strip
+ * those characters before the credential is used.
+ */
+export function sanitizeCredential(value: string): string {
+  return value.replace(/[\r\n\0]/g, '');
+}
+
+/**
+ * Header values Node accepts: horizontal tab plus ASCII 0x20-0x7E and Latin-1
+ * 0x80-0xFF. Anything else makes `fetch` throw with the raw value in the message.
+ */
+export function isValidHeaderValue(value: string): boolean {
+  return !/[^\t\x20-\x7E\x80-\xFF]/.test(value);
 }
 
 export interface UpstreamRequest {
@@ -85,6 +110,16 @@ export function redactMessage(message: string, url: string): string {
  */
 export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamResponse> {
   const url = joinUrl(req.baseUrl, req.path);
+  // A-10: a malformed key must fail with a fixed, value-free error instead of an
+  // undici `Headers.append` TypeError whose message quotes the raw credential.
+  const apiKey = sanitizeCredential(req.apiKey);
+  const authorization = `Bearer ${apiKey}`;
+  if (!isValidHeaderValue(authorization) || !isValidHeaderValue(apiKey)) {
+    throw new ApiError('api_error', 'Provider credentials are invalid', {
+      status: 502,
+      code: 'invalid_provider_credentials',
+    });
+  }
   const controller = new AbortController();
   let abortReason: string | null = null;
   const abortWith = (reason: string): void => {
@@ -113,8 +148,8 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
     // GW-06: a streaming client that sent no `Accept` must still advertise SSE,
     // otherwise providers that branch on the header answer with a JSON body.
     accept: req.stream === true ? 'text/event-stream' : 'application/json',
-    authorization: `Bearer ${req.apiKey}`,
-    'x-api-key': req.apiKey,
+    authorization,
+    'x-api-key': apiKey,
     'user-agent': req.userAgent ?? 'opencode-router/1.0',
     // GW-07: the Anthropic API version is only a default for the Messages surface;
     // a client-supplied value (forwarded via `headers`) wins over it.
@@ -122,8 +157,8 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
     ...(req.headers ?? {}),
   };
   // Router-supplied credentials always win over caller-supplied header echoes.
-  headers.authorization = `Bearer ${req.apiKey}`;
-  headers['x-api-key'] = req.apiKey;
+  headers.authorization = authorization;
+  headers['x-api-key'] = apiKey;
   delete headers.host;
   delete headers['content-length'];
   delete headers.connection;
@@ -150,9 +185,9 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
   } catch (error) {
     detach();
     const rawMessage = error instanceof Error ? error.message : String(error);
-    // GW-12: neither the composed URL nor the runtime's own message may echo
-    // `https://user:pass@host` or a query-string secret into logs / client bodies.
-    const message = redactMessage(rawMessage, url);
+    // GW-12 + A-05: neither the composed URL nor the runtime's own message may echo
+    // `https://user:pass@host`, a query-string secret or the provider key itself.
+    const message = scrubSecrets(redactMessage(rawMessage, url), [req.apiKey]);
     const safeUrl = redactUrl(url);
     if (abortReason === 'client aborted') {
       throw new ApiError('connection_error', 'Client aborted the request.', { code: 'client_aborted' });

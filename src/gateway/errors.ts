@@ -32,17 +32,27 @@ export function installGatewayErrorHandler(scope: FastifyInstance, ctx: AppConte
     const surface = surfaceForUrl(request.url);
     const errorStatus = (error as FastifyError).statusCode;
     const status = error instanceof ApiError ? error.status : typeof errorStatus === 'number' ? errorStatus : 500;
+    const fastifyCode = (error as FastifyError).code;
+    // A-11: the body-limit failure must not expose the Fastify internal code
+    // (`FST_ERR_CTP_BODY_TOO_LARGE`) or claim a generic invalid request.
+    const payloadTooLarge = status === 413 || fastifyCode === 'FST_ERR_CTP_BODY_TOO_LARGE';
     const apiError =
       error instanceof ApiError
         ? error
-        : new ApiError(
-            status >= 500 ? 'api_error' : 'invalid_request_error',
-            status >= 500 ? 'Internal server error.' : error.message,
-            {
-              status,
-              code: status >= 500 ? 'internal_error' : ((error as FastifyError).code ?? 'invalid_request'),
-            },
-          );
+        : payloadTooLarge
+          ? new ApiError(
+              'invalid_request_error',
+              `Request body is too large; the configured body limit (BODY_LIMIT) is ${ctx.config.bodyLimit} bytes.`,
+              { status: 413, code: 'payload_too_large' },
+            )
+          : new ApiError(
+              status >= 500 ? 'api_error' : 'invalid_request_error',
+              status >= 500 ? 'Internal server error.' : error.message,
+              {
+                status,
+                code: status >= 500 ? 'internal_error' : (fastifyCode ?? 'invalid_request'),
+              },
+            );
     if (status >= 500) scope.log.error({ err: error, url: request.url }, 'gateway request failed');
     if (reply.raw.headersSent || reply.raw.writableEnded) return;
     const state = request.gateway;

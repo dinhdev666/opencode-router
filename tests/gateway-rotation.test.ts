@@ -42,6 +42,49 @@ describe('orderProviders random', () => {
       expect(ids(ordered).sort()).toEqual(['a', 'b', 'c', 'd']);
     }
   });
+
+  it('A-15: produces the exact permutation for an injected RNG sequence', () => {
+    const candidates = [provider('a'), provider('b'), provider('c'), provider('d')];
+    const rotation = orderProviders(candidates, 0, 'random', { random: () => 0 });
+    // Fisher-Yates with random() === 0 swaps every index with 0: d,c,b,a -> b,c,d,a.
+    expect(ids(rotation.candidates)).toEqual(['b', 'c', 'd', 'a']);
+
+    const sequence = [0.9, 0.2, 0.5];
+    let index = 0;
+    const second = orderProviders(candidates, 0, 'random', { random: () => sequence[index++] ?? 0 });
+    expect(ids(second.candidates)).toEqual(['c', 'b', 'a', 'd']);
+  });
+
+  it('A-15: still applies cooldown skipping and fallback with an injected RNG', () => {
+    const now = 1_000_000;
+    const warm = orderProviders(
+      [provider('warm'), provider('cool', { cooldownUntil: now + 5_000 })],
+      now,
+      'random',
+      { random: () => 0 },
+    );
+    expect(warm.cooldownFallback).toBe(false);
+    expect(ids(warm.candidates)).toEqual(['warm']);
+
+    const fallback = orderProviders(
+      [
+        provider('late', { cooldownUntil: now + 60_000 }),
+        provider('soon', { cooldownUntil: now + 1_000 }),
+      ],
+      now,
+      'random',
+      { random: () => 0 },
+    );
+    expect(fallback.cooldownFallback).toBe(true);
+    expect(ids(fallback.candidates)).toEqual(['soon', 'late']);
+  });
+
+  it('A-15: production default still uses Math.random and shuffles a copy', () => {
+    const candidates = [provider('a'), provider('b'), provider('c')];
+    const rotation = orderProviders(candidates, 0, 'random');
+    expect(ids(rotation.candidates).sort()).toEqual(['a', 'b', 'c']);
+    expect(ids(candidates)).toEqual(['a', 'b', 'c']);
+  });
 });
 
 describe('orderProviders cooldown handling', () => {

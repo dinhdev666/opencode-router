@@ -148,6 +148,99 @@ describe('normalizeBody', () => {
   });
 });
 
+describe('A-04 explicit change flag', () => {
+  interface Fixture {
+    label: string;
+    surface: 'chat' | 'responses' | 'messages';
+    body: Json;
+    model: ModelRow | null;
+  }
+
+  const fixtures: Fixture[] = [
+    { label: 'untouched', surface: 'chat', body: { model: 'm', messages: [] }, model: null },
+    { label: 'model trim', surface: 'chat', body: { model: '  m  ' }, model: null },
+    { label: 'model already trimmed', surface: 'chat', body: { model: 'm' }, model: null },
+    { label: 'usage injection', surface: 'chat', body: { model: 'm', stream: true }, model: null },
+    {
+      label: 'usage already present',
+      surface: 'chat',
+      body: { model: 'm', stream: true, stream_options: { include_usage: true } },
+      model: null,
+    },
+    {
+      label: 'non-reasoning hint removal',
+      surface: 'chat',
+      body: { model: 'm', reasoning_effort: 'high', reasoning: { effort: 'high' }, thinking: { type: 'enabled' } },
+      model: plainModel,
+    },
+    {
+      label: 'non-reasoning without hints',
+      surface: 'chat',
+      body: { model: 'm' },
+      model: plainModel,
+    },
+    {
+      label: 'chat effort rewrite',
+      surface: 'chat',
+      body: { model: 'm', reasoning_effort: 'xhigh' },
+      model: reasoningModel,
+    },
+    {
+      label: 'chat effort already supported',
+      surface: 'chat',
+      body: { model: 'm', reasoning_effort: 'high' },
+      model: reasoningModel,
+    },
+    {
+      label: 'responses effort rewrite',
+      surface: 'responses',
+      body: { model: 'm', reasoning: { effort: 'xhigh', summary: 'auto' } },
+      model: reasoningModel,
+    },
+    {
+      label: 'responses effort already supported',
+      surface: 'responses',
+      body: { model: 'm', reasoning: { effort: 'high', summary: 'auto' } },
+      model: reasoningModel,
+    },
+    {
+      label: 'messages thinking passthrough',
+      surface: 'messages',
+      body: { model: 'm', thinking: { type: 'enabled', budget_tokens: 8_000 } },
+      model: reasoningModel,
+    },
+    {
+      label: 'undefined reasoning hint',
+      surface: 'chat',
+      body: { model: 'm', reasoning_effort: undefined },
+      model: plainModel,
+    },
+  ];
+
+  it('A-04: the flag agrees with the old serialized-body comparison on a fixture table', () => {
+    for (const fixture of fixtures) {
+      const out = normalizeBody(fixture.surface, fixture.body, fixture.model);
+      const oldChanged = JSON.stringify(out.body) !== JSON.stringify(fixture.body);
+      expect(out.changed, fixture.label).toBe(oldChanged);
+    }
+  });
+
+  it('A-04: flags reasoning removal, effort rewrite, model trim and usage injection', () => {
+    expect(normalizeBody('chat', { model: '  m  ' }, null).changed).toBe(true);
+    expect(normalizeBody('chat', { model: 'm' }, null).changed).toBe(false);
+    expect(normalizeBody('chat', { model: 'm', stream: true }, null).changed).toBe(true);
+    expect(
+      normalizeBody('chat', { model: 'm', stream: true, stream_options: { include_usage: true } }, null).changed,
+    ).toBe(false);
+    expect(normalizeBody('chat', { model: 'm', reasoning_effort: 'high', thinking: {} }, plainModel).changed).toBe(
+      true,
+    );
+    expect(normalizeBody('chat', { model: 'm' }, plainModel).changed).toBe(false);
+    expect(normalizeBody('chat', { model: 'm', reasoning_effort: 'xhigh' }, reasoningModel).changed).toBe(true);
+    expect(normalizeBody('chat', { model: 'm', reasoning_effort: 'high' }, reasoningModel).changed).toBe(false);
+  });
+});
+
 describe('model id normalization (GW-11)', () => {
   it('forwards the trimmed model id', () => {
     const out = normalizeBody('chat', { model: '  opencode/flint  ' }, null);
