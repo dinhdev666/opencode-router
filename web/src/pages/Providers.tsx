@@ -51,7 +51,6 @@ function toForm(provider: Provider): ProviderForm {
 export function ProvidersPage(): ReactNode {
   useDocumentTitle('Providers · OpenCode Router');
   const toast = useToast();
-  const now = useNow(1000);
   const { refresh: refreshReadiness } = useReadiness();
   const resource = useResource((signal) => api.providers.list(signal), [], { pollMs: 20_000 });
 
@@ -290,7 +289,6 @@ export function ProvidersPage(): ReactNode {
           </div>
         ) : (
           sorted.map((provider, index) => {
-            const cooling = provider.cooldownUntil ? provider.cooldownUntil > now : false;
             const total = provider.successCount + provider.failureCount;
             const successRate = total > 0 ? provider.successCount / total : 1;
             const isBusy = busy === provider.id;
@@ -341,20 +339,11 @@ export function ProvidersPage(): ReactNode {
                   </div>
                 </dl>
 
-                {cooling ? (
-                  <p className="mt-3 flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--warn)' }}>
-                    <TriangleAlert className="h-3.5 w-3.5" aria-hidden />
-                    Cooldown for {formatCountdown(provider.cooldownUntil, now)}
-                  </p>
-                ) : provider.lastError ? (
-                  <p className="hint mt-3 line-clamp-2" title={provider.lastError}>
-                    {provider.lastError}
-                  </p>
-                ) : (
-                  <p className="hint mt-3">
-                    Last checked {provider.lastCheckedAt ? formatRelative(provider.lastCheckedAt, now) : 'never'}
-                  </p>
-                )}
+                <ProviderStatusNote
+                  cooldownUntil={provider.cooldownUntil}
+                  lastError={provider.lastError}
+                  lastCheckedAt={provider.lastCheckedAt}
+                />
 
                 <footer className="mt-4 flex flex-wrap items-center gap-1.5">
                   <Button
@@ -574,4 +563,54 @@ export function ProvidersPage(): ReactNode {
       />
     </div>
   );
+}
+/**
+ * C-15: the cooldown countdown owns the per-second clock, so only this line re-renders
+ * each tick instead of every provider card on the page.
+ */
+function ProviderStatusNote({
+  cooldownUntil,
+  lastError,
+  lastCheckedAt,
+}: {
+  cooldownUntil: number | null;
+  lastError: string | null;
+  lastCheckedAt: number | null;
+}): ReactNode {
+  const now = useNow(1000);
+  if (cooldownUntil && cooldownUntil > now) {
+    return (
+      <p className="mt-3 flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--warn)' }}>
+        <TriangleAlert className="h-3.5 w-3.5" aria-hidden />
+        Cooldown for {formatCountdown(cooldownUntil, now)}
+      </p>
+    );
+  }
+  if (lastError) {
+    return (
+      <p className="hint mt-3 line-clamp-2" title={lastError}>
+        {lastError}
+      </p>
+    );
+  }
+  return (
+    <p className="hint mt-3">
+      Last checked <RelativeTime ts={lastCheckedAt} fallback="never" />
+    </p>
+  );
+}
+
+/** Relative timestamp that advances on its own slow interval (C-10). */
+function RelativeTime({
+  ts,
+  intervalMs = 30_000,
+  fallback = '—',
+}: {
+  ts: number | null | undefined;
+  intervalMs?: number;
+  fallback?: string;
+}): ReactNode {
+  const now = useNow(intervalMs);
+  if (!ts) return <>{fallback}</>;
+  return <>{formatRelative(ts, now)}</>;
 }

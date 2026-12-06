@@ -1,7 +1,21 @@
 /**
  * SQLite schema. Executed idempotently on boot.
  */
+
+/**
+ * Schema generation recorded in `PRAGMA user_version`. Bump it whenever a migration
+ * changes the shape of the database, so `/admin/api/diagnostics` can tell an operator
+ * that the data file was written by a different build.
+ *
+ * It is stamped by `openDatabase` (not by `SCHEMA_SQL`) because writing the header needs
+ * the database write lock: keeping the boot script lock-free when the file is already
+ * initialized lets a second process apply it while another holds a transaction.
+ */
+export const SCHEMA_VERSION = 1;
+
 export const SCHEMA_SQL = `
+-- B-04: set before the WAL switch so lock contention during boot also waits.
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 

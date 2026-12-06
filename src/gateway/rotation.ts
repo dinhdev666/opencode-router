@@ -26,15 +26,20 @@ export function enabledProviders(providers: ProviderRow[]): ProviderRow[] {
 }
 
 /** Fisher-Yates shuffle on a copy; the cursor is meaningless for `random`. */
-function shuffled(providers: ProviderRow[]): ProviderRow[] {
+function shuffled(providers: ProviderRow[], random: () => number): ProviderRow[] {
   const items = [...providers];
   for (let index = items.length - 1; index > 0; index -= 1) {
-    const swap = Math.floor(Math.random() * (index + 1));
+    const swap = Math.floor(random() * (index + 1));
     const current = items[index]!;
     items[index] = items[swap]!;
     items[swap] = current;
   }
   return items;
+}
+
+/** Test seam for the random strategy (A-15): production callers keep `Math.random`. */
+export interface RotationOptions {
+  random?: () => number;
 }
 
 /**
@@ -48,9 +53,10 @@ function shuffled(providers: ProviderRow[]): ProviderRow[] {
 function orderedProviders(
   providers: ProviderRow[],
   strategy: RotationStrategy = 'round-robin',
+  random: () => number = Math.random,
 ): ProviderRow[] {
   if (providers.length === 0) return [];
-  if (strategy === 'random') return shuffled(providers);
+  if (strategy === 'random') return shuffled(providers, random);
   if (strategy === 'priority') return [...providers];
   const start = cursor % providers.length;
   cursor = (start + 1) % providers.length;
@@ -76,10 +82,11 @@ export function orderProviders(
   providers: ProviderRow[],
   now = Date.now(),
   strategy: RotationStrategy = 'round-robin',
+  options: RotationOptions = {},
 ): ProviderRotation {
   const enabled = enabledProviders(providers);
   if (enabled.length === 0) return { candidates: [], cooldownFallback: false };
-  const ordered = orderedProviders(enabled, strategy);
+  const ordered = orderedProviders(enabled, strategy, options.random);
   const warm = ordered.filter((provider) => provider.cooldownUntil === null || provider.cooldownUntil <= now);
   if (warm.length > 0) return { candidates: warm, cooldownFallback: false };
   const leastCooling = [...ordered].sort((a, b) => (a.cooldownUntil ?? 0) - (b.cooldownUntil ?? 0));

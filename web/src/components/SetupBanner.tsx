@@ -1,6 +1,6 @@
 import { memo, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowUpRight, Check, ShieldCheck, Sparkles, TriangleAlert } from 'lucide-react';
+import { ArrowUpRight, Check, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { setupSteps, useReadiness, type SetupStep } from '../lib/readiness';
 
 export function ReadinessChecklist({
@@ -126,24 +126,3 @@ function SetupBannerBase({ onNavigate }: { onNavigate?: () => void }): ReactNode
 
 /** Renders on every page: memo so it only re-renders when readiness actually changes. */
 export const SetupBanner = memo(SetupBannerBase);
-
-/** Small ready-state counterpart used at the top of the Overview page. */
-export function ReadyBanner(): ReactNode {
-  const { bootstrap } = useReadiness();
-  if (!bootstrap?.gatewayReady) return null;
-  return (
-    <div className="panel enter mb-5 flex flex-wrap items-center gap-3 px-4 py-3">
-      <span
-        className="flex h-7 w-7 flex-none items-center justify-center rounded-lg border"
-        style={{ borderColor: 'var(--ok-border)', background: 'var(--ok-bg)', color: 'var(--ok)' }}
-      >
-        <Sparkles className="h-4 w-4" aria-hidden />
-      </span>
-      <p className="text-[12.5px] t-muted">
-        Gateway ready — <span className="num t-fg">{bootstrap.providerCount}</span> providers,{' '}
-        <span className="num t-fg">{bootstrap.modelCount}</span> models and{' '}
-        <span className="num t-fg">{bootstrap.keyCount}</span> active keys.
-      </p>
-    </div>
-  );
-}

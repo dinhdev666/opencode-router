@@ -1,12 +1,4 @@
-import type { HTMLAttributes, ReactNode } from 'react';
-
-export function Panel({ className = '', hover = false, children, ...rest }: HTMLAttributes<HTMLDivElement> & { hover?: boolean }): ReactNode {
-  return (
-    <div className={`panel ${hover ? 'panel-hover' : ''} ${className}`} {...rest}>
-      {children}
-    </div>
-  );
-}
+import type { ReactNode } from 'react';
 
 export function SectionCard({
   title,

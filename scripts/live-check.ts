@@ -105,6 +105,28 @@ async function gateway(path: string, payload: { body: unknown } | unknown): Prom
   });
 }
 
+/**
+ * Extracts the dashboard session cookie from a login response. A missing or malformed
+ * `Set-Cookie` becomes an actionable error that names the status and the redacted
+ * headers, rather than a `TypeError` on `null`.
+ */
+export function extractSessionCookie(response: Response, label = 'login'): string {
+  const setCookie = response.headers.get('set-cookie');
+  if (setCookie === null || setCookie.trim().length === 0) {
+    const headers = [...response.headers.entries()]
+      .map(([name, value]) => `${name}: ${/^(set-)?cookie$/i.test(name) ? '[redacted]' : value.slice(0, 120)}`)
+      .join('; ');
+    throw new Error(
+      `${label} → ${response.status} ${response.statusText} without a Set-Cookie header; expected a dashboard session cookie (headers: ${headers || 'none'})`,
+    );
+  }
+  const cookie = setCookie.split(';')[0]?.trim() ?? '';
+  if (!cookie.includes('=')) {
+    throw new Error(`${label} → ${response.status} returned a malformed Set-Cookie header: ${setCookie.slice(0, 120)}`);
+  }
+  return cookie;
+}
+
 async function stop(child: ChildProcess | null): Promise<void> {
   if (!child || child.exitCode !== null) return;
   child.kill('SIGTERM');
@@ -128,7 +150,7 @@ async function main(): Promise<void> {
     await waitFor(`${BASE}/health`);
 
     const login = await admin('/login', { body: { password: '123456' }, auth: false });
-    cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+    cookie = extractSessionCookie(login);
 
     const providerTest = await admin('/providers/test', { body: { baseUrl: UPSTREAM, apiKey: UPSTREAM_KEY } });
     const probe = (await providerTest.json()) as { ok: boolean; models: number; error: string | null; status: number };

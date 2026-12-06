@@ -41,32 +41,39 @@ for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}
 | 400 | `model_required` | request body has no `model` |
 | 404 | `model_not_found` | model missing/disabled in the registry |
 | 404 | `unknown_endpoint` | authenticated request to an unknown `/v1/*` path |
+| 405 | `method_not_allowed` | known `/v1/*` path called with an unsupported method (carries `Allow`) |
+| 413 | `payload_too_large` | request body exceeds `BODY_LIMIT` |
 | 503 | `no_provider_configured` | no enabled provider |
 | 503 | `no_models_configured` | model registry empty |
 | 429 | `all_providers_rate_limited` | every attempt hit a rate limit (carries `Retry-After`) |
 | 502 | `all_providers_failed` | every attempt failed (network/5xx) |
 | 502 | `upstream_body_failed` | a `2xx` upstream body could not be read (truncated/RST) |
 | 502 | `upstream_frame_too_large` | an unterminated SSE frame exceeded the 1 MiB cap |
+| 502 | `upstream_response_too_large` | a buffered response exceeded `upstream_response_max_bytes` |
+| 502 | `invalid_provider_credentials` | the stored provider key cannot be encoded as an HTTP header value |
 | 504 | `upstream_timeout` | every candidate timed out (aggregated after exhaustion) |
 
-The router retries the next provider for `408`, `409`, `425`, `429`, `5xx` and network/timeout errors, up to
-the configured retry budget (Dashboard → Settings → Routing). A timed-out attempt is logged, cools its
-provider down and fails over like any other retryable failure; the `504 upstream_timeout` is only returned
-after all candidates are exhausted. Client errors (`400/401/403/404/422`) are returned immediately without
-burning other providers.
+The router retries the next provider for `408`, `409`, `425`, `429`, every `5xx` (incl. `529`) and
+network/timeout errors, up to the configured retry budget (Dashboard → Settings → Routing). A timed-out
+attempt is logged, cools its provider down and fails over like any other retryable failure; the
+`504 upstream_timeout` is only returned after all candidates are exhausted. Client errors
+(`400/401/403/404/422`) are returned immediately without burning other providers.
 
 Unknown `/v1/*` paths (and bare `/v1`) require a valid gateway key, are logged as one `request_logs` row and
-answer `404` with code `unknown_endpoint` in the surface-appropriate error envelope.
+answer `404` with code `unknown_endpoint` in the surface-appropriate error envelope. A known path called with
+an unsupported method answers `405` with an `Allow` header listing the supported methods (also one log row).
 
 ## Upstream requests
 
 Request bodies are forwarded byte-for-byte from the raw client bytes (invalid UTF-8 included); a JSON body is
 only re-serialized when reasoning normalization, model-id trimming or the `stream_options.include_usage`
-injection actually changed it. Provider credentials (`Authorization`, `x-api-key`), `host`, `content-length`
-and `connection` always come from the router, while the client's `anthropic-beta`, `anthropic-version`,
-`anthropic-dangerous-direct-browser-access`, `openai-beta`, `x-stainless-*`, `accept` and trace headers are
-forwarded through an allowlist. `anthropic-version: 2023-06-01` is only defaulted for the
-messages/count_tokens surfaces, and a streaming request without an `accept` header is forwarded as
+injection actually changed it. The client's raw query string is forwarded unchanged (`?beta=true` stays on
+the upstream request), and a provider `baseUrl` that already carries a query string keeps it. Provider
+credentials (`Authorization`, `x-api-key`), `host`, `content-length` and `connection` always come from the
+router, while the client's `anthropic-beta`, `anthropic-version`, `anthropic-dangerous-direct-browser-access`,
+`openai-beta`, `openai-organization`, `openai-project`, `http-referer`, `x-title`, `x-stainless-*`, `accept`
+and trace headers are forwarded through an allowlist. `anthropic-version: 2023-06-01` is only defaulted for
+the messages/count_tokens surfaces, and a streaming request without an `accept` header is forwarded as
 `text/event-stream`. Upstream redirects are refused (`redirect: 'manual'`): a `3xx` response is a fatal
 upstream error instead of being followed with the provider key.
 
@@ -183,10 +190,14 @@ request (successes and rejections alike).
 All three surfaces stream as `text/event-stream` when `stream: true` is set. Bytes are forwarded as they
 arrive from the upstream provider (`Cache-Control: no-cache`, `X-Accel-Buffering: no`). Frames are decoded
 only to extract token usage and to strip provider-internal `x_opencode` metadata, so invalid UTF-8 and a
-leading BOM reach the client unchanged.
+leading BOM reach the client unchanged. Every blank-line frame boundary is recognized (`\n\n`, `\r\n\r\n`,
+`\r\n\n`, `\n\r\n`, `\r\r`), and a frame with several `data:` lines is decoded as one payload so multi-line
+`x_opencode` objects are stripped too.
 
 `request_timeout_ms` (Dashboard → Settings → Routing) is a total deadline that covers the streamed body, and
 `stream_idle_timeout_ms` (default 120000, min 1000) cuts off an upstream that goes silent between frames/reads.
 An unterminated SSE frame is capped at 1 MiB: the upstream is aborted and the request fails with
 `502 upstream_frame_too_large`. Client aborts terminate the upstream request and are logged with
-`client_aborted` (status 499).
+`client_aborted` (status 499). A retryable upstream `retry-after` (delta seconds or HTTP-date) is honoured,
+capped at one hour, and the provider cooldown becomes `max(provider_cooldown_ms, retryAfter)`; an existing
+longer cooldown is never shortened by a later failure.

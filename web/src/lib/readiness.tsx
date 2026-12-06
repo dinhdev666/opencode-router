@@ -47,13 +47,15 @@ export function ReadinessProvider({ children }: { children: ReactNode }): ReactN
 
   const value = useMemo<ReadinessValue>(
     () => ({
-      bootstrap: resource.data,
-      loading: resource.loading,
-      error: resource.error,
+      // A 401 clears the session; the cached bootstrap must not outlive it either, or
+      // the shell keeps rendering the previous operator's readiness counters.
+      bootstrap: authenticated ? resource.data : null,
+      loading: authenticated ? resource.loading : false,
+      error: authenticated ? resource.error : null,
       refresh,
       resource,
     }),
-    [resource, refresh],
+    [authenticated, resource, refresh],
   );
 
   return (

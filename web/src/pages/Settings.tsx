@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
+  Activity,
   ArrowUpRight,
   Check,
   Clock,
@@ -27,9 +28,9 @@ import { ReadinessChecklist } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useReadiness, setupSteps } from '../lib/readiness';
 import { useAuth } from '../lib/auth';
-import { api, extractErrorMessage, setUnauthorizedRedirectsSuspended } from '../lib/api';
-import { useDocumentTitle, useResource } from '../lib/hooks';
-import { formatDateTime, formatNumber, formatRelative, formatUptime } from '../lib/format';
+import { api, extractErrorMessage, setUnauthorizedRedirectsSuspended, ADMIN_BASE } from '../lib/api';
+import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
+import { formatDateTime, formatDuration, formatNumber, formatRelative, formatUptime, titleCase } from '../lib/format';
 import { settingsValues, type SessionInfo, type SettingsValues } from '../lib/types';
 
 /** Settings edited in seconds while the server stores milliseconds. */
@@ -140,6 +141,104 @@ function validateSettings(draft: SettingsValues): Record<string, string> {
   return errors;
 }
 
+/* ------------------------------------------------ diagnostics panel (C-06, B-20) */
+
+type DiagnosticStatus = 'ok' | 'warn' | 'fail';
+
+interface DiagnosticCheck {
+  id: string;
+  status: DiagnosticStatus;
+  detail: string;
+}
+
+interface DiagnosticsPayload {
+  scheduler: {
+    running: boolean;
+    lastSyncAt: number | null;
+    lastSyncError: string | null;
+    nextSyncInMs: number | null;
+    lastRecoveryAt: number | null;
+  };
+  storage: {
+    dbPath: string;
+    walSizeBytes: number | null;
+    dbSizeBytes: number | null;
+    busyTimeoutMs: number | null;
+    logRows: number | null;
+    attemptRows: number | null;
+    sessionRows: number | null;
+    oldestLogTs: number | null;
+  };
+  checks: DiagnosticCheck[];
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * The endpoint ships with the parallel admin stream, so an older server answers 404
+ * or an unexpected body. Both must hide the panel rather than break the page, and an
+ * unknown check status is downgraded to `warn` so it can never look healthy by accident.
+ */
+function parseDiagnostics(payload: unknown): DiagnosticsPayload | null {
+  const root = asRecord(payload);
+  const scheduler = asRecord(root?.scheduler);
+  const storage = asRecord(root?.storage);
+  if (!root || !scheduler || !storage || !Array.isArray(root.checks)) return null;
+
+  const checks: DiagnosticCheck[] = [];
+  for (const entry of root.checks) {
+    const check = asRecord(entry);
+    if (!check || typeof check.id !== 'string' || typeof check.detail !== 'string') continue;
+    const status: DiagnosticStatus = check.status === 'ok' || check.status === 'fail' ? check.status : 'warn';
+    checks.push({ id: check.id, status, detail: check.detail });
+  }
+
+  return {
+    scheduler: {
+      running: scheduler.running === true,
+      lastSyncAt: asNumber(scheduler.lastSyncAt),
+      lastSyncError: typeof scheduler.lastSyncError === 'string' ? scheduler.lastSyncError : null,
+      nextSyncInMs: asNumber(scheduler.nextSyncInMs),
+      lastRecoveryAt: asNumber(scheduler.lastRecoveryAt),
+    },
+    storage: {
+      dbPath: typeof storage.dbPath === 'string' ? storage.dbPath : '—',
+      walSizeBytes: asNumber(storage.walSizeBytes),
+      dbSizeBytes: asNumber(storage.dbSizeBytes),
+      busyTimeoutMs: asNumber(storage.busyTimeoutMs),
+      logRows: asNumber(storage.logRows),
+      attemptRows: asNumber(storage.attemptRows),
+      sessionRows: asNumber(storage.sessionRows),
+      oldestLogTs: asNumber(storage.oldestLogTs),
+    },
+    checks,
+  };
+}
+
+/** Local byte formatter: this page must not depend on lib exports another stream may prune. */
+function formatBytesLocal(bytes: number | null): string {
+  if (bytes === null || !Number.isFinite(bytes)) return '—';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
+}
+
+function checkTone(status: DiagnosticStatus): 'ok' | 'warn' | 'err' {
+  return status === 'ok' ? 'ok' : status === 'warn' ? 'warn' : 'err';
+}
+
 export function SettingsPage(): ReactNode {
   useDocumentTitle('Settings · OpenCode Router');
   const toast = useToast();
@@ -148,6 +247,18 @@ export function SettingsPage(): ReactNode {
   const { refresh: refreshAuth } = useAuth();
   const resource = useResource((signal) => api.settings.get(signal), []);
   const audit = useResource((signal) => api.settings.audit(60, signal), []);
+  // C-06: optional endpoint. A 404 (older server) or any unexpected body yields null,
+  // which hides the panel instead of surfacing an error on the Settings page.
+  const diagnostics = useResource(async (signal) => {
+    const response = await fetch(`${ADMIN_BASE}/diagnostics`, {
+      credentials: 'include',
+      headers: { accept: 'application/json' },
+      signal,
+    });
+    if (!response.ok) return null;
+    return parseDiagnostics((await response.json()) as unknown);
+  }, []);
+  const diagnosticsPayload = diagnostics.data;
 
   const [draft, setDraft] = useState<SettingsValues | null>(null);
   const [baseline, setBaseline] = useState<SettingsValues | null>(null);
@@ -359,6 +470,15 @@ export function SettingsPage(): ReactNode {
 
   const steps = setupSteps(bootstrap);
   const counts = resource.data?.counts ?? {};
+  // An empty check list must not summarise as healthy.
+  const diagnosticsWorst: DiagnosticStatus | null =
+    diagnosticsPayload && diagnosticsPayload.checks.length > 0
+      ? diagnosticsPayload.checks.some((check) => check.status === 'fail')
+        ? 'fail'
+        : diagnosticsPayload.checks.some((check) => check.status === 'warn')
+          ? 'warn'
+          : 'ok'
+      : null;
 
   return (
     <div>
@@ -410,7 +530,7 @@ export function SettingsPage(): ReactNode {
             Sync models now
           </Button>
           <span className="hint">
-            Last sync {bootstrap?.syncedAt ? formatRelative(bootstrap.syncedAt) : 'never'}
+            Last sync <RelativeTime ts={bootstrap?.syncedAt} fallback="never" intervalMs={60_000} />
             {bootstrap?.syncProviderId ? ` · ${bootstrap.syncProviderId}` : ''}
           </span>
           <Link to="/dashboard/providers" className="btn btn-ghost btn-sm">
@@ -557,7 +677,7 @@ export function SettingsPage(): ReactNode {
               <div className="panel-flat px-3.5 py-2.5">
                 <InfoRow label="Models in catalog" value={formatNumber(counts.models ?? bootstrap?.modelCount ?? 0)} />
                 <InfoRow label="Enabled models" value={formatNumber(counts.modelsEnabled ?? 0)} />
-                <InfoRow label="Last sync" value={bootstrap?.syncedAt ? formatRelative(bootstrap.syncedAt) : 'never'} />
+                <InfoRow label="Last sync" value={<RelativeTime ts={bootstrap?.syncedAt} fallback="never" intervalMs={60_000} />} />
               </div>
             </div>
           ) : (
@@ -726,8 +846,12 @@ export function SettingsPage(): ReactNode {
                           {session.current ? <Pill tone="ok">current</Pill> : null}
                         </div>
                       </td>
-                      <td className="t-muted">{formatRelative(session.createdAt)}</td>
-                      <td className="t-muted">{formatRelative(session.lastSeenAt)}</td>
+                      <td className="t-muted">
+                        <RelativeTime ts={session.createdAt} intervalMs={60_000} />
+                      </td>
+                      <td className="t-muted">
+                        <RelativeTime ts={session.lastSeenAt} intervalMs={60_000} />
+                      </td>
                       <td className="t-muted">{formatDateTime(session.expiresAt)}</td>
                       <td className="mono t-subtle">
                         <span className="truncate" title={session.userAgent ?? undefined}>
@@ -793,6 +917,107 @@ export function SettingsPage(): ReactNode {
         </SectionCard>
       </div>
 
+      {/* C-06: renders only when the server exposes GET /admin/api/diagnostics. */}
+      {diagnosticsPayload ? (
+        <SectionCard
+          className="mb-4"
+          title="Diagnostics"
+          description="Server self-checks, scheduler state and storage facts"
+          icon={<Activity className="h-4 w-4" aria-hidden />}
+          action={
+            <div className="flex items-center gap-2">
+              {diagnosticsWorst ? (
+                <Pill tone={checkTone(diagnosticsWorst)}>{diagnosticsWorst}</Pill>
+              ) : null}
+              <IconButton
+                label="Refresh diagnostics"
+                size="sm"
+                icon={<RefreshCw className={`h-3.5 w-3.5 ${diagnostics.refreshing ? 'spin' : ''}`} />}
+                onClick={diagnostics.refresh}
+              />
+            </div>
+          }
+        >
+          <div className="space-y-4">
+            {diagnosticsPayload.checks.length === 0 ? (
+              <p className="hint">The server reported no self-checks.</p>
+            ) : (
+              <ul className="space-y-1.5">
+                {diagnosticsPayload.checks.map((check) => (
+                  <li
+                    key={check.id}
+                    className="flex items-start gap-2.5 rounded-lg px-2.5 py-2"
+                    style={{ background: 'var(--panel-2)' }}
+                  >
+                    <Pill tone={checkTone(check.status)} className="flex-none">
+                      {check.status === 'ok' ? (
+                        <Check className="h-3 w-3" aria-hidden />
+                      ) : (
+                        <TriangleAlert className="h-3 w-3" aria-hidden />
+                      )}
+                      {check.status}
+                    </Pill>
+                    <div className="min-w-0">
+                      <p className="text-[12.5px] font-medium t-fg">{titleCase(check.id)}</p>
+                      <p className="hint mt-0.5">{check.detail}</p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="panel-flat px-3.5 py-1">
+              <InfoRow label="Scheduler" value={diagnosticsPayload.scheduler.running ? 'running' : 'stopped'} />
+              <InfoRow
+                label="Last sync"
+                value={<RelativeTime ts={diagnosticsPayload.scheduler.lastSyncAt} fallback="never" intervalMs={60_000} />}
+              />
+              <InfoRow
+                label="Next sync in"
+                value={
+                  diagnosticsPayload.scheduler.nextSyncInMs === null
+                    ? '—'
+                    : formatDuration(diagnosticsPayload.scheduler.nextSyncInMs)
+                }
+              />
+              <InfoRow
+                label="Last recovery"
+                value={<RelativeTime ts={diagnosticsPayload.scheduler.lastRecoveryAt} fallback="never" intervalMs={60_000} />}
+              />
+              {diagnosticsPayload.scheduler.lastSyncError ? (
+                <InfoRow
+                  label="Last sync error"
+                  value={<span style={{ color: 'var(--err)' }}>{diagnosticsPayload.scheduler.lastSyncError}</span>}
+                />
+              ) : null}
+              <InfoRow label="Log rows" value={<span className="num">{formatNumber(diagnosticsPayload.storage.logRows ?? 0)}</span>} />
+              <InfoRow label="Attempt rows" value={<span className="num">{formatNumber(diagnosticsPayload.storage.attemptRows ?? 0)}</span>} />
+              <InfoRow label="Sessions" value={<span className="num">{formatNumber(diagnosticsPayload.storage.sessionRows ?? 0)}</span>} />
+              <InfoRow
+                label="Oldest log"
+                value={<RelativeTime ts={diagnosticsPayload.storage.oldestLogTs} fallback="no logs" intervalMs={60_000} />}
+              />
+              <InfoRow label="Database size" value={<span className="num">{formatBytesLocal(diagnosticsPayload.storage.dbSizeBytes)}</span>} />
+              <InfoRow label="WAL size" value={<span className="num">{formatBytesLocal(diagnosticsPayload.storage.walSizeBytes)}</span>} />
+              <InfoRow
+                label="Busy timeout"
+                value={
+                  <span className="num">
+                    {diagnosticsPayload.storage.busyTimeoutMs === null
+                      ? '—'
+                      : formatDuration(diagnosticsPayload.storage.busyTimeoutMs)}
+                  </span>
+                }
+              />
+              <InfoRow
+                label="Database"
+                value={<span className="mono break-all text-[11.5px]">{diagnosticsPayload.storage.dbPath}</span>}
+              />
+            </div>
+          </div>
+        </SectionCard>
+      ) : null}
+
       <SectionCard
         title="Audit log"
         description="Every mutating dashboard action"
@@ -822,7 +1047,7 @@ export function SettingsPage(): ReactNode {
                 {(audit.data?.items ?? []).map((item) => (
                   <tr key={item.id}>
                     <td className="whitespace-nowrap t-muted num" title={formatDateTime(item.ts)}>
-                      {formatRelative(item.ts)}
+                      <RelativeTime ts={item.ts} intervalMs={60_000} />
                     </td>
                     <td>
                       <Pill tone="neutral">{item.actor}</Pill>
@@ -920,4 +1145,21 @@ export function SettingsPage(): ReactNode {
       </Modal>
     </div>
   );
+}
+/**
+ * C-10: relative timestamps advance on their own. Scoping the 60 s clock to this
+ * component keeps the ticker out of the whole Settings page (sessions + audit rows).
+ */
+function RelativeTime({
+  ts,
+  intervalMs = 60_000,
+  fallback = '—',
+}: {
+  ts: number | null | undefined;
+  intervalMs?: number;
+  fallback?: string;
+}): ReactNode {
+  const now = useNow(intervalMs);
+  if (!ts) return <>{fallback}</>;
+  return <>{formatRelative(ts, now)}</>;
 }

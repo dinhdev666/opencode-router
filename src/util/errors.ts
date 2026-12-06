@@ -12,6 +12,20 @@ export type ErrorType =
   | 'connection_error'
   | 'upstream_error';
 
+/** Runtime membership set for the `ErrorType` union (A-05: never trust a provider's `type`). */
+const ERROR_TYPES: ReadonlySet<string> = new Set<ErrorType>([
+  'invalid_request_error',
+  'authentication_error',
+  'permission_error',
+  'not_found_error',
+  'rate_limit_error',
+  'overloaded_error',
+  'api_error',
+  'timeout_error',
+  'connection_error',
+  'upstream_error',
+]);
+
 const STATUS_BY_TYPE: Record<ErrorType, number> = {
   invalid_request_error: 400,
   authentication_error: 401,
@@ -71,11 +85,69 @@ export function errorTypeForStatus(status: number): ErrorType {
   return 'api_error';
 }
 
-export function isRetryableStatus(status: number): boolean {
-  return status === 408 || status === 409 || status === 425 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504 || status === 529;
+/** True when a provider-supplied `type` is one of the documented envelope types (A-05). */
+export function isErrorType(value: unknown): value is ErrorType {
+  return typeof value === 'string' && ERROR_TYPES.has(value);
 }
 
-export function upstreamErrorFrom(status: number, body: string, provider: string): ApiError {
+/**
+ * A-14: every `5xx` is retryable per SPEC §2.1 step 8 (`501`/`505`/`507`/... included);
+ * `408`/`409`/`425`/`429` are retryable without being server errors.
+ */
+export function isRetryableStatus(status: number): boolean {
+  if (status === 408 || status === 409 || status === 425 || status === 429) return true;
+  return status >= 500 && status <= 599;
+}
+
+/** Longest upstream error message persisted to `request_logs`/`providers.last_error`. */
+export const MAX_ERROR_MESSAGE_LENGTH = 500;
+
+const REDACTED = '[redacted]';
+// Credential shapes an upstream may echo back: auth header echoes, `Bearer …` and
+// `sk-…` style tokens. The configured provider key is removed literally too.
+const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi;
+const SK_TOKEN = /\bsk-[A-Za-z0-9._-]{4,}/g;
+const NAMED_SECRET = /\b(authorization|x-api-key|api[_-]?key)("?\s*[:=]\s*"?)[^"'\s,;}]+/gi;
+
+/**
+ * A-05: replaces every known credential (the configured provider key plus
+ * `Bearer …`/`sk-…`/`x-api-key`-shaped tokens) before an upstream message is
+ * persisted, logged or returned to a client.
+ */
+export function scrubSecrets(text: string, secrets: readonly string[] = []): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length === 0) continue;
+    out = out.split(secret).join(REDACTED);
+  }
+  out = out.replace(BEARER_TOKEN, `Bearer ${REDACTED}`);
+  out = out.replace(SK_TOKEN, REDACTED);
+  out = out.replace(NAMED_SECRET, (_match, name: string, separator: string) => `${name}${separator}${REDACTED}`);
+  return out;
+}
+
+/**
+ * A-05: control characters are removed, credentials scrubbed, and the result is
+ * clamped to `MAX_ERROR_MESSAGE_LENGTH`. Scrubbing runs before the clamp so a key
+ * cannot survive by straddling the cut.
+ */
+export function sanitizeErrorMessage(text: string, secrets: readonly string[] = []): string {
+  const printable = text.replace(/[\u0000-\u001F\u007F]/g, '');
+  const scrubbed = scrubSecrets(printable, secrets);
+  return scrubbed.length > MAX_ERROR_MESSAGE_LENGTH ? scrubbed.slice(0, MAX_ERROR_MESSAGE_LENGTH) : scrubbed;
+}
+
+/**
+ * Maps an upstream error body onto an `ApiError`. `secrets` are scrubbed from the
+ * resulting message so a provider echoing the request cannot leak its own key into
+ * `request_logs`, `providers.last_error` or a client-visible body (A-05).
+ */
+export function upstreamErrorFrom(
+  status: number,
+  body: string,
+  provider: string,
+  secrets: readonly string[] = [],
+): ApiError {
   let message = `Upstream provider "${provider}" returned HTTP ${status}`;
   let type: ErrorType = errorTypeForStatus(status);
   let code: string | null = null;
@@ -85,12 +157,14 @@ export function upstreamErrorFrom(status: number, body: string, provider: string
     if (typeof nested.message === 'string') message = nested.message;
     if (typeof parsed.type === 'string' && parsed.type === 'error') {
       const inner = parsed.error as Record<string, unknown> | undefined;
-      if (inner && typeof inner.type === 'string') type = inner.type as ErrorType;
+      // An unknown type must never reach `ApiError.toJSON` as an undeclared value.
+      if (inner && isErrorType(inner.type)) type = inner.type;
+      else if (inner && typeof inner.type === 'string') type = 'api_error';
       if (inner && typeof inner.message === 'string') message = inner.message;
     }
     if (typeof nested.code === 'string' || typeof nested.code === 'number') code = String(nested.code);
   } catch {
-    if (body.trim().length > 0) message = body.trim().slice(0, 500);
+    if (body.trim().length > 0) message = body.trim();
   }
-  return new ApiError(type, message, { status, code: code ?? undefined });
+  return new ApiError(type, sanitizeErrorMessage(message, secrets), { status, code: code ?? undefined });
 }

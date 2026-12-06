@@ -2,7 +2,7 @@ import { loadConfig } from './config.js';
 import { openDatabase } from './db/index.js';
 import { Repo } from './db/repos.js';
 import { EventBus } from './core/events.js';
-import { seedDefaults, pruneLogs } from './core/seed.js';
+import { seedDefaults, pruneLogs, verifyDashboardPassword } from './core/seed.js';
 import { registerGracefulShutdown } from './core/shutdown.js';
 import { buildServer } from './server.js';
 import { startScheduler } from './admin/scheduler.js';
@@ -26,6 +26,13 @@ async function main(): Promise<void> {
   const app = await buildServer(ctx);
 
   seedDefaults(ctx);
+  // SEC-09: the shipped default password opens every fresh install, so say so loudly.
+  // A warning (not a failure) keeps first-run usable while making the risk visible.
+  if (verifyDashboardPassword(ctx, ctx.config.defaultDashboardPassword)) {
+    app.log.warn(
+      'The dashboard password is still the built-in default. Change it in Settings > Security, or set DASHBOARD_PASSWORD before the first boot.',
+    );
+  }
   const stopScheduler = startScheduler(ctx);
 
   app.addHook('onClose', async () => {

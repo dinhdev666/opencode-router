@@ -103,15 +103,28 @@ export function optionalInt(value: unknown, field: string): number | null {
   return parsed;
 }
 
+/**
+ * AD-12: the largest timestamp any client may filter on (9999-12-31T23:59:59.999Z).
+ * Without a bound a 400-digit `?since=` parsed to `Infinity` and silently returned
+ * an empty page instead of a `400`.
+ */
+export const MAX_TIMESTAMP_MS = 253_402_300_799_999;
+
 export function asTimestamp(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
-  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value >= 0 && value <= MAX_TIMESTAMP_MS ? Math.trunc(value) : null;
+  }
   if (typeof value === 'string') {
     const trimmed = value.trim();
     if (trimmed.length === 0) return null;
-    if (/^\d+$/.test(trimmed)) return Number(trimmed);
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed > MAX_TIMESTAMP_MS) return null;
+      return parsed;
+    }
     const parsed = Date.parse(trimmed);
-    if (Number.isFinite(parsed)) return parsed;
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_TIMESTAMP_MS) return parsed;
   }
   return null;
 }
@@ -151,12 +164,18 @@ const BLOCKED_V4: Array<{ bytes: number[]; bits: number }> = [
   { bytes: [10, 0, 0, 0], bits: 8 },
   { bytes: [172, 16, 0, 0], bits: 12 },
   { bytes: [192, 168, 0, 0], bits: 16 },
+  { bytes: [100, 64, 0, 0], bits: 10 }, // CGNAT (RFC 6598) / Tailscale
+  { bytes: [192, 0, 0, 0], bits: 24 }, // IETF protocol assignments (RFC 6890)
+  { bytes: [198, 18, 0, 0], bits: 15 }, // benchmarking (RFC 2544)
 ];
 
 const BLOCKED_V6: Array<{ bytes: number[]; bits: number }> = [
+  { bytes: v6Bytes('::'), bits: 128 }, // unspecified
   { bytes: v6Bytes('::1'), bits: 128 }, // loopback
   { bytes: v6Bytes('fc00::'), bits: 7 }, // unique-local
   { bytes: v6Bytes('fe80::'), bits: 10 }, // link-local
+  { bytes: v6Bytes('64:ff9b::'), bits: 96 }, // NAT64 (RFC 6052)
+  { bytes: v6Bytes('2002::'), bits: 16 }, // 6to4 (RFC 3056)
 ];
 
 function v6Bytes(address: string): number[] {
@@ -262,6 +281,26 @@ export function assertPublicProviderUrl(rawUrl: string, allowPrivate: boolean): 
 export function assertNoControlChars(value: string, field: string): void {
   if (/[\u0000-\u001f\u007f]/.test(value)) {
     fail(400, 'invalid_request', `${field} must not contain control characters`);
+  }
+}
+
+/** GW-10/AD-13: an API key is sent as an HTTP header, so it must be printable ASCII. */
+export const MAX_API_KEY_LENGTH = 4096;
+
+const PRINTABLE_ASCII = /^[\u0020-\u007e]+$/;
+
+/**
+ * Validates a user-submitted provider key without ever echoing it. A control
+ * character (CR/LF) makes `fetch` throw with the raw key in the message, and a
+ * non-ASCII byte throws `ERR_INVALID_CHAR` on the header write.
+ */
+export function assertApiKey(value: string, field = 'apiKey'): void {
+  assertNoControlChars(value, field);
+  if (!PRINTABLE_ASCII.test(value)) {
+    fail(400, 'invalid_request', `${field} must contain printable ASCII characters only`);
+  }
+  if (value.length > MAX_API_KEY_LENGTH) {
+    fail(400, 'invalid_request', `${field} must be at most ${MAX_API_KEY_LENGTH} characters`);
   }
 }
 
@@ -402,7 +441,12 @@ export function activeKeyCount(ctx: AppContext): number {
   return ctx.repo.countActiveApiKeys();
 }
 
-export function buildHealth(ctx: AppContext): HealthSnapshot {
+/**
+ * AD-14: `/stats` caches the expensive aggregates for ~2 s but reports
+ * `health.activeRequests` live. Both fields must come from one read of the
+ * counter, so callers pass the value they already snapshotted.
+ */
+export function buildHealth(ctx: AppContext, activeRequests: number = getActiveRequests()): HealthSnapshot {
   const now = Date.now();
   const providers: ProviderHealthEntry[] = ctx.repo.listProviders().map((provider) => ({
     id: provider.id,
@@ -426,7 +470,7 @@ export function buildHealth(ctx: AppContext): HealthSnapshot {
   }
   return {
     status,
-    activeRequests: getActiveRequests(),
+    activeRequests,
     providers,
     modelsEnabled: ctx.repo.enabledModelIds().length,
     keysActive: activeKeyCount(ctx),
@@ -445,6 +489,9 @@ export function settingTimestamp(ctx: AppContext, key: string): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/** AD-23: maximum accepted `/logs?search=` length (the query is a full table scan). */
+export const MAX_LOG_SEARCH_LENGTH = 200;
+
 export function parseLogQuery(request: FastifyRequest): LogQuery {
   const query = queryOf(request);
   const surfaceRaw = asString(query.surface);
@@ -459,6 +506,12 @@ export function parseLogQuery(request: FastifyRequest): LogQuery {
   const stream = query.stream === undefined ? null : asBool(query.stream);
   if (ok === null && query.ok !== undefined) fail(400, 'invalid_request', 'ok must be true or false');
   if (stream === null && query.stream !== undefined) fail(400, 'invalid_request', 'stream must be true or false');
+  const search = asString(query.search);
+  // AD-23: `search` is a `LIKE '%…%'` scan; bound its length so a caller cannot hand
+  // the database an arbitrarily large pattern.
+  if (search !== null && search.length > MAX_LOG_SEARCH_LENGTH) {
+    fail(400, 'invalid_request', `search must be at most ${MAX_LOG_SEARCH_LENGTH} characters`);
+  }
   return {
     limit,
     offset,
@@ -468,7 +521,7 @@ export function parseLogQuery(request: FastifyRequest): LogQuery {
     keyId: asString(query.keyId),
     ok,
     stream,
-    search: asString(query.search),
+    search,
     since: queryTimestamp(query.since, 'since'),
     until: queryTimestamp(query.until, 'until'),
   };

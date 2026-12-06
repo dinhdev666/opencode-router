@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { decActiveRequests, incActiveRequests, type AppContext } from '../core/context.js';
+import type { AppContext } from '../core/context.js';
 import type { ApiKeyRow, Json, ProviderRow, Surface, Usage } from '../types.js';
-import { ApiError, isRetryableStatus, upstreamErrorFrom } from '../util/errors.js';
+import { ApiError, isRetryableStatus, scrubSecrets, upstreamErrorFrom } from '../util/errors.js';
 import { SseParser } from '../util/sse.js';
 import { upstreamFetch, type UpstreamResponse } from '../util/upstream.js';
 import { forwardHeaders } from './forward-headers.js';
@@ -48,15 +48,63 @@ const PROXY_ROUTES: ProxyRoute[] = [
   },
 ];
 
-/** Decodes `retry-after` (delta seconds or HTTP-date) into milliseconds. */
-export function retryAfterMs(value: string | null, now = Date.now()): number | null {
+/** A-01: ceiling for an upstream `Retry-After`; a broken provider cannot pin a year-long cooldown. */
+export const MAX_RETRY_AFTER_MS = 3_600_000;
+
+export interface ParsedRetryAfter {
+  /** Clamped millisecond value used for the cooldown. */
+  ms: number;
+  /** True when the raw upstream value exceeded `MAX_RETRY_AFTER_MS` and was clamped. */
+  capped: boolean;
+  /** Raw header value, for a single debug log at the call site. */
+  raw: string;
+}
+
+/**
+ * A-01: decodes `retry-after` (delta seconds or HTTP-date) and clamps it to
+ * `MAX_RETRY_AFTER_MS` on both branches.
+ */
+export function parseRetryAfter(value: string | null, now = Date.now()): ParsedRetryAfter | null {
   if (value === null) return null;
+  const raw = value.trim();
+  if (raw.length === 0) return null;
+  let ms: number | null = null;
+  if (/^\d+$/.test(raw)) {
+    ms = Number.parseInt(raw, 10) * 1000;
+  } else {
+    const date = Date.parse(raw);
+    if (Number.isFinite(date)) ms = Math.max(0, date - now);
+  }
+  if (ms === null || Number.isNaN(ms)) return null;
+  if (ms > MAX_RETRY_AFTER_MS) return { ms: MAX_RETRY_AFTER_MS, capped: true, raw };
+  return { ms, capped: false, raw };
+}
+
+/** Decodes `retry-after` into (clamped) milliseconds. */
+export function retryAfterMs(value: string | null, now = Date.now()): number | null {
+  const parsed = parseRetryAfter(value, now);
+  return parsed === null ? null : parsed.ms;
+}
+
+/** `upstream_response_max_bytes` maximum (1 GiB); `0` disables the cap. */
+export const MAX_UPSTREAM_RESPONSE_BYTES = 1_073_741_824;
+/** Smallest meaningful non-zero cap (1 KiB); smaller values are ignored. */
+export const MIN_UPSTREAM_RESPONSE_BYTES = 1_024;
+
+/**
+ * A-06: parses the `upstream_response_max_bytes` setting. `0` (the default) means
+ * unlimited; a non-zero cap must be within 1 KiB..1 GiB. Anything else falls back to
+ * the documented default (`0`) instead of failing every request on a bad setting.
+ */
+export function parseUpstreamResponseMaxBytes(value: string | null | undefined): number {
+  if (value === null || value === undefined) return 0;
   const trimmed = value.trim();
-  if (trimmed.length === 0) return null;
-  if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10) * 1000;
-  const date = Date.parse(trimmed);
-  if (!Number.isFinite(date)) return null;
-  return Math.max(0, date - now);
+  if (!/^\d+$/.test(trimmed)) return 0;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed)) return 0;
+  if (parsed === 0) return 0;
+  if (parsed < MIN_UPSTREAM_RESPONSE_BYTES || parsed > MAX_UPSTREAM_RESPONSE_BYTES) return 0;
+  return parsed;
 }
 
 function isTimeoutReason(reason: string | null): boolean {
@@ -227,6 +275,8 @@ async function readResponseText(response: Response): Promise<string> {
 interface AttemptOptions {
   requestId: string;
   attempt: number;
+  /** Upstream path, including the client's raw query string (A-08). */
+  path: string;
   /** Total deadline for the whole upstream exchange (headers + body). */
   timeoutMs: number;
   cooldownMs: number;
@@ -252,7 +302,7 @@ async function runAttempt(
     upstream = await upstreamFetch({
       baseUrl: provider.baseUrl,
       apiKey: provider.apiKey,
-      path: route.upstreamPath,
+      path: options.path,
       method: 'POST',
       ...(options.rawBody !== null ? { rawBody: options.rawBody } : { body: options.body }),
       headers: options.headers,
@@ -302,7 +352,7 @@ async function runAttempt(
             status: 502,
             code: 'upstream_redirect',
           })
-        : upstreamErrorFrom(upstream.status, text, provider.name);
+        : upstreamErrorFrom(upstream.status, text, provider.name, [provider.apiKey]);
     ctx.repo.insertAttempt(
       newAttempt({
         requestId: options.requestId,
@@ -333,10 +383,18 @@ async function runAttempt(
     }
 
     if (isRetryableStatus(upstream.status)) {
-      // FEAT-01: an upstream Retry-After is authoritative when longer than the
-      // configured cooldown, so the provider is not retried before it recovers.
-      const retryAfter = retryAfterMs(upstream.headers.get('retry-after'));
-      const cooldownMs = retryAfter === null ? options.cooldownMs : Math.max(options.cooldownMs, retryAfter);
+      // FEAT-01/A-01: an upstream Retry-After is authoritative when longer than the
+      // configured cooldown, but it is clamped so a hostile value cannot pin the
+      // provider in cooldown forever.
+      const parsedRetryAfter = parseRetryAfter(upstream.headers.get('retry-after'));
+      if (parsedRetryAfter?.capped === true) {
+        ctx.logger.debug(
+          { providerId: provider.id, retryAfter: parsedRetryAfter.raw, cappedMs: parsedRetryAfter.ms },
+          'upstream Retry-After clamped',
+        );
+      }
+      const cooldownMs =
+        parsedRetryAfter === null ? options.cooldownMs : Math.max(options.cooldownMs, parsedRetryAfter.ms);
       ctx.repo.recordProviderFailure(provider.id, upstream.status, mapped.message, cooldownMs);
       emitProvider(ctx, {
         providerId: provider.id,
@@ -397,7 +455,11 @@ async function runAttempt(
     const apiError =
       error instanceof ApiError
         ? error
-        : new ApiError('connection_error', error instanceof Error ? error.message : String(error));
+        : new ApiError(
+            'connection_error',
+            // Defence in depth (A-05/A-10): a runtime message must never carry the key.
+            scrubSecrets(error instanceof Error ? error.message : String(error), [provider.apiKey]),
+          );
     ctx.repo.insertAttempt(
       newAttempt({
         requestId: options.requestId,
@@ -457,33 +519,58 @@ export function stripXOpencode(value: unknown): unknown {
   return changed ? out : value;
 }
 
-/** Removes provider-internal `x_opencode` keys, keeping all other bytes when possible. */
-export function stripTopLevelXOpencode(buffer: Buffer): Buffer {
-  const text = buffer.toString('utf8');
-  if (!text.includes('x_opencode')) return buffer;
+/**
+ * A-06: string form of `stripTopLevelXOpencode`. The caller decodes the body once and
+ * reuses the returned text for the usage parse instead of decoding it twice.
+ */
+export function stripXOpencodeText(text: string): { text: string; changed: boolean } {
+  if (!text.includes('x_opencode')) return { text, changed: false };
   try {
     const parsed = JSON.parse(text) as unknown;
     const stripped = stripXOpencode(parsed);
-    if (stripped !== parsed) return Buffer.from(JSON.stringify(stripped), 'utf8');
+    if (stripped !== parsed) return { text: JSON.stringify(stripped), changed: true };
   } catch {
     /* not JSON, forward untouched */
   }
-  return buffer;
+  return { text, changed: false };
 }
 
-/** Rewrites a single SSE frame only when it carries a provider `x_opencode` key. */
+/** Removes provider-internal `x_opencode` keys, keeping all other bytes when possible. */
+export function stripTopLevelXOpencode(buffer: Buffer): Buffer {
+  const result = stripXOpencodeText(buffer.toString('utf8'));
+  return result.changed ? Buffer.from(result.text, 'utf8') : buffer;
+}
+
+/**
+ * A-07: rewrites a single SSE frame only when it carries a provider `x_opencode` key.
+ * Every `data:` line of the frame is joined (SSE semantics) before parsing, and a
+ * change is re-emitted as one canonical `data:` line; an untouched frame is returned
+ * byte-identical so invalid UTF-8 / BOMs are never re-encoded.
+ */
 export function rewriteSseFrame(frame: string): string {
   if (!frame.includes('x_opencode')) return frame;
   const lines = frame.split('\n');
-  const index = lines.findIndex((line) => line.startsWith('data:'));
-  if (index === -1) return frame;
-  const payload = lines[index]!.slice(5).replace(/^ /, '');
+  const dataIndexes: number[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.endsWith('\r') ? lines[index]!.slice(0, -1) : lines[index]!;
+    if (line.startsWith('data:')) dataIndexes.push(index);
+  }
+  if (dataIndexes.length === 0) return frame;
+  const payload = dataIndexes
+    .map((index) => {
+      const line = lines[index]!;
+      const body = (line.endsWith('\r') ? line.slice(0, -1) : line).slice(5).replace(/^ /, '');
+      return body;
+    })
+    .join('\n');
   if (!payload.startsWith('{')) return frame;
   try {
     const parsed = JSON.parse(payload) as unknown;
     const stripped = stripXOpencode(parsed);
     if (stripped === parsed) return frame;
-    lines[index] = `data: ${JSON.stringify(stripped)}`;
+    lines[dataIndexes[0]!] = `data: ${JSON.stringify(stripped)}`;
+    // Drop the remaining data lines; a single canonical line stands for the frame.
+    for (let index = dataIndexes.length - 1; index >= 1; index -= 1) lines.splice(dataIndexes[index]!, 1);
     return lines.join('\n');
   } catch {
     return frame;
@@ -509,13 +596,37 @@ function writeFrame(reply: FastifyReply, frame: Buffer, delimiter: Buffer): bool
   }
 }
 
-/** Returns the byte range of the frame terminator, favouring CRLFCRLF when earlier. */
-function nextBoundary(buffer: Buffer): { index: number; length: number } | null {
-  const lf = buffer.indexOf('\n\n');
-  const crlf = buffer.indexOf('\r\n\r\n');
-  if (lf === -1 && crlf === -1) return null;
-  if (crlf !== -1 && (lf === -1 || crlf < lf)) return { index: crlf, length: 4 };
-  return { index: lf, length: 2 };
+/**
+ * A-07: returns the byte range of the earliest SSE frame terminator. All separators
+ * Node streams may emit are recognized (`\r\n\r\n`, `\n\n`, `\r\n\n`, `\n\r\n`, `\r\r`),
+ * so a provider using a mixed line ending no longer stalls until the idle timeout.
+ */
+export function nextBoundary(buffer: Buffer): { index: number; length: number } | null {
+  let index = 0;
+  while (index < buffer.length) {
+    // Jump between candidate line-ending bytes so large frames are not scanned byte
+    // by byte in JS (the buffers can be up to the SSE frame cap).
+    const lf = buffer.indexOf(0x0a, index);
+    const cr = buffer.indexOf(0x0d, index);
+    if (lf === -1 && cr === -1) return null;
+    index = cr === -1 ? lf : lf === -1 ? cr : Math.min(lf, cr);
+    const byte = buffer[index]!;
+    const second = buffer[index + 1];
+    if (byte === 0x0a) {
+      // \n\n / \n\r\n
+      if (second === 0x0a) return { index, length: 2 };
+      if (second === 0x0d && buffer[index + 2] === 0x0a) return { index, length: 3 };
+    } else {
+      // \r\r / \r\n\r\n / \r\n\n
+      if (second === 0x0d) return { index, length: 2 };
+      if (second === 0x0a) {
+        if (buffer[index + 2] === 0x0d && buffer[index + 3] === 0x0a) return { index, length: 4 };
+        if (buffer[index + 2] === 0x0a) return { index, length: 3 };
+      }
+    }
+    index += 1;
+  }
+  return null;
 }
 
 /**
@@ -799,10 +910,22 @@ async function jsonSurface(
   upstream: UpstreamResponse,
   attempts: number,
   ttfbMs: number,
+  maxBytes: number,
 ): Promise<SurfaceOutcome> {
   let buffer: Buffer;
   try {
-    buffer = stripTopLevelXOpencode(Buffer.from(await upstream.response.arrayBuffer()));
+    // A-06: refuse an upstream that already declares an oversized body before it is
+    // buffered at all; the cap is opt-in (`0` = unlimited).
+    const declared = Number(upstream.headers.get('content-length'));
+    if (maxBytes > 0 && Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await upstream.response.body?.cancel();
+      } catch {
+        /* body already gone */
+      }
+      return tooLargeOutcome(ttfbMs, maxBytes);
+    }
+    buffer = Buffer.from(await upstream.response.arrayBuffer());
   } catch (error) {
     // Nothing has been written to the client yet, so the caller can still return
     // an error response; a timeout must not surface as the upstream's 2xx status.
@@ -820,18 +943,25 @@ async function jsonSurface(
   } finally {
     disposeUpstream(upstream);
   }
-  const usage = mergeUsage(emptyUsage(), extractUsageFromJson(parseJson(buffer.toString('utf8'))));
+  // Decode the buffered body exactly once and reuse the text for the x_opencode strip
+  // and the usage parse (A-06); the original bytes are kept for byte-faithful output.
+  const decoded = buffer.toString('utf8');
+  const stripped = stripXOpencodeText(decoded);
+  const bodyText = stripped.text;
+  const body = stripped.changed ? Buffer.from(bodyText, 'utf8') : buffer;
+  if (maxBytes > 0 && body.byteLength > maxBytes) return tooLargeOutcome(ttfbMs, maxBytes);
+  const usage = mergeUsage(emptyUsage(), extractUsageFromJson(parseJson(bodyText)));
   // GW-09: forward the upstream retry/rate-limit/request-id headers; the router and
   // the rewritten body (content-type/length) always win.
   const headers = forwardedResponseHeaders(upstream.headers, {
     'content-type': upstream.headers.get('content-type') ?? 'application/json',
-    'content-length': String(buffer.byteLength),
+    'content-length': String(body.byteLength),
     ...routerHeaders(provider, requestId, attempts),
   });
   try {
     reply.hijack();
     reply.raw.writeHead(upstream.status, headers);
-    reply.raw.end(buffer);
+    reply.raw.end(body);
   } catch (error) {
     return {
       status: upstream.status,
@@ -856,13 +986,18 @@ async function jsonSurface(
   };
 }
 
-/**
- * `normalizeBody` returned a shallow copy; the raw bytes can only be reused when
- * no logical change happened. The JSON round-trip is the documented comparison
- * (FIX-09) and only decides *which* representation is sent, never rewrites it.
- */
-function hasLogicalChange(original: Json, normalized: Json): boolean {
-  return JSON.stringify(normalized) !== JSON.stringify(original);
+/** A-06: failure outcome for an upstream body that exceeds the configured cap. */
+function tooLargeOutcome(ttfbMs: number | null, maxBytes: number): SurfaceOutcome {
+  return {
+    status: 502,
+    ok: false,
+    aborted: false,
+    timedOut: false,
+    ttfbMs,
+    usage: emptyUsage(),
+    errorCode: 'upstream_response_too_large',
+    errorMessage: `Upstream response exceeds the configured upstream_response_max_bytes limit (${maxBytes} bytes).`,
+  };
 }
 
 /* -------------------------------------------------------------------- handler */
@@ -880,8 +1015,6 @@ async function handleProxyRequest(
   const clientIp = request.ip ?? null;
   const userAgentHeader = request.headers['user-agent'];
   const clientUserAgent = typeof userAgentHeader === 'string' ? userAgentHeader : null;
-
-  incActiveRequests();
 
   const key: ApiKeyRow | null = state.key;
   let modelId: string | null = null;
@@ -937,8 +1070,12 @@ async function handleProxyRequest(
     const normalized = normalizeBody(surface, body, model, { countTokens: route.countTokens === true });
     const normalizedBody = normalized.body;
     const rawBody = state.rawBody;
-    // Forward the client bytes verbatim whenever normalization changed nothing.
-    const upstreamBody = rawBody !== null && !hasLogicalChange(body, normalizedBody) ? null : normalizedBody;
+    // Forward the client bytes verbatim when normalization changed nothing; the
+    // explicit flag replaces the old double JSON.stringify comparison (A-04).
+    const upstreamBody = rawBody !== null && !normalized.changed ? null : normalizedBody;
+    // A-08: provider-specific query flags (`?beta=true`, `?version=…`) must survive.
+    const queryIndex = request.url.indexOf('?');
+    const upstreamPath = `${route.upstreamPath}${queryIndex === -1 ? '' : request.url.slice(queryIndex)}`;
 
     const cooldownMs = Math.max(0, ctx.repo.getInt('provider_cooldown_ms', 60_000));
     const maxRetries = Math.max(1, ctx.repo.getInt('max_retries', 3));
@@ -950,6 +1087,10 @@ async function handleProxyRequest(
       ctx.repo.getInt('stream_idle_timeout_ms', DEFAULT_STREAM_IDLE_MS),
     );
     const upstreamUserAgent = ctx.repo.getSetting('upstream_user_agent') ?? 'opencode-router/1.0';
+    // A-06: opt-in ceiling for buffered (non-streaming) upstream response bodies.
+    const upstreamResponseMaxBytes = parseUpstreamResponseMaxBytes(
+      ctx.repo.getSetting('upstream_response_max_bytes'),
+    );
     const strategy = parseRotationStrategy(ctx.repo.getSetting('rotation_strategy'));
     const requestHeaders = forwardHeaders(request.headers, { acceptJson: !stream || route.countTokens === true });
 
@@ -985,6 +1126,7 @@ async function handleProxyRequest(
       const attempt = await runAttempt(ctx, fresh, route, {
         requestId,
         attempt: attemptNo,
+        path: upstreamPath,
         timeoutMs,
         cooldownMs,
         userAgent: upstreamUserAgent,
@@ -1022,7 +1164,16 @@ async function handleProxyRequest(
               guard,
               idleMs: streamIdleMs,
             })
-          : await jsonSurface(reply, surface, requestId, fresh, attempt.response, attempts, attempt.latencyMs);
+          : await jsonSurface(
+              reply,
+              surface,
+              requestId,
+              fresh,
+              attempt.response,
+              attempts,
+              attempt.latencyMs,
+              upstreamResponseMaxBytes,
+            );
         usage = outcome.usage;
         ttfbMs = outcome.ttfbMs;
         logStatus = outcome.status;
@@ -1068,6 +1219,9 @@ async function handleProxyRequest(
         throw fatalError;
       } else if (attempts > 0 && everyFailureRateLimited && lastStatus === 429) {
         // FEAT-06: hand SDK clients a concrete backoff instead of a hot retry loop.
+        // A-02: real attempts happened, so the log row and router headers are
+        // attributed to the last provider that answered.
+        provider = lastAttemptProvider;
         const cooldownUntil = smallestCooldownUntil(ctx.repo.listProviders());
         const retryAfter = retryAfterSeconds(cooldownUntil);
         reply.header('retry-after', String(retryAfter));
@@ -1086,6 +1240,9 @@ async function handleProxyRequest(
           code: 'upstream_timeout',
         });
       } else {
+        // A-02: attribute the aggregated failure to the last attempted provider
+        // (null when nothing was attempted, e.g. every candidate cooling down).
+        provider = lastAttemptProvider;
         // A 3xx from upstream is never replayed to the client as a redirect
         // (FIX-08), so only real error statuses are forwarded.
         const status = lastStatus !== null && lastStatus >= 400 ? lastStatus : (lastError?.status ?? 502);
@@ -1127,7 +1284,6 @@ async function handleProxyRequest(
     }
   } finally {
     guard?.dispose();
-    decActiveRequests();
     state.logged = true;
     recordRequestLog(ctx, {
       requestId,

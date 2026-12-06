@@ -58,6 +58,7 @@ function TopbarBase({ onOpenMobile }: { onOpenMobile: () => void }): ReactNode {
           mode={realtime.mode}
           activeRequests={realtime.stats?.activeRequests ?? bootstrap?.activeRequests ?? 0}
           requestsLast60s={realtime.stats?.requestsLast60s}
+          stats={realtime.stats}
           className="hidden md:flex"
         />
 
