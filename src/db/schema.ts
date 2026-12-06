@@ -1,0 +1,130 @@
+/**
+ * SQLite schema. Executed idempotently on boot.
+ */
+export const SCHEMA_SQL = `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS providers (
+  id              TEXT PRIMARY KEY,
+  name            TEXT NOT NULL,
+  base_url        TEXT NOT NULL,
+  api_key         TEXT NOT NULL,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  priority        INTEGER NOT NULL DEFAULT 100,
+  status          TEXT NOT NULL DEFAULT 'unknown',
+  cooldown_until  INTEGER,
+  last_error      TEXT,
+  last_checked_at INTEGER,
+  last_latency_ms INTEGER,
+  success_count   INTEGER NOT NULL DEFAULT 0,
+  failure_count   INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS models (
+  id                TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  provider_id       TEXT,
+  context_length    INTEGER,
+  max_output_tokens INTEGER,
+  capabilities      TEXT NOT NULL DEFAULT '{"tools":true,"input":["text"],"output":["text"],"temperature":true}',
+  reasoning         TEXT NOT NULL DEFAULT '{"supported":false,"efforts":[],"defaultEffort":null}',
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  source            TEXT NOT NULL DEFAULT 'manual',
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  key_hash      TEXT NOT NULL UNIQUE,
+  key_prefix    TEXT NOT NULL,
+  key_suffix    TEXT NOT NULL,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  request_count INTEGER NOT NULL DEFAULT 0,
+  last_used_at  INTEGER,
+  created_at    INTEGER NOT NULL,
+  revoked_at    INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS request_logs (
+  id              TEXT PRIMARY KEY,
+  ts              INTEGER NOT NULL,
+  key_id          TEXT,
+  key_name        TEXT,
+  provider_id     TEXT,
+  provider_name   TEXT,
+  model           TEXT,
+  surface         TEXT NOT NULL,
+  stream          INTEGER NOT NULL DEFAULT 0,
+  status          INTEGER NOT NULL,
+  ok              INTEGER NOT NULL,
+  error_code      TEXT,
+  error_message   TEXT,
+  latency_ms      INTEGER,
+  ttfb_ms         INTEGER,
+  input_tokens    INTEGER NOT NULL DEFAULT 0,
+  output_tokens   INTEGER NOT NULL DEFAULT 0,
+  total_tokens    INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens   INTEGER NOT NULL DEFAULT 0,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  client_ip       TEXT,
+  user_agent      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_ts ON request_logs (ts DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_key ON request_logs (key_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs (model, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs (provider_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS request_attempts (
+  id            TEXT PRIMARY KEY,
+  request_id    TEXT NOT NULL,
+  ts            INTEGER NOT NULL,
+  provider_id   TEXT NOT NULL,
+  provider_name TEXT,
+  attempt       INTEGER NOT NULL,
+  status        INTEGER,
+  ok            INTEGER NOT NULL,
+  error_code    TEXT,
+  error_message TEXT,
+  latency_ms    INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_request ON request_attempts (request_id);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id           TEXT PRIMARY KEY,
+  created_at   INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  client_ip    TEXT,
+  user_agent   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id     TEXT PRIMARY KEY,
+  ts     INTEGER NOT NULL,
+  actor  TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT,
+  detail TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs (ts DESC);
+`;

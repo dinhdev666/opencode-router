@@ -1,0 +1,307 @@
+import type {
+  ActivityItem,
+  ApiKey,
+  AuditItem,
+  Bootstrap,
+  BulkAction,
+  LogDetailResponse,
+  LogListResponse,
+  LogQuery,
+  LoginResponse,
+  ModelInput,
+  ModelPatch,
+  ModelRow,
+  Provider,
+  ProviderInput,
+  SessionResponse,
+  SettingsResponse,
+  SettingsValues,
+  StatsResponse,
+  StatsWindow,
+  SyncResult,
+  TestResult,
+} from './types';
+
+export const ADMIN_BASE = '/admin/api';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+
+  constructor(message: string, status: number, code: string | null = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export type QueryValue = string | number | boolean | null | undefined;
+
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Registered by the auth layer: called whenever any request answers 401. */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+export function buildQuery(query?: Record<string, QueryValue>): string {
+  if (!query) return '';
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null || value === '') continue;
+    params.set(key, String(value));
+  }
+  const encoded = params.toString();
+  return encoded ? `?${encoded}` : '';
+}
+
+interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  body?: unknown;
+  query?: Record<string, QueryValue>;
+  signal?: AbortSignal;
+  /** Session/login probes opt out so an anonymous visitor is not redirected in a loop. */
+  redirectOn401?: boolean;
+}
+
+async function readBody(response: Response): Promise<unknown> {
+  const text = await response.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return text;
+  }
+}
+
+function errorFrom(payload: unknown, status: number): ApiError {
+  if (payload && typeof payload === 'object' && 'error' in payload) {
+    const raw = (payload as { error: unknown }).error;
+    if (raw && typeof raw === 'object') {
+      const rec = raw as { message?: unknown; code?: unknown };
+      const message = typeof rec.message === 'string' ? rec.message : `Request failed (${status})`;
+      const code = typeof rec.code === 'string' ? rec.code : null;
+      return new ApiError(message, status, code);
+    }
+    if (typeof raw === 'string') return new ApiError(raw, status, null);
+  }
+  if (typeof payload === 'string' && payload.length > 0) return new ApiError(payload, status, null);
+  return new ApiError(`Request failed with status ${status}`, status, null);
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { method = 'GET', body, query, signal, redirectOn401 = true } = options;
+  let response: Response;
+  try {
+    response = await fetch(`${ADMIN_BASE}${path}${buildQuery(query)}`, {
+      method,
+      credentials: 'include',
+      signal,
+      headers: body === undefined ? { accept: 'application/json' } : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+    throw new ApiError(
+      cause instanceof Error ? `Network error: ${cause.message}` : 'Network error reaching the gateway',
+      0,
+      'network_error',
+    );
+  }
+
+  if (response.status === 401 && redirectOn401) unauthorizedHandler?.();
+
+  const payload = await readBody(response);
+  if (!response.ok) throw errorFrom(payload, response.status);
+  return payload as T;
+}
+
+function absolute(path: string, query?: Record<string, QueryValue>): string {
+  return `${ADMIN_BASE}${path}${buildQuery(query)}`;
+}
+
+export const api = {
+  /* ---------------------------------------------------------------- auth */
+  login(password: string): Promise<LoginResponse> {
+    return request<LoginResponse>('/login', { method: 'POST', body: { password }, redirectOn401: false });
+  },
+  logout(): Promise<{ ok: true }> {
+    return request<{ ok: true }>('/logout', { method: 'POST', redirectOn401: false });
+  },
+  session(signal?: AbortSignal): Promise<SessionResponse> {
+    return request<SessionResponse>('/session', { signal, redirectOn401: false });
+  },
+
+  /* ------------------------------------------------------- bootstrap etc */
+  bootstrap(signal?: AbortSignal): Promise<Bootstrap> {
+    return request<Bootstrap>('/bootstrap', { signal });
+  },
+  stats(window: StatsWindow = '24h', signal?: AbortSignal): Promise<StatsResponse> {
+    return request<StatsResponse>('/stats', { query: { window }, signal });
+  },
+  activity(limit = 20, signal?: AbortSignal): Promise<{ items: ActivityItem[] }> {
+    return request<{ items: ActivityItem[] }>('/activity', { query: { limit }, signal });
+  },
+
+  /* ------------------------------------------------------------ providers */
+  providers: {
+    list(signal?: AbortSignal): Promise<{ providers: Provider[] }> {
+      return request<{ providers: Provider[] }>('/providers', { signal });
+    },
+    create(input: ProviderInput): Promise<{ provider: Provider }> {
+      return request<{ provider: Provider }>('/providers', { method: 'POST', body: input });
+    },
+    update(id: string, patch: Partial<ProviderInput>): Promise<{ provider: Provider }> {
+      return request<{ provider: Provider }>(`/providers/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: patch,
+      });
+    },
+    remove(id: string): Promise<{ ok: true }> {
+      return request<{ ok: true }>(`/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+    test(id: string): Promise<TestResult> {
+      return request<TestResult>(`/providers/${encodeURIComponent(id)}/test`, { method: 'POST' });
+    },
+    testDraft(baseUrl: string, apiKey: string): Promise<TestResult> {
+      return request<TestResult>('/providers/test', { method: 'POST', body: { baseUrl, apiKey } });
+    },
+    syncModels(id: string): Promise<SyncResult> {
+      return request<SyncResult>(`/providers/${encodeURIComponent(id)}/sync-models`, { method: 'POST' });
+    },
+  },
+
+  /* --------------------------------------------------------------- models */
+  models: {
+    list(signal?: AbortSignal): Promise<{
+      models: ModelRow[];
+      syncedAt: number | null;
+      syncProviderId: string | null;
+      providers: Array<{ id: string; name: string }>;
+    }> {
+      return request<{
+        models: ModelRow[];
+        syncedAt: number | null;
+        syncProviderId: string | null;
+        providers: Array<{ id: string; name: string }>;
+      }>('/models', { signal });
+    },
+    create(input: ModelInput): Promise<{ model: ModelRow }> {
+      return request<{ model: ModelRow }>('/models', { method: 'POST', body: input });
+    },
+    update(id: string, patch: ModelPatch): Promise<{ model: ModelRow }> {
+      return request<{ model: ModelRow }>(`/models/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch });
+    },
+    remove(id: string): Promise<{ ok: true }> {
+      return request<{ ok: true }>(`/models/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+    bulk(action: BulkAction, ids: string[]): Promise<{ updated: number }> {
+      return request<{ updated: number }>('/models/bulk', { method: 'POST', body: { action, ids } });
+    },
+    sync(providerId?: string): Promise<SyncResult> {
+      return request<SyncResult>('/models/sync', { method: 'POST', body: providerId ? { providerId } : {} });
+    },
+  },
+
+  /* ---------------------------------------------------------------- keys */
+  keys: {
+    list(signal?: AbortSignal): Promise<{ keys: ApiKey[] }> {
+      return request<{ keys: ApiKey[] }>('/keys', { signal });
+    },
+    create(name: string): Promise<{ key: ApiKey; plaintext: string }> {
+      return request<{ key: ApiKey; plaintext: string }>('/keys', { method: 'POST', body: { name } });
+    },
+    update(id: string, patch: { name?: string; enabled?: boolean }): Promise<{ key: ApiKey }> {
+      return request<{ key: ApiKey }>(`/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch });
+    },
+    revoke(id: string): Promise<{ key: ApiKey }> {
+      return request<{ key: ApiKey }>(`/keys/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
+    },
+    remove(id: string): Promise<{ ok: true }> {
+      return request<{ ok: true }>(`/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+  },
+
+  /* ---------------------------------------------------------------- logs */
+  logs: {
+    list(query: LogQuery, signal?: AbortSignal): Promise<LogListResponse> {
+      return request<LogListResponse>('/logs', { query: logQueryParams(query), signal });
+    },
+    get(id: string, signal?: AbortSignal): Promise<LogDetailResponse> {
+      return request<LogDetailResponse>(`/logs/${encodeURIComponent(id)}`, { signal });
+    },
+    clear(): Promise<{ ok: true; removed: number }> {
+      return request<{ ok: true; removed: number }>('/logs', { method: 'DELETE' });
+    },
+    prune(days: number): Promise<{ removed: number }> {
+      return request<{ removed: number }>('/logs/prune', { method: 'POST', body: { days } });
+    },
+    exportUrl(format: 'json' | 'csv', query: LogQuery = {}): string {
+      return absolute('/logs/export', { ...logQueryParams(query), format });
+    },
+    /** Triggers a browser download of the export file for the current filter. */
+    exportFile(format: 'json' | 'csv', query: LogQuery = {}): void {
+      const link = document.createElement('a');
+      link.href = api.logs.exportUrl(format, query);
+      link.rel = 'noopener';
+      link.download = '';
+      document.body.append(link);
+      link.click();
+      link.remove();
+    },
+  },
+
+  /* ------------------------------------------------------------ settings */
+  settings: {
+    get(signal?: AbortSignal): Promise<SettingsResponse> {
+      return request<SettingsResponse>('/settings', { signal });
+    },
+    patch(values: Partial<SettingsValues>): Promise<{ settings: SettingsValues }> {
+      return request<{ settings: SettingsValues }>('/settings', { method: 'PATCH', body: values });
+    },
+    password(currentPassword: string, newPassword: string): Promise<{ ok: true }> {
+      return request<{ ok: true }>('/settings/password', {
+        method: 'POST',
+        body: { currentPassword, newPassword },
+      });
+    },
+    revokeSessions(): Promise<{ ok: true; revoked: number }> {
+      return request<{ ok: true; revoked: number }>('/settings/sessions', { method: 'DELETE' });
+    },
+    rotateSecret(): Promise<{ ok: true; secret: string }> {
+      return request<{ ok: true; secret: string }>('/settings/rotate-secret', { method: 'POST' });
+    },
+    audit(limit = 100, signal?: AbortSignal): Promise<{ items: AuditItem[] }> {
+      return request<{ items: AuditItem[] }>('/audit', { query: { limit }, signal });
+    },
+  },
+};
+
+export type ApiClient = typeof api;
+
+export function extractErrorMessage(error: unknown, fallback = 'Something went wrong'): string {
+  if (error instanceof ApiError) return error.message;
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  return fallback;
+}
+
+export function eventStreamUrl(): string {
+  return `${ADMIN_BASE}/events`;
+}
+
+/** True when an error means "the API is reachable but the request was rejected" (4xx). */
+export function isAuthError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401;
+}
+
+/** Flattens the log filter into a query record, dropping empty values. */
+export function logQueryParams(query: LogQuery): Record<string, QueryValue> {
+  const params: Record<string, QueryValue> = {};
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null || value === '') continue;
+    params[key] = value as QueryValue;
+  }
+  return params;
+}

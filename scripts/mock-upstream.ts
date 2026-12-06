@@ -1,0 +1,575 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+
+/**
+ * Deterministic mock upstream that mirrors the reference provider's API surface:
+ * OpenAI Chat Completions, OpenAI Responses, Anthropic Messages (stream + non-stream),
+ * `/models`, `/messages/count_tokens`, tool calls, vision and reasoning usage.
+ *
+ * Test-only. It exists so gateway mechanics can be verified without burning the real
+ * provider's free quota. Quota/rate-limit behaviour is injectable via `/__control`.
+ *
+ * Env: MOCK_PORT (20196), MOCK_KEY (sk-dummy-123)
+ */
+
+const PORT = Number(process.env.MOCK_PORT ?? 20196);
+const KEY = process.env.MOCK_KEY ?? 'sk-dummy-123';
+const NAME = process.env.MOCK_NAME ?? 'mock';
+
+const MODELS = [
+  {
+    id: 'opencode/flint-40b-free',
+    name: 'Flint 40B Free',
+    created: 1792540800,
+    context_length: 262144,
+    max_output_tokens: 65536,
+    capabilities: { tools: true, input: ['text'], output: ['text'], temperature: true },
+    reasoning: { supported: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'medium' },
+  },
+  {
+    id: 'opencode/hy4-flash-free',
+    name: 'Hy4 flash Free',
+    created: 1794787200,
+    context_length: 1048576,
+    max_output_tokens: 65536,
+    capabilities: { tools: true, input: ['text', 'image'], output: ['text'], temperature: true },
+    reasoning: { supported: true, efforts: ['none', 'high'], default_effort: 'high' },
+  },
+  {
+    id: 'opencode/big-pickle',
+    name: 'Big Pickle',
+    created: 1760659200,
+    context_length: 200000,
+    max_output_tokens: 32000,
+    capabilities: { tools: true, input: ['text'], output: ['text'], temperature: true },
+    reasoning: { supported: false, efforts: [], default_effort: null },
+  },
+];
+
+interface Control {
+  failAfter: number | null;
+  alwaysStatus: number | null;
+  delayMs: number;
+  served: number;
+  total: number;
+}
+
+const control: Control = { failAfter: null, alwaysStatus: null, delayMs: 0, served: 0, total: 0 };
+const authFailures: string[] = [];
+
+function json(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sseStart(res: ServerResponse): void {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream',
+    'cache-control': 'no-cache',
+    connection: 'keep-alive',
+  });
+}
+
+function sse(res: ServerResponse, event: string | null, data: unknown): void {
+  const lines: string[] = [];
+  if (event) lines.push(`event: ${event}`);
+  lines.push(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}`);
+  res.write(`${lines.join('\n')}\n\n`);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => {
+      if (typeof part === 'object' && part !== null && (part as { type?: string }).type === 'text') {
+        return String((part as { text?: string }).text ?? '');
+      }
+      return '';
+    })
+    .join(' ');
+}
+
+function hasImage(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  return content.some((part) => {
+    if (typeof part !== 'object' || part === null) return false;
+    const type = (part as { type?: string }).type;
+    return type === 'image_url' || type === 'image' || type === 'input_image';
+  });
+}
+
+function wantsTool(body: Record<string, unknown>): boolean {
+  const tools = body.tools;
+  if (!Array.isArray(tools) || tools.length === 0) return false;
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const input = body.input;
+  const text = [
+    ...messages.map((message) => textOf((message as { content?: unknown }).content)),
+    typeof input === 'string' ? input : '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  // The mock only calls a tool when explicitly asked, so plain-chat tests stay plain.
+  return text.includes('call the tool') || text.includes('use the tool') || text.includes('weather');
+}
+
+function toolName(body: Record<string, unknown>): string {
+  const tools = body.tools as Array<Record<string, unknown>>;
+  const first = tools[0]!;
+  if (typeof first.name === 'string') return first.name;
+  const fn = first.function as { name?: string } | undefined;
+  return fn?.name ?? 'get_weather';
+}
+
+function replyFor(body: Record<string, unknown>, surface: 'chat' | 'responses' | 'messages'): string {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const last = messages[messages.length - 1] as { content?: unknown } | undefined;
+  const userText = last ? textOf(last.content) : typeof body.input === 'string' ? body.input : '';
+  const marker = /say the word:\s*(\w+)/i.exec(userText)?.[1];
+  if (marker) return marker;
+  if (hasImage(last?.content)) return 'image';
+  const count = /count from 1 to (\d+)/i.exec(userText)?.[1];
+  if (count) return Array.from({ length: Math.min(Number(count), 5) }, (_, index) => index + 1).join(', ');
+  if (userText.toLowerCase().includes('failover')) return `ok from ${NAME} (failover)`;
+  if (userText.toLowerCase().includes('ping')) return `pong from ${NAME}`;
+  if (surface === 'messages') return `mock messages reply from ${NAME}`;
+  if (surface === 'responses') return `mock responses reply from ${NAME}`;
+  return `mock chat reply from ${NAME}`;
+}
+
+function usageFor(text: string, reasoning: boolean): {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  reasoningTokens: number;
+} {
+  const promptTokens = 7 + (NAME === 'mock' ? 0 : 1);
+  const completionTokens = Math.max(1, Math.ceil(text.length / 4));
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens: promptTokens + completionTokens,
+    reasoningTokens: reasoning ? 12 : 0,
+  };
+}
+
+function reasoningRequested(body: Record<string, unknown>, surface: 'chat' | 'responses' | 'messages'): boolean {
+  if (surface === 'chat') return typeof body.reasoning_effort === 'string' && body.reasoning_effort !== 'none';
+  if (surface === 'responses') return Boolean((body.reasoning as { effort?: string } | undefined)?.effort);
+  return Boolean(body.thinking);
+}
+
+async function gate(res: ServerResponse): Promise<boolean> {
+  control.total += 1;
+  if (control.alwaysStatus !== null) {
+    json(res, control.alwaysStatus, {
+      error: { message: `mock forced status ${control.alwaysStatus}`, type: 'rate_limit_error', code: 'provider.free-limit' },
+    });
+    return false;
+  }
+  if (control.failAfter !== null && control.served >= control.failAfter) {
+    json(res, 429, {
+      error: { message: 'Free usage limit reached (mock).', type: 'rate_limit_error', code: 'provider.free-limit' },
+    });
+    return false;
+  }
+  control.served += 1;
+  if (control.delayMs > 0) await sleep(control.delayMs);
+  return true;
+}
+
+/* -------------------------------------------------------- chat completions */
+
+async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+  if (!(await gate(res))) return;
+  const model = String(body.model ?? 'mock-model');
+  const stream = body.stream === true;
+  const reasoning = reasoningRequested(body, 'chat');
+  const useTool = wantsTool(body);
+
+  if (useTool) {
+    const name = toolName(body);
+    const args = '{"city":"Hanoi"}';
+    const call = { id: 'call_mock_1', type: 'function', function: { name, arguments: args } };
+    if (stream) {
+      sseStart(res);
+      sse(res, null, {
+        id: 'chatcmpl-mock',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model,
+        choices: [{ index: 0, delta: { role: 'assistant', content: null }, finish_reason: null }],
+      });
+      sse(res, null, {
+        id: 'chatcmpl-mock',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model,
+        choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...call }] }, finish_reason: null }],
+      });
+      sse(res, null, {
+        id: 'chatcmpl-mock',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model,
+        choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+      });
+      sse(res, null, {
+        id: 'chatcmpl-mock',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model,
+        choices: [],
+        usage: { prompt_tokens: 9, completion_tokens: 8, total_tokens: 17 },
+      });
+      sse(res, null, '[DONE]');
+      res.end();
+      return;
+    }
+    json(res, 200, {
+      id: 'chatcmpl-mock',
+      object: 'chat.completion',
+      created: Date.now(),
+      model,
+      choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [call] }, finish_reason: 'tool_calls' }],
+      usage: { prompt_tokens: 9, completion_tokens: 8, total_tokens: 17 },
+    });
+    return;
+  }
+
+  const reply = replyFor(body, 'chat');
+  const usage = usageFor(reply, reasoning);
+
+  if (stream) {
+    sseStart(res);
+    sse(res, null, {
+      id: 'chatcmpl-mock',
+      object: 'chat.completion.chunk',
+      created: Date.now(),
+      model,
+      choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
+    });
+    if (reasoning) {
+      sse(res, null, {
+        id: 'chatcmpl-mock',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model,
+        choices: [{ index: 0, delta: { reasoning_content: 'thinking about it' }, finish_reason: null }],
+      });
+    }
+    for (const word of reply.split(' ')) {
+      sse(res, null, {
+        id: 'chatcmpl-mock',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model,
+        choices: [{ index: 0, delta: { content: `${word} ` }, finish_reason: null }],
+      });
+    }
+    sse(res, null, {
+      id: 'chatcmpl-mock',
+      object: 'chat.completion.chunk',
+      created: Date.now(),
+      model,
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    });
+    sse(res, null, {
+      id: 'chatcmpl-mock',
+      object: 'chat.completion.chunk',
+      created: Date.now(),
+      model,
+      choices: [],
+      usage: {
+        prompt_tokens: usage.promptTokens,
+        completion_tokens: usage.completionTokens,
+        total_tokens: usage.totalTokens,
+        completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
+        prompt_tokens_details: { cached_tokens: 3 },
+      },
+    });
+    sse(res, null, '[DONE]');
+    res.end();
+    return;
+  }
+
+  json(res, 200, {
+    id: 'chatcmpl-mock',
+    object: 'chat.completion',
+    created: Date.now(),
+    model,
+    choices: [
+      {
+        index: 0,
+        message: { role: 'assistant', content: reply, reasoning_content: reasoning ? 'thought briefly' : undefined },
+        finish_reason: 'stop',
+      },
+    ],
+    usage: {
+      prompt_tokens: usage.promptTokens,
+      completion_tokens: usage.completionTokens,
+      total_tokens: usage.totalTokens,
+      completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
+      prompt_tokens_details: { cached_tokens: 3 },
+    },
+    x_opencode: { session_id: 'ses_mock_should_be_stripped' },
+  });
+}
+
+/* --------------------------------------------------------------- responses */
+
+async function handleResponses(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+  if (!(await gate(res))) return;
+  const model = String(body.model ?? 'mock-model');
+  const stream = body.stream === true;
+  const reasoning = reasoningRequested(body, 'responses');
+  const useTool = wantsTool(body);
+  const id = 'resp_mock_1';
+
+  if (useTool) {
+    const name = toolName(body);
+    const output = [
+      { type: 'function_call', id: 'fc_mock_1', call_id: 'call_mock_1', name, arguments: '{"city":"Hanoi"}', status: 'completed' },
+    ];
+    const payload = {
+      id,
+      object: 'response',
+      created_at: Date.now(),
+      status: 'completed',
+      model,
+      output,
+      output_text: '',
+      usage: { input_tokens: 9, output_tokens: 8, total_tokens: 17 },
+      x_opencode: { session_id: 'ses_mock_should_be_stripped' },
+    };
+    if (stream) {
+      sseStart(res);
+      sse(res, 'response.created', { type: 'response.created', sequence_number: 0, response: { ...payload, status: 'in_progress', output: [], usage: null } });
+      sse(res, 'response.completed', { type: 'response.completed', sequence_number: 1, response: payload });
+      res.end();
+      return;
+    }
+    json(res, 200, payload);
+    return;
+  }
+
+  const reply = replyFor(body, 'responses');
+  const usage = usageFor(reply, reasoning);
+  const payload = {
+    id,
+    object: 'response',
+    created_at: Date.now(),
+    status: 'completed',
+    model,
+    output: [
+      {
+        id: 'msg_mock_1',
+        type: 'message',
+        status: 'completed',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: reply, annotations: [] }],
+      },
+    ],
+    output_text: reply,
+    reasoning: reasoning ? { effort: (body.reasoning as { effort?: string })?.effort ?? null, summary: 'brief' } : { effort: null, summary: null },
+    usage: {
+      input_tokens: usage.promptTokens,
+      output_tokens: usage.completionTokens,
+      total_tokens: usage.totalTokens,
+      input_tokens_details: { cached_tokens: 2 },
+      output_tokens_details: { reasoning_tokens: usage.reasoningTokens },
+    },
+    x_opencode: { session_id: 'ses_mock_should_be_stripped' },
+  };
+
+  if (stream) {
+    sseStart(res);
+    sse(res, 'response.created', { type: 'response.created', sequence_number: 0, response: { ...payload, status: 'in_progress', output: [], usage: null } });
+    sse(res, 'response.output_item.added', {
+      type: 'response.output_item.added',
+      sequence_number: 1,
+      output_index: 0,
+      item: payload.output[0],
+    });
+    sse(res, 'response.output_text.delta', { type: 'response.output_text.delta', sequence_number: 2, item_id: 'msg_mock_1', output_index: 0, content_index: 0, delta: reply });
+    sse(res, 'response.output_text.done', { type: 'response.output_text.done', sequence_number: 3, item_id: 'msg_mock_1', output_index: 0, content_index: 0, text: reply });
+    sse(res, 'response.completed', { type: 'response.completed', sequence_number: 4, response: payload });
+    res.end();
+    return;
+  }
+
+  json(res, 200, payload);
+}
+
+/* ---------------------------------------------------------------- messages */
+
+async function handleMessages(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+  if (!(await gate(res))) return;
+  const model = String(body.model ?? 'mock-model');
+  const stream = body.stream === true;
+  const reasoning = reasoningRequested(body, 'messages');
+  const useTool = wantsTool(body);
+  const id = 'msg_mock_1';
+
+  if (useTool) {
+    const name = toolName(body);
+    const content = [{ type: 'tool_use', id: 'toolu_mock_1', name, input: { city: 'Hanoi' } }];
+    const payload = {
+      id,
+      type: 'message',
+      role: 'assistant',
+      model,
+      content,
+      stop_reason: 'tool_use',
+      stop_sequence: null,
+      usage: { input_tokens: 9, output_tokens: 8, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      x_opencode: { session_id: 'ses_mock_should_be_stripped' },
+    };
+    if (stream) {
+      sseStart(res);
+      sse(res, 'message_start', { type: 'message_start', message: { ...payload, content: [], usage: { input_tokens: 9, output_tokens: 0 } } });
+      sse(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: content[0] });
+      sse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+      sse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 8 } });
+      sse(res, 'message_stop', { type: 'message_stop' });
+      res.end();
+      return;
+    }
+    json(res, 200, payload);
+    return;
+  }
+
+  const reply = replyFor(body, 'messages');
+  const usage = usageFor(reply, reasoning);
+  const content = [{ type: 'text', text: reply }];
+  const payload = {
+    id,
+    type: 'message',
+    role: 'assistant',
+    model,
+    content,
+    stop_reason: 'end_turn',
+    stop_sequence: null,
+    usage: {
+      input_tokens: usage.promptTokens,
+      output_tokens: usage.completionTokens,
+      cache_read_input_tokens: reasoning ? 5 : 0,
+      cache_creation_input_tokens: 0,
+    },
+    x_opencode: { session_id: 'ses_mock_should_be_stripped' },
+  };
+
+  if (stream) {
+    sseStart(res);
+    sse(res, 'message_start', {
+      type: 'message_start',
+      message: { ...payload, content: [], usage: { input_tokens: usage.promptTokens, output_tokens: 0, cache_read_input_tokens: 5, cache_creation_input_tokens: 0 } },
+    });
+    if (reasoning) {
+      sse(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } });
+      sse(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'thinking about it' } });
+      sse(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_mock' } });
+      sse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+      sse(res, 'content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } });
+      sse(res, 'content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: reply } });
+      sse(res, 'content_block_stop', { type: 'content_block_stop', index: 1 });
+    } else {
+      sse(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+      sse(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: reply } });
+      sse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+    }
+    sse(res, 'message_delta', {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn', stop_sequence: null },
+      usage: { output_tokens: usage.completionTokens },
+    });
+    sse(res, 'message_stop', { type: 'message_stop' });
+    res.end();
+    return;
+  }
+
+  json(res, 200, payload);
+}
+
+/* ----------------------------------------------------------------- routing */
+
+const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${PORT}`);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (path === '/__stats') {
+      json(res, 200, { name: NAME, served: control.served, total: control.total, failAfter: control.failAfter, alwaysStatus: control.alwaysStatus });
+      return;
+    }
+    if (path === '/__control') {
+      const body = JSON.parse((await readBody(req)) || '{}') as Partial<Control> & { reset?: boolean };
+      if (body.reset) {
+        control.served = 0;
+        control.total = 0;
+        control.failAfter = null;
+        control.alwaysStatus = null;
+        control.delayMs = 0;
+      }
+      if (body.failAfter !== undefined) control.failAfter = body.failAfter;
+      if (body.alwaysStatus !== undefined) control.alwaysStatus = body.alwaysStatus;
+      if (body.delayMs !== undefined) control.delayMs = body.delayMs;
+      json(res, 200, { ...control, authFailures: authFailures.slice(-5) });
+      return;
+    }
+
+    const authorized =
+      req.headers.authorization === `Bearer ${KEY}` || req.headers['x-api-key'] === KEY;
+    if (!authorized) {
+      authFailures.push(`missing/invalid key on ${path}`);
+      json(res, 401, { error: { message: 'Invalid API key (mock)', type: 'authentication_error', code: 'invalid_api_key' } });
+      return;
+    }
+
+    if (path === '/v1/models' || path === '/models') {
+      json(res, 200, {
+        object: 'list',
+        data: MODELS.map((model) => ({ ...model, object: 'model', owned_by: 'opencode', status: 'active', enabled: true })),
+      });
+      return;
+    }
+    if (path === '/v1/chat/completions') return await handleChat(req, res);
+    if (path === '/v1/responses') return await handleResponses(req, res);
+    if (path === '/v1/messages') return await handleMessages(req, res);
+    if (path === '/v1/messages/count_tokens') {
+      const body = JSON.parse((await readBody(req)) || '{}') as { messages?: unknown };
+      json(res, 200, { input_tokens: 5 + (Array.isArray(body.messages) ? body.messages.length : 0) });
+      return;
+    }
+    json(res, 404, { error: { message: `mock: unknown path ${path}` } });
+  } catch (error) {
+    json(res, 500, { error: { message: error instanceof Error ? error.message : String(error) } });
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`mock upstream "${NAME}" listening on http://127.0.0.1:${PORT}/v1`);
+});
+
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(signal, () => {
+    server.close(() => process.exit(0));
+  });
+}
