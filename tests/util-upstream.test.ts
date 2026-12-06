@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiError } from '../src/util/errors.js';
-import { joinUrl, upstreamFetch } from '../src/util/upstream.js';
+import { joinUrl, redactUrl, upstreamFetch } from '../src/util/upstream.js';
 
 interface TestServer {
   base: string;
@@ -112,7 +112,7 @@ describe('upstreamFetch bodies', () => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{}');
     });
-    const raw = '{\n  "model": "x", "big": 9007199254740993, "esc": "\\u00e9", "spaced" :  [1,  2]  }';
+    const raw = Buffer.from('{\n  "model": "x", "big": 9007199254740993, "esc": "\\u00e9", "spaced" :  [1,  2]  }');
 
     const response = await upstreamFetch({
       baseUrl: server.base,
@@ -126,7 +126,35 @@ describe('upstreamFetch bodies', () => {
     response.dispose();
 
     expect(received).toHaveLength(1);
-    expect(received[0]!.toString('utf8')).toBe(raw);
+    expect(received[0]!.equals(raw)).toBe(true);
+  });
+
+  it('keeps invalid UTF-8 bytes intact when forwarding a Buffer body (GW-08)', async () => {
+    const received: Buffer[] = [];
+    const server = await listen(async (req, res) => {
+      received.push(await bodyOf(req));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    // `\xff` is not valid UTF-8: a string round-trip would turn it into U+FFFD.
+    const raw = Buffer.concat([
+      Buffer.from('{"model":"m","messages":[{"role":"user","content":"'),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('"}]}'),
+    ]);
+
+    const response = await upstreamFetch({
+      baseUrl: server.base,
+      apiKey: 'sk-secret',
+      path: '/chat/completions',
+      rawBody: raw,
+      timeoutMs: 2_000,
+    });
+    await response.response.text();
+    response.dispose();
+
+    expect(received[0]!.equals(raw)).toBe(true);
+    expect(received[0]!.includes(0xef)).toBe(false); // no U+FFFD replacement bytes
   });
 
   it('sends structured bodies as JSON', async () => {
@@ -224,5 +252,129 @@ describe('upstreamFetch timeouts', () => {
     expect(error).toBeInstanceOf(ApiError);
     expect((error as ApiError).code).toBe('client_aborted');
     expect((error as ApiError).status).toBe(502);
+  });
+});
+describe('upstreamFetch request headers (GW-06/GW-07)', () => {
+  interface Captured {
+    base: string;
+    headers: () => IncomingMessage['headers'] | null;
+  }
+
+  const headerServers: Array<{ close(): Promise<void> }> = [];
+  afterEach(async () => {
+    for (const server of headerServers.splice(0)) await server.close();
+  });
+
+  async function capture(): Promise<Captured> {
+    let headers: IncomingMessage['headers'] | null = null;
+    const server = await listen((req, res) => {
+      headers = req.headers;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    headerServers.push(server);
+    return { base: server.base, headers: () => headers };
+  }
+
+  it('defaults accept to application/json for a non-streaming call', async () => {
+    const server = await capture();
+    const response = await upstreamFetch({ baseUrl: server.base, apiKey: 'k', path: '/chat/completions', body: {} });
+    await response.response.text();
+    response.dispose();
+    expect(server.headers()?.accept).toBe('application/json');
+  });
+
+  it('defaults accept to text/event-stream for a streaming call', async () => {
+    const server = await capture();
+    const response = await upstreamFetch({
+      baseUrl: server.base,
+      apiKey: 'k',
+      path: '/chat/completions',
+      body: { stream: true },
+      stream: true,
+    });
+    await response.response.text();
+    response.dispose();
+    expect(server.headers()?.accept).toBe('text/event-stream');
+  });
+
+  it('keeps a client-supplied accept header', async () => {
+    const server = await capture();
+    const response = await upstreamFetch({
+      baseUrl: server.base,
+      apiKey: 'k',
+      path: '/chat/completions',
+      body: {},
+      stream: true,
+      headers: { accept: 'application/x-custom' },
+    });
+    await response.response.text();
+    response.dispose();
+    expect(server.headers()?.accept).toBe('application/x-custom');
+  });
+
+  it('only defaults anthropic-version on the Anthropic surface', async () => {
+    const openai = await capture();
+    const first = await upstreamFetch({ baseUrl: openai.base, apiKey: 'k', path: '/chat/completions', body: {} });
+    await first.response.text();
+    first.dispose();
+    expect(openai.headers()?.['anthropic-version']).toBeUndefined();
+
+    const anthropic = await capture();
+    const second = await upstreamFetch({
+      baseUrl: anthropic.base,
+      apiKey: 'k',
+      path: '/messages',
+      body: {},
+      anthropic: true,
+    });
+    await second.response.text();
+    second.dispose();
+    expect(anthropic.headers()?.['anthropic-version']).toBe('2023-06-01');
+  });
+
+  it('lets a client-supplied anthropic-version win over the default', async () => {
+    const server = await capture();
+    const response = await upstreamFetch({
+      baseUrl: server.base,
+      apiKey: 'k',
+      path: '/messages',
+      body: {},
+      anthropic: true,
+      headers: { 'anthropic-version': '2025-01-01' },
+    });
+    await response.response.text();
+    response.dispose();
+    expect(server.headers()?.['anthropic-version']).toBe('2025-01-01');
+  });
+});
+
+describe('redactUrl (GW-12)', () => {
+  it('drops userinfo and query string', () => {
+    expect(redactUrl('https://user:pass@host.example/v1/chat/completions?key=secret')).toBe(
+      'https://host.example/v1/chat/completions',
+    );
+    expect(redactUrl('https://user@host.example/v1')).toBe('https://host.example/v1');
+    expect(redactUrl('https://host.example/v1?api_key=abc')).toBe('https://host.example/v1');
+  });
+
+  it('returns unparsable input unchanged', () => {
+    expect(redactUrl('not a url')).toBe('not a url');
+  });
+
+  it('never exposes credentials in the unreachable-provider error message', async () => {
+    // Port 1 on loopback is refused immediately, so the error composes promptly.
+    const error = await upstreamFetch({
+      baseUrl: 'http://user:pass@127.0.0.1:1/v1?token=secret',
+      apiKey: 'k',
+      path: '/chat/completions',
+      body: {},
+      timeoutMs: 1_000,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    const message = (error as ApiError).message;
+    expect(message).not.toContain('user:pass');
+    expect(message).not.toContain('secret');
+    expect(message).toContain('127.0.0.1:1');
   });
 });

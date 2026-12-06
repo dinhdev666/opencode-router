@@ -1,7 +1,32 @@
 import type { AppContext } from '../core/context.js';
+import type { ProviderEvent, RequestEndEvent, RequestStartEvent } from '../core/events.js';
 import type { ApiKeyRow, AttemptRow, ProviderRow, RequestLogRow, Surface, Usage } from '../types.js';
 import { uuid } from '../util/crypto.js';
 import { emptyUsage } from './usage.js';
+
+/**
+ * GW-14: dashboard SSE listeners run synchronously inside the request path, so a
+ * throwing listener must never take the reply (or the log row) down with it.
+ */
+function guardedEmit(ctx: AppContext, name: string, emit: () => void): void {
+  try {
+    emit();
+  } catch (error) {
+    ctx.logger.warn({ err: error, event: name }, 'gateway event listener threw');
+  }
+}
+
+export function emitRequestStart(ctx: AppContext, event: RequestStartEvent): void {
+  guardedEmit(ctx, 'request:start', () => ctx.events.emitRequestStart(event));
+}
+
+export function emitRequestEnd(ctx: AppContext, event: RequestEndEvent): void {
+  guardedEmit(ctx, 'request:end', () => ctx.events.emitRequestEnd(event));
+}
+
+export function emitProvider(ctx: AppContext, event: ProviderEvent): void {
+  guardedEmit(ctx, 'provider:update', () => ctx.events.emitProvider(event));
+}
 
 export function newAttempt(input: {
   requestId: string;
@@ -85,6 +110,6 @@ export function recordRequestLog(ctx: AppContext, input: RequestLogInput): Reque
   } catch (error) {
     ctx.logger.warn({ err: error, requestId: input.requestId }, 'failed to insert gateway request log');
   }
-  ctx.events.emitRequestEnd({ log });
+  emitRequestEnd(ctx, { log });
   return log;
 }
