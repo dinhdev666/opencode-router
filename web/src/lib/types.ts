@@ -189,12 +189,15 @@ export interface ProviderHealth {
 }
 
 export interface StatsHealth {
-  status: ProviderStatus | 'ok' | 'degraded';
+  /** `down` is emitted when no enabled provider exists; `degraded` when every enabled one is failing. */
+  status: StatsHealthStatus;
   activeRequests: number;
   providers: ProviderHealth[];
   modelsEnabled: number;
   keysActive: number;
 }
+
+export type StatsHealthStatus = ProviderStatus | 'ok' | 'degraded' | 'down';
 
 export interface StatsResponse {
   window: StatsWindow;
@@ -235,46 +238,76 @@ export interface Bootstrap {
   syncedAt: number | null;
   syncProviderId: string | null;
   activeRequests: number;
-  settings: SettingsValues;
+  settings: SettingsView;
 }
 
 export type SettingsValues = Record<string, string>;
+
+/**
+ * The settings map as the admin API serializes it: every stored key plus a boolean
+ * `passwordSet` flag (the password hash itself never leaves the server).
+ */
+export type SettingsView = SettingsValues & { passwordSet?: boolean };
+
+/** Drops the non-string flags (`passwordSet`) so the map can be edited as text. */
+export function settingsValues(view: SettingsView | null | undefined): SettingsValues {
+  const values: SettingsValues = {};
+  for (const [key, value] of Object.entries(view ?? {})) {
+    if (typeof value === 'string') values[key] = value;
+  }
+  return values;
+}
 
 export interface ServerCounts {
   providers?: number;
   models?: number;
   modelsEnabled?: number;
   keys?: number;
+  keysActive?: number;
   logs?: number;
   sessions?: number;
+  sessionsActive?: number;
   audit?: number;
   [key: string]: number | undefined;
 }
 
 export interface SettingsResponse {
-  settings: SettingsValues;
+  settings: SettingsView;
   sessions: SessionInfo[];
   dbPath: string;
   dataDir: string;
   version: string;
   uptimeMs: number;
+  startedAt?: number;
+  syncedAt?: number | null;
+  syncProviderId?: string | null;
   counts: ServerCounts;
 }
 
+export interface SettingsPatchResponse {
+  settings: SettingsView;
+  /** Keys the server applied. */
+  changed: string[];
+  /** Keys the server did not recognise or rejected; the UI must surface these. */
+  ignored: string[];
+}
+
+/** One row of `GET /admin/api/activity`: a request log row or a provider audit entry. */
 export interface ActivityItem {
   id: string;
+  type: 'request' | 'provider';
   ts: number;
-  kind?: string;
-  type?: string;
-  title?: string;
-  message?: string | null;
-  detail?: string | null;
-  status?: number | null;
-  ok?: boolean | null;
-  model?: string | null;
-  providerId?: string | null;
-  providerName?: string | null;
-  state?: string | null;
+  title: string;
+  status: number | null;
+  ok: boolean;
+  model: string | null;
+  providerName: string | null;
+  keyName: string | null;
+  latencyMs: number | null;
+  totalTokens: number;
+  errorCode: string | null;
+  errorMessage: string | null;
+  stream: boolean;
 }
 
 export interface LogQuery {
@@ -381,6 +414,7 @@ export const SETTINGS_KEYS = [
   'model_sync_interval_ms',
   'log_retention_days',
   'model_allow_unknown',
+  'upstream_user_agent',
 ] as const;
 
 export type SettingsKey = (typeof SETTINGS_KEYS)[number];

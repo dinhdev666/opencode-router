@@ -21,7 +21,7 @@ import { ConfirmDialog } from '../components/ui/Modal';
 import { Field, Select, Switch, TextInput } from '../components/ui/Input';
 import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
-import { useReadiness } from '../lib/readiness';
+import { useRealtimeState } from '../lib/readiness';
 import { api, extractErrorMessage } from '../lib/api';
 import { useDebounced, useDocumentTitle, useInterval, useResource } from '../lib/hooks';
 import { formatDateTime, formatDuration, formatNumber, formatRelative, formatTokens, surfaceLabel } from '../lib/format';
@@ -52,7 +52,7 @@ function withSince(query: LogQuery, range: RangeFilter): LogQuery {
 export function LogsPage(): ReactNode {
   useDocumentTitle('Logs · OpenCode Router');
   const toast = useToast();
-  const { realtime } = useReadiness();
+  const realtime = useRealtimeState();
 
   const [surface, setSurface] = useState<'all' | Surface>('all');
   const [okFilter, setOkFilter] = useState<OkFilter>('all');
@@ -60,6 +60,7 @@ export function LogsPage(): ReactNode {
   const [range, setRange] = useState<RangeFilter>('any');
   const [model, setModel] = useState('');
   const [providerId, setProviderId] = useState('');
+  const [keyId, setKeyId] = useState('');
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebounced(search, 280);
   const [page, setPage] = useState(1);
@@ -69,11 +70,17 @@ export function LogsPage(): ReactNode {
   const [clearOpen, setClearOpen] = useState(false);
   const [pruneDays, setPruneDays] = useState('30');
   const [clearing, setClearing] = useState(false);
+  const [exporting, setExporting] = useState<'json' | 'csv' | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [pendingNew, setPendingNew] = useState(0);
   const tailTimer = useRef<number | null>(null);
   const lastTailRefresh = useRef(0);
   const seenFeedKey = useRef('');
+
+  // Filter option sources: the log query takes ids, so the selects must offer the
+  // configured providers and keys rather than free text.
+  const providersResource = useResource((signal) => api.providers.list(signal), []);
+  const keysResource = useResource((signal) => api.keys.list(signal), []);
 
   const baseQuery = useMemo<LogQuery>(() => {
     const next: LogQuery = { limit: pageSize, offset: (page - 1) * pageSize };
@@ -83,9 +90,10 @@ export function LogsPage(): ReactNode {
     if (streamFilter !== 'all') next.stream = streamFilter === 'stream';
     if (model.trim()) next.model = model.trim();
     if (providerId) next.providerId = providerId;
+    if (keyId) next.keyId = keyId;
     if (debouncedSearch.trim()) next.search = debouncedSearch.trim();
     return next;
-  }, [page, pageSize, surface, okFilter, streamFilter, model, providerId, debouncedSearch]);
+  }, [page, pageSize, surface, okFilter, streamFilter, model, providerId, keyId, debouncedSearch]);
 
   const resource = useResource((signal) => api.logs.list(withSince(baseQuery, range), signal), [
     JSON.stringify(baseQuery),
@@ -103,11 +111,21 @@ export function LogsPage(): ReactNode {
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(page, pageCount);
   const refreshList = resource.refresh;
+  const providerOptions = providersResource.data?.providers ?? [];
+  const keyOptions = keysResource.data?.keys ?? [];
+  const providerLabel = providerOptions.find((provider) => provider.id === providerId);
+  const keyLabel = keyOptions.find((key) => key.id === keyId);
+
+  // The server accepts an integer 1..3650 for /logs/prune; validate the same bounds
+  // inline so the dialog cannot post a value that comes back as 400.
+  const pruneDaysValue = pruneDays.trim() === '' ? Number.NaN : Number(pruneDays);
+  const pruneValid = /^\d+$/.test(pruneDays.trim()) && pruneDaysValue >= 1 && pruneDaysValue <= 3650;
+  const pruneError = pruneValid ? null : 'Enter a whole number of days between 1 and 3650.';
 
   // Filters always start from the first page.
   useEffect(() => {
     setPage(1);
-  }, [surface, okFilter, streamFilter, range, model, providerId, debouncedSearch]);
+  }, [surface, okFilter, streamFilter, range, model, providerId, keyId, debouncedSearch]);
 
   // Never strand the operator on a page that no longer has rows.
   useEffect(() => {
@@ -172,7 +190,8 @@ export function LogsPage(): ReactNode {
     streamFilter !== 'all' ? streamFilter : null,
     range !== 'any' ? range : null,
     model.trim() ? `model=${model.trim()}` : null,
-    providerId ? `provider=${providerId}` : null,
+    providerId ? `provider=${providerLabel?.name ?? providerId}` : null,
+    keyId ? `key=${keyLabel?.name ?? keyId}` : null,
     debouncedSearch.trim() ? `search=${debouncedSearch.trim()}` : null,
   ].filter(Boolean) as string[];
 
@@ -183,6 +202,7 @@ export function LogsPage(): ReactNode {
     setRange('any');
     setModel('');
     setProviderId('');
+    setKeyId('');
     setSearch('');
     setPage(1);
   };
@@ -202,11 +222,11 @@ export function LogsPage(): ReactNode {
   };
 
   const prune = async (): Promise<void> => {
-    const days = Number(pruneDays);
-    if (!Number.isFinite(days) || days < 0) {
-      toast.error('Invalid retention', 'Enter a number of days to keep.');
+    if (!pruneValid) {
+      toast.error('Invalid retention', pruneError ?? 'Enter a whole number of days between 1 and 3650.');
       return;
     }
+    const days = pruneDaysValue;
     setClearing(true);
     try {
       const result = await api.logs.prune(days);
@@ -217,6 +237,22 @@ export function LogsPage(): ReactNode {
       toast.error('Prune failed', extractErrorMessage(cause));
     } finally {
       setClearing(false);
+    }
+  };
+
+  const runExport = async (format: 'json' | 'csv'): Promise<void> => {
+    setExporting(format);
+    try {
+      const result = await api.logs.exportFile(format, withSince(baseQuery, range));
+      if (result.truncated) {
+        toast.warning('Export truncated', 'The export is capped at 500 rows — narrow the filters to capture the rest.');
+      } else {
+        toast.success('Export ready', result.filename);
+      }
+    } catch (cause) {
+      toast.error('Export failed', extractErrorMessage(cause));
+    } finally {
+      setExporting(null);
     }
   };
 
@@ -341,20 +377,46 @@ export function LogsPage(): ReactNode {
             />
           </Field>
 
-          <Field label="Provider id" htmlFor="log-provider">
-            <TextInput
+          <Field label="Provider" htmlFor="log-provider">
+            <Select
               id="log-provider"
-              mono
-              placeholder="opencode-zen"
               value={providerId}
+              disabled={providersResource.loading && providerOptions.length === 0}
               onChange={(event) => {
                 setProviderId(event.target.value);
                 setPage(1);
               }}
-            />
+            >
+              <option value="">All providers</option>
+              {providerOptions.map((provider) => (
+                <option key={provider.id} value={provider.id}>
+                  {provider.name} ({provider.id})
+                </option>
+              ))}
+            </Select>
           </Field>
 
-          <Field label="Time range" htmlFor="log-range">
+          <Field label="API key" htmlFor="log-key">
+            <Select
+              id="log-key"
+              value={keyId}
+              disabled={keysResource.loading && keyOptions.length === 0}
+              onChange={(event) => {
+                setKeyId(event.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">All keys</option>
+              {keyOptions.map((key) => (
+                <option key={key.id} value={key.id}>
+                  {key.name}
+                  {key.revokedAt ? ' (revoked)' : ''}
+                </option>
+              ))}
+            </Select>
+          </Field>
+
+          <Field label="Time range">
             <SegmentedControl
               options={[
                 { value: 'any', label: 'Any' },
@@ -402,10 +464,29 @@ export function LogsPage(): ReactNode {
                 {formatNumber(pendingNew)} new
               </Button>
             ) : null}
-            <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" aria-hidden />} onClick={() => api.logs.exportFile('json', withSince(baseQuery, range))}>
+            {resource.refreshing ? (
+              <Pill tone="neutral">
+                <RefreshCw className="spin h-3 w-3" aria-hidden /> Refreshing…
+              </Pill>
+            ) : null}
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<Download className="h-3.5 w-3.5" aria-hidden />}
+              loading={exporting === 'json'}
+              disabled={exporting !== null}
+              onClick={() => void runExport('json')}
+            >
               JSON
             </Button>
-            <Button size="sm" variant="ghost" icon={<Download className="h-3.5 w-3.5" aria-hidden />} onClick={() => api.logs.exportFile('csv', withSince(baseQuery, range))}>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<Download className="h-3.5 w-3.5" aria-hidden />}
+              loading={exporting === 'csv'}
+              disabled={exporting !== null}
+              onClick={() => void runExport('csv')}
+            >
               CSV
             </Button>
             <Button size="sm" variant="danger" icon={<Trash2 className="h-3.5 w-3.5" aria-hidden />} onClick={() => setClearOpen(true)}>
@@ -435,7 +516,7 @@ export function LogsPage(): ReactNode {
           />
         ) : (
           <>
-            <div className="table-wrap">
+            <div className="table-wrap" aria-busy={resource.refreshing || undefined}>
               <table className="table">
                 <thead>
                   <tr>
@@ -546,16 +627,17 @@ export function LogsPage(): ReactNode {
             <p>
               This deletes every row in <code className="mono">request_logs</code>. Consider pruning older entries instead.
             </p>
-            <Field label="Prune entries older than (days)" htmlFor="prune-days">
+            <Field label="Prune entries older than (days)" htmlFor="prune-days" error={pruneError}>
               <div className="flex items-center gap-2">
                 <TextInput
                   id="prune-days"
                   value={pruneDays}
                   inputMode="numeric"
                   className="num !w-24"
+                  invalid={!pruneValid}
                   onChange={(event) => setPruneDays(event.target.value)}
                 />
-                <Button variant="secondary" size="sm" loading={clearing} onClick={() => void prune()}>
+                <Button variant="secondary" size="sm" loading={clearing} disabled={!pruneValid} onClick={() => void prune()}>
                   Prune instead
                 </Button>
               </div>

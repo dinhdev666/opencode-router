@@ -591,8 +591,15 @@
   transition: opacity 140ms ease;
 }
 tr:hover .row-actions,
+tr:focus-within .row-actions,
 .row-actions:focus-within {
   opacity: 1;
+}
+/* Touch devices have no hover state: keep row actions permanently visible. */
+@media (hover: none) {
+  .row-actions {
+    opacity: 1;
+  }
 }
 
 /* ---------------------------------------------------------------- overlays */

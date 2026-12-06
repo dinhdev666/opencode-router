@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, Check, ShieldCheck, Sparkles, TriangleAlert } from 'lucide-react';
 import { setupSteps, useReadiness, type SetupStep } from '../lib/readiness';
@@ -83,7 +83,7 @@ export function ReadinessChecklist({
 }
 
 /** Prominent "Setup needed" banner shown on every dashboard page until the gateway is ready. */
-export function SetupBanner({ onNavigate }: { onNavigate?: () => void }): ReactNode {
+function SetupBannerBase({ onNavigate }: { onNavigate?: () => void }): ReactNode {
   const { bootstrap, loading } = useReadiness();
   if (loading || !bootstrap || bootstrap.gatewayReady) return null;
 
@@ -123,6 +123,9 @@ export function SetupBanner({ onNavigate }: { onNavigate?: () => void }): ReactN
     </section>
   );
 }
+
+/** Renders on every page: memo so it only re-renders when readiness actually changes. */
+export const SetupBanner = memo(SetupBannerBase);
 
 /** Small ready-state counterpart used at the top of the Overview page. */
 export function ReadyBanner(): ReactNode {

@@ -23,25 +23,44 @@ function systemTheme(): Theme {
 }
 
 export function getTheme(): Theme {
-  return readStored() ?? 'dark';
+  return readStored() ?? systemTheme();
 }
 
 function emit(): void {
   for (const listener of listeners) listener();
 }
 
-/** Applies the theme to <html> (`.dark` class) and persists it. */
-export function applyTheme(theme: Theme): void {
+const THEME_COLOR: Record<Theme, string> = { dark: '#07070a', light: '#f4f4f5' };
+
+function syncMetaColor(theme: Theme): void {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (meta) meta.content = THEME_COLOR[theme];
+}
+
+/**
+ * Applies the theme to <html> (`.dark` class), keeps the `theme-color` meta in sync
+ * and optionally persists the choice. The OS-derived theme is applied but never
+ * stored: the dashboard keeps following the OS until the user picks a theme explicitly.
+ */
+function apply(theme: Theme, persist: boolean): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   root.classList.toggle('dark', theme === 'dark');
   root.dataset.theme = theme;
-  try {
-    localStorage.setItem(STORAGE_KEY, theme);
-  } catch {
-    /* storage unavailable (private mode) — theme still applies for this session */
+  syncMetaColor(theme);
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_KEY, theme);
+    } catch {
+      /* storage unavailable (private mode) — theme still applies for this session */
+    }
   }
   emit();
+}
+
+/** Applies an explicit user choice and remembers it. */
+export function applyTheme(theme: Theme): void {
+  apply(theme, true);
 }
 
 export function setTheme(theme: Theme): void {
@@ -56,17 +75,15 @@ export function toggleTheme(): Theme {
 
 /** Called once from main.tsx before React renders. */
 export function initTheme(): Theme {
-  const theme = readStored() ?? 'dark';
-  if (typeof document !== 'undefined') {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
-    document.documentElement.dataset.theme = theme;
-  }
-  if (!readStored() && typeof window !== 'undefined') {
-    // Follow the OS only until the user makes an explicit choice.
+  const stored = readStored();
+  const theme = stored ?? systemTheme();
+  // Only an explicit choice is persisted, so a later OS switch still wins while unset.
+  apply(theme, stored !== null);
+  if (stored === null && typeof window !== 'undefined') {
     try {
       window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
         if (readStored()) return;
-        applyTheme(systemTheme());
+        apply(systemTheme(), false);
       });
     } catch {
       /* ignore */

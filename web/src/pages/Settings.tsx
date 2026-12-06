@@ -27,20 +27,46 @@ import { ReadinessChecklist } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useReadiness, setupSteps } from '../lib/readiness';
 import { useAuth } from '../lib/auth';
-import { api, extractErrorMessage } from '../lib/api';
+import { api, extractErrorMessage, setUnauthorizedRedirectsSuspended } from '../lib/api';
 import { useDocumentTitle, useResource } from '../lib/hooks';
 import { formatDateTime, formatNumber, formatRelative, formatUptime } from '../lib/format';
-import type { SessionInfo, SettingsValues } from '../lib/types';
+import { settingsValues, type SessionInfo, type SettingsValues } from '../lib/types';
+
+/** Settings edited in seconds while the server stores milliseconds. */
+const SECOND_SETTINGS = new Set(['provider_cooldown_ms', 'request_timeout_ms', 'model_sync_interval_ms', 'stream_idle_timeout_ms']);
+
+interface NumericSpec {
+  min: number;
+  max: number;
+  hint: string;
+}
+
+/**
+ * Client-side mirror of the server's `INT_SETTINGS` bounds, expressed in the unit the
+ * field is edited in. Keeps `ignored[]`/400s from being the first feedback the operator gets.
+ */
+const NUMERIC_SPECS: Record<string, NumericSpec> = {
+  max_retries: { min: 1, max: 10, hint: 'Providers tried per request, including the first.' },
+  provider_cooldown_ms: { min: 0, max: 3600, hint: 'Seconds a failing provider is skipped (0–3600).' },
+  request_timeout_ms: { min: 1, max: 3600, hint: 'Seconds before an upstream call is aborted (1–3600).' },
+  model_sync_interval_ms: { min: 30, max: 86400, hint: 'Seconds between automatic catalog syncs (30–86400).' },
+  log_retention_days: { min: 1, max: 3650, hint: 'Days of request logs kept by the scheduler (1–3650).' },
+  audit_retention_days: { min: 1, max: 3650, hint: 'Days of audit entries kept, independently of log retention (1–3650).' },
+  stream_idle_timeout_ms: { min: 1, max: 3600, hint: 'Seconds of upstream silence before a streaming response is aborted (1–3600).' },
+};
 
 const DEFAULTS: SettingsValues = {
   rotation_strategy: 'round-robin',
   max_retries: '3',
-  provider_cooldown_ms: '60000',
-  request_timeout_ms: '600000',
+  provider_cooldown_ms: '60',
+  request_timeout_ms: '600',
   auto_sync_models: 'true',
-  model_sync_interval_ms: '300000',
+  model_sync_interval_ms: '300',
   log_retention_days: '30',
+  audit_retention_days: '90',
   model_allow_unknown: 'false',
+  upstream_user_agent: 'opencode-router/1.0',
+  stream_idle_timeout_ms: '120',
 };
 
 const ROTATION_STRATEGIES: ReadonlyArray<{ value: string; label: string }> = [
@@ -71,6 +97,49 @@ function secondsToMs(value: string): string {
   return Number.isFinite(numeric) ? String(Math.round(numeric * 1000)) : '';
 }
 
+/** Server units (ms) → the unit the field is edited in (seconds). */
+function toDisplaySettings(values: SettingsValues): SettingsValues {
+  const out: SettingsValues = {};
+  for (const [key, value] of Object.entries(values)) {
+    out[key] = SECOND_SETTINGS.has(key) ? msToSeconds(value) : value;
+  }
+  return out;
+}
+
+/** Edited units (seconds) → the unit the server stores (ms). */
+function toServerSettings(values: SettingsValues): SettingsValues {
+  const out: SettingsValues = {};
+  for (const [key, value] of Object.entries(values)) {
+    out[key] = SECOND_SETTINGS.has(key) ? secondsToMs(value) : value;
+  }
+  return out;
+}
+
+/** Empty drafts are rejected instead of coerced: `Number('') === 0` used to send 0 to the server. */
+function validateSettings(draft: SettingsValues): Record<string, string> {
+  const errors: Record<string, string> = {};
+  for (const [key, spec] of Object.entries(NUMERIC_SPECS)) {
+    const raw = (draft[key] ?? '').trim();
+    if (raw === '') {
+      errors[key] = 'A value is required.';
+      continue;
+    }
+    if (!/^\d+$/.test(raw)) {
+      errors[key] = 'Enter a whole number.';
+      continue;
+    }
+    const numeric = Number(raw);
+    if (numeric < spec.min || numeric > spec.max) {
+      errors[key] = `Enter a value between ${spec.min} and ${spec.max}.`;
+    }
+  }
+  const userAgent = (draft.upstream_user_agent ?? '').trim();
+  if (!userAgent) errors.upstream_user_agent = 'A value is required.';
+  else if (userAgent.length > 200) errors.upstream_user_agent = 'At most 200 characters.';
+  else if (/[\r\n]/.test(userAgent)) errors.upstream_user_agent = 'Must not contain line breaks.';
+  return errors;
+}
+
 export function SettingsPage(): ReactNode {
   useDocumentTitle('Settings · OpenCode Router');
   const toast = useToast();
@@ -97,8 +166,20 @@ export function SettingsPage(): ReactNode {
   const [revokingSession, setRevokingSession] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
 
-  const serverSettings = resource.data?.settings ?? null;
+  const settingsView = resource.data?.settings ?? null;
+  // Never leave 401 redirects suspended behind if this page unmounts mid-flow.
+  useEffect(() => () => setUnauthorizedRedirectsSuspended(false), []);
+
+  // The server returns milliseconds; the fields edit seconds. Convert on the way in
+  // and on the way out so a cleared field never becomes `0`.
+  const serverSettings = useMemo(
+    () => (settingsView ? toDisplaySettings(settingsValues(settingsView)) : null),
+    [settingsView],
+  );
   const settings = serverSettings ?? DEFAULTS;
+  const passwordSet = settingsView?.passwordSet === true;
+  const fieldErrors = useMemo(() => validateSettings(draft ?? settings), [draft, settings]);
+  const invalidKeys = useMemo(() => Object.keys(fieldErrors), [fieldErrors]);
 
   // Hydrate only while the draft is untouched: background refreshes (password
   // change, session revoke, secret rotation) must not discard unsaved edits.
@@ -128,16 +209,27 @@ export function SettingsPage(): ReactNode {
 
   const save = async (): Promise<void> => {
     if (!draft || dirtyKeys.length === 0) return;
+    if (invalidKeys.length > 0) {
+      toast.error('Check the highlighted values', `${invalidKeys.length} setting(s) are outside the accepted range.`);
+      return;
+    }
     const payload: SettingsValues = {};
-    for (const key of dirtyKeys) payload[key] = draft[key] ?? '';
+    for (const key of dirtyKeys) payload[key] = toServerSettings({ [key]: draft[key] ?? '' })[key] ?? '';
     setSaving(true);
     try {
       const result = await api.settings.patch(payload);
-      setDraft(result.settings);
-      setBaseline(result.settings);
+      const nextDisplay = toDisplaySettings(settingsValues(result.settings));
+      setDraft(nextDisplay);
+      setBaseline(nextDisplay);
       resource.setData((current) => (current ? { ...current, settings: result.settings } : current));
       refreshReadiness();
-      toast.success('Settings saved', `${dirtyKeys.length} value${dirtyKeys.length === 1 ? '' : 's'} updated.`);
+      if (result.ignored.length > 0) {
+        // The server validates and reports per key: never claim success for a value
+        // it dropped, otherwise the UI shows a state the router does not have.
+        toast.warning('Some settings were ignored', `Not applied: ${result.ignored.join(', ')}`);
+      } else {
+        toast.success('Settings saved', `${result.changed.length} value${result.changed.length === 1 ? '' : 's'} updated.`);
+      }
     } catch (cause) {
       toast.error('Save failed', extractErrorMessage(cause));
     } finally {
@@ -217,6 +309,10 @@ export function SettingsPage(): ReactNode {
   };
 
   const rotateSecret = async (): Promise<void> => {
+    // Rotating invalidates every dashboard session, this one included. Suspend the
+    // 401 redirect and the readiness polling before the call so the one-time secret
+    // stays on screen until it is acknowledged.
+    setUnauthorizedRedirectsSuspended(true);
     setRotating(true);
     try {
       const result = await api.settings.rotateSecret();
@@ -228,6 +324,7 @@ export function SettingsPage(): ReactNode {
       // the one-time secret is acknowledged.
       toast.warning('Secret rotated', 'Every dashboard session was signed out. Store the secret, then sign in again.');
     } catch (cause) {
+      setUnauthorizedRedirectsSuspended(false);
       toast.error('Rotation failed', extractErrorMessage(cause));
     } finally {
       setRotating(false);
@@ -235,9 +332,11 @@ export function SettingsPage(): ReactNode {
   };
 
   const acknowledgeSecret = async (): Promise<void> => {
+    // Re-enable normal 401 handling before re-checking auth: the next probe must sign
+    // the dashboard out so the operator can log in with the rotated secret.
+    setUnauthorizedRedirectsSuspended(false);
     setNewSecret(null);
     setSecretInfo(null);
-    // Re-check auth only after the operator confirmed the secret is stored.
     await refreshAuth();
     navigate('/login', { replace: true });
   };
@@ -278,10 +377,15 @@ export function SettingsPage(): ReactNode {
               variant="primary"
               icon={<Save className="h-4 w-4" aria-hidden />}
               loading={saving}
-              disabled={dirtyKeys.length === 0}
+              disabled={dirtyKeys.length === 0 || invalidKeys.length > 0}
+              title={invalidKeys.length > 0 ? 'Fix the highlighted values before saving.' : undefined}
               onClick={() => void save()}
             >
-              {dirtyKeys.length === 0 ? 'Saved' : `Save ${dirtyKeys.length} change${dirtyKeys.length === 1 ? '' : 's'}`}
+              {invalidKeys.length > 0
+                ? `${invalidKeys.length} invalid`
+                : dirtyKeys.length === 0
+                  ? 'Saved'
+                  : `Save ${dirtyKeys.length} change${dirtyKeys.length === 1 ? '' : 's'}`}
             </Button>
           </>
         }
@@ -319,7 +423,7 @@ export function SettingsPage(): ReactNode {
       </SectionCard>
 
       <div className="mb-4 grid gap-3 xl:grid-cols-2">
-        <SectionCard title="Routing" description="Rotation strategy, retries, cooldown and upstream timeout" icon={<SlidersHorizontal className="h-4 w-4" aria-hidden />}>
+        <SectionCard title="Routing" description="Rotation, retries, timeouts and the upstream request identity" icon={<SlidersHorizontal className="h-4 w-4" aria-hidden />}>
           {draft ? (
             <div className="space-y-4">
               <Field label="Rotation strategy" htmlFor="set-rotation" hint="How providers are ordered for each request.">
@@ -333,31 +437,49 @@ export function SettingsPage(): ReactNode {
               </Field>
 
               <div className="grid gap-3.5 sm:grid-cols-2">
-                <Field label="Max attempts" htmlFor="set-retries" hint="Providers tried per request, including the first.">
+                <Field
+                  label="Max attempts"
+                  htmlFor="set-retries"
+                  error={fieldErrors.max_retries}
+                  hint={NUMERIC_SPECS.max_retries?.hint}
+                >
                   <TextInput
                     id="set-retries"
                     className="num"
                     inputMode="numeric"
-                    value={draft.max_retries ?? '3'}
+                    value={draft.max_retries ?? ''}
+                    invalid={Boolean(fieldErrors.max_retries)}
                     onChange={(event) => patch('max_retries', event.target.value)}
                   />
                 </Field>
-                <Field label="Cooldown after failure" htmlFor="set-cooldown" hint="Seconds a failing provider is skipped.">
+                <Field
+                  label="Cooldown after failure"
+                  htmlFor="set-cooldown"
+                  error={fieldErrors.provider_cooldown_ms}
+                  hint={NUMERIC_SPECS.provider_cooldown_ms?.hint}
+                >
                   <TextInput
                     id="set-cooldown"
                     className="num"
                     inputMode="numeric"
-                    value={msToSeconds(draft.provider_cooldown_ms ?? '60000')}
-                    onChange={(event) => patch('provider_cooldown_ms', secondsToMs(event.target.value))}
+                    value={draft.provider_cooldown_ms ?? ''}
+                    invalid={Boolean(fieldErrors.provider_cooldown_ms)}
+                    onChange={(event) => patch('provider_cooldown_ms', event.target.value)}
                   />
                 </Field>
-                <Field label="Upstream timeout" htmlFor="set-timeout" hint="Seconds before an upstream call is aborted.">
+                <Field
+                  label="Upstream timeout"
+                  htmlFor="set-timeout"
+                  error={fieldErrors.request_timeout_ms}
+                  hint={NUMERIC_SPECS.request_timeout_ms?.hint}
+                >
                   <TextInput
                     id="set-timeout"
                     className="num"
                     inputMode="numeric"
-                    value={msToSeconds(draft.request_timeout_ms ?? '600000')}
-                    onChange={(event) => patch('request_timeout_ms', secondsToMs(event.target.value))}
+                    value={draft.request_timeout_ms ?? ''}
+                    invalid={Boolean(fieldErrors.request_timeout_ms)}
+                    onChange={(event) => patch('request_timeout_ms', event.target.value)}
                   />
                 </Field>
                 <div className="flex items-end pb-1">
@@ -369,6 +491,39 @@ export function SettingsPage(): ReactNode {
                   />
                 </div>
               </div>
+
+              <Field
+                label="Stream idle timeout"
+                htmlFor="set-stream-idle"
+                error={fieldErrors.stream_idle_timeout_ms}
+                hint={NUMERIC_SPECS.stream_idle_timeout_ms?.hint}
+              >
+                <TextInput
+                  id="set-stream-idle"
+                  className="num"
+                  inputMode="numeric"
+                  value={draft.stream_idle_timeout_ms ?? ''}
+                  invalid={Boolean(fieldErrors.stream_idle_timeout_ms)}
+                  onChange={(event) => patch('stream_idle_timeout_ms', event.target.value)}
+                />
+              </Field>
+
+              <Field
+                label="Upstream User-Agent"
+                htmlFor="set-user-agent"
+                error={fieldErrors.upstream_user_agent}
+                hint="User-Agent the gateway sends upstream. At most 200 characters, no line breaks."
+              >
+                <TextInput
+                  id="set-user-agent"
+                  mono
+                  maxLength={200}
+                  value={draft.upstream_user_agent ?? ''}
+                  invalid={Boolean(fieldErrors.upstream_user_agent)}
+                  placeholder="opencode-router/1.0"
+                  onChange={(event) => patch('upstream_user_agent', event.target.value)}
+                />
+              </Field>
             </div>
           ) : (
             <SkeletonTable rows={4} cols={2} />
@@ -384,13 +539,19 @@ export function SettingsPage(): ReactNode {
                 label="Auto sync models"
                 description="Refresh the catalog on the scheduler interval."
               />
-              <Field label="Sync interval" htmlFor="set-sync-interval" hint="Seconds between automatic catalog syncs (minimum 30s).">
+              <Field
+                label="Sync interval"
+                htmlFor="set-sync-interval"
+                error={fieldErrors.model_sync_interval_ms}
+                hint={NUMERIC_SPECS.model_sync_interval_ms?.hint}
+              >
                 <TextInput
                   id="set-sync-interval"
                   className="num"
                   inputMode="numeric"
-                  value={msToSeconds(draft.model_sync_interval_ms ?? '300000')}
-                  onChange={(event) => patch('model_sync_interval_ms', secondsToMs(event.target.value))}
+                  value={draft.model_sync_interval_ms ?? ''}
+                  invalid={Boolean(fieldErrors.model_sync_interval_ms)}
+                  onChange={(event) => patch('model_sync_interval_ms', event.target.value)}
                 />
               </Field>
               <div className="panel-flat px-3.5 py-2.5">
@@ -407,13 +568,34 @@ export function SettingsPage(): ReactNode {
         <SectionCard title="Logging" description="Retention and table sizes" icon={<ScrollText className="h-4 w-4" aria-hidden />}>
           {draft ? (
             <div className="space-y-4">
-              <Field label="Retention" htmlFor="set-retention" hint="Days of request logs kept by the scheduler.">
+              <Field
+                label="Retention"
+                htmlFor="set-retention"
+                error={fieldErrors.log_retention_days}
+                hint={NUMERIC_SPECS.log_retention_days?.hint}
+              >
                 <TextInput
                   id="set-retention"
                   className="num"
                   inputMode="numeric"
-                  value={draft.log_retention_days ?? '30'}
+                  value={draft.log_retention_days ?? ''}
+                  invalid={Boolean(fieldErrors.log_retention_days)}
                   onChange={(event) => patch('log_retention_days', event.target.value)}
+                />
+              </Field>
+              <Field
+                label="Audit retention"
+                htmlFor="set-audit-retention"
+                error={fieldErrors.audit_retention_days}
+                hint={NUMERIC_SPECS.audit_retention_days?.hint}
+              >
+                <TextInput
+                  id="set-audit-retention"
+                  className="num"
+                  inputMode="numeric"
+                  value={draft.audit_retention_days ?? ''}
+                  invalid={Boolean(fieldErrors.audit_retention_days)}
+                  onChange={(event) => patch('audit_retention_days', event.target.value)}
                 />
               </Field>
               <div className="panel-flat px-3.5 py-2.5">
@@ -431,6 +613,16 @@ export function SettingsPage(): ReactNode {
 
         <SectionCard title="Security" description="Dashboard password and signing secret" icon={<KeyRound className="h-4 w-4" aria-hidden />}>
           <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12.5px] font-medium t-fg">Dashboard password</span>
+              <Pill tone={passwordSet ? 'ok' : 'warn'}>
+                {passwordSet ? <Check className="h-3 w-3" aria-hidden /> : <TriangleAlert className="h-3 w-3" aria-hidden />}
+                {passwordSet ? 'Password set' : 'Default password'}
+              </Pill>
+            </div>
+            {!passwordSet ? (
+              <p className="hint">No dashboard password is stored yet — the built-in default is active until you change it.</p>
+            ) : null}
             <div className="space-y-3">
               <Field label="Current password" htmlFor="pw-current" required>
                 <TextInput

@@ -1,20 +1,22 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { LogOut, Menu, ShieldCheck } from 'lucide-react';
 import { navItemForPath } from './nav';
 import { ThemeToggle } from './ThemeToggle';
 import { LiveIndicator } from './LiveIndicator';
 import { IconButton } from '../ui/Button';
-import { useReadiness } from '../../lib/readiness';
+import { useReadiness, useRealtimeState } from '../../lib/readiness';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../ui/Toast';
+import { extractErrorMessage } from '../../lib/api';
 
-export function Topbar({ onOpenMobile }: { onOpenMobile: () => void }): ReactNode {
+function TopbarBase({ onOpenMobile }: { onOpenMobile: () => void }): ReactNode {
   const location = useLocation();
   const navigate = useNavigate();
   const toast = useToast();
   const { logout } = useAuth();
-  const { bootstrap, realtime } = useReadiness();
+  const { bootstrap } = useReadiness();
+  const realtime = useRealtimeState();
   const item = navItemForPath(location.pathname);
   const ready = Boolean(bootstrap?.gatewayReady);
 
@@ -65,13 +67,20 @@ export function Topbar({ onOpenMobile }: { onOpenMobile: () => void }): ReactNod
           label="Sign out"
           icon={<LogOut className="h-4 w-4" />}
           onClick={() => {
-            void logout().then(() => {
-              toast.info('Signed out', 'Your dashboard session was cleared.');
-              navigate('/login', { replace: true });
-            });
+            // A failed /logout must not trap the operator in the dashboard: the local
+            // session state is cleared in the auth layer regardless, so navigate anyway.
+            void logout()
+              .then(() => toast.info('Signed out', 'Your dashboard session was cleared.'))
+              .catch((cause: unknown) => {
+                toast.error('Sign out failed', extractErrorMessage(cause));
+              })
+              .finally(() => navigate('/login', { replace: true }));
           }}
         />
       </div>
     </header>
   );
 }
+
+/** Always-mounted shell chrome: memo keeps it out of page-level re-render cascades. */
+export const Topbar = memo(TopbarBase);
