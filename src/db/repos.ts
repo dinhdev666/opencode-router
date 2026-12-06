@@ -43,7 +43,16 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   model_allow_unknown: 'false',
   upstream_user_agent: 'opencode-router/1.0',
   stream_idle_timeout_ms: '120000',
+  // A-06: `0` means unlimited; any other value caps the buffered upstream
+  // response (the gateway reads it with `getInt`).
+  upstream_response_max_bytes: '0',
 };
+
+/** Longest `search` term accepted by `listLogs` (the clause stays a LIKE scan). */
+const MAX_LOG_SEARCH_CHARS = 200;
+
+/** Escapes the LIKE metacharacters so a user-supplied `%`/`_`/`\` matches literally. */
+const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (match) => `\\${match}`);
 
 export interface LogQuery {
   limit?: number;
@@ -320,10 +329,28 @@ export class Repo {
       status === 529 ||
       status >= 500 ||
       (status >= 300 && status < 400);
+    // B-01: the deadline is monotonic — a shorter cooldown (or the scheduler's
+    // `cooldownMs: 0` probe) must never lower a cooldown that is still in force.
+    // `cooldownMs <= 0` therefore pins the provider to `now` only when nothing is
+    // active; a non-cooling failure still clears the column as before.
+    const nextCooldown = coolDown ? now + cooldownMs : null;
     this.stmt(
-      `UPDATE providers SET status=?, cooldown_until=?, last_error=?, last_checked_at=?,
-           failure_count=failure_count+1, updated_at=? WHERE id=?`,
-    ).run(rateLimited ? 'cooldown' : 'error', coolDown ? now + cooldownMs : null, error.slice(0, 500), now, now, id);
+      `UPDATE providers SET status=?,
+           cooldown_until=CASE
+             WHEN ? IS NULL THEN NULL
+             WHEN cooldown_until IS NOT NULL AND cooldown_until > ? THEN cooldown_until
+             ELSE ? END,
+           last_error=?, last_checked_at=?, failure_count=failure_count+1, updated_at=? WHERE id=?`,
+    ).run(
+      rateLimited ? 'cooldown' : 'error',
+      nextCooldown,
+      now,
+      nextCooldown,
+      error.slice(0, 500),
+      now,
+      now,
+      id,
+    );
   }
 
   /* -------------------------------------------------------------------- models */
@@ -736,8 +763,10 @@ export class Repo {
       params.push(query.surface);
     }
     if (query.model) {
-      where.push('model = ?');
-      params.push(query.model);
+      // B-18: "Model contains" — `LIKE` is ASCII case-insensitive by default in
+      // SQLite and the ESCAPE clause keeps `%`/`_`/`\` in the filter literal.
+      where.push("model LIKE '%' || ? || '%' ESCAPE '\\'");
+      params.push(escapeLike(query.model));
     }
     if (query.providerId) {
       where.push('provider_id = ?');
@@ -763,12 +792,15 @@ export class Repo {
       where.push('ts <= ?');
       params.push(query.until);
     }
-    if (query.search) {
+    // B-18: `search` stays a scan (no FTS in this schema); the length is bounded
+    // so a hostile term cannot force SQLite into a huge LIKE pattern.
+    const search = query.search ? query.search.slice(0, MAX_LOG_SEARCH_CHARS) : '';
+    if (search) {
       // `%`/`_` in the search term must be literals, not wildcards.
       where.push(
         "(model LIKE ? ESCAPE '\\' OR key_name LIKE ? ESCAPE '\\' OR provider_name LIKE ? ESCAPE '\\' OR error_message LIKE ? ESCAPE '\\')",
       );
-      const like = `%${query.search.replace(/[\\%_]/g, (match) => `\\${match}`)}%`;
+      const like = `%${escapeLike(search)}%`;
       params.push(like, like, like, like);
     }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
@@ -786,33 +818,25 @@ export class Repo {
     return row ? this.mapLog(row) : null;
   }
 
+  /** B-03: both deletes share one transaction, so a crash cannot orphan attempts. */
   deleteLogsBefore(ts: number): number {
-    const res = this.stmt('DELETE FROM request_logs WHERE ts < ?').run(ts);
-    this.stmt('DELETE FROM request_attempts WHERE ts < ?').run(ts);
-    return Number(res.changes);
+    return this.transaction(() => {
+      const res = this.stmt('DELETE FROM request_logs WHERE ts < ?').run(ts);
+      this.stmt('DELETE FROM request_attempts WHERE ts < ?').run(ts);
+      return Number(res.changes);
+    });
   }
 
+  /** B-03: transactional counterpart of `deleteLogsBefore`. */
   clearLogs(): number {
-    const res = this.stmt('DELETE FROM request_logs').run();
-    this.stmt('DELETE FROM request_attempts').run();
-    return Number(res.changes);
+    return this.transaction(() => {
+      const res = this.stmt('DELETE FROM request_logs').run();
+      this.stmt('DELETE FROM request_attempts').run();
+      return Number(res.changes);
+    });
   }
 
   /* --------------------------------------------------------------------- stats */
-
-  /**
-   * Nearest-rank percentile over the rows `ts >= since` with a non-null latency.
-   * `count` is the caller's `COUNT(latency_ms)` for the same predicate, so the
-   * OFFSET stays a single indexed lookup per percentile.
-   */
-  private latencyPercentile(since: number, count: number, p: number): number {
-    if (count <= 0) return 0;
-    const index = Math.min(count - 1, Math.floor((p / 100) * count));
-    const row = this.stmt(
-      'SELECT latency_ms FROM request_logs WHERE ts >= ? AND latency_ms IS NOT NULL ORDER BY latency_ms ASC LIMIT 1 OFFSET ?',
-    ).get(since, index) as Row | undefined;
-    return row ? num(row.latency_ms) : 0;
-  }
 
   statsOverview(windowMs: number, bucketMs: number, activeRequests: number): StatsOverview {
     const since = Date.now() - windowMs;
@@ -831,11 +855,22 @@ export class Repo {
       )
       .get(since) as Row;
 
-    const latencies = this.stmt('SELECT COUNT(latency_ms) AS c FROM request_logs WHERE ts >= ?').get(since) as Row;
-    const latencyCount = num(latencies.c);
-    // OPT-03: `ORDER BY latency_ms LIMIT 1 OFFSET k` uses the index instead of
-    // materializing and sorting every latency value of the window in JS.
-    const percentile = (p: number): number => this.latencyPercentile(since, latencyCount, p);
+    // B-02: every percentile comes from one ordered pass. The previous version ran
+    // a full `ORDER BY latency_ms ... OFFSET` per percentile (plus a COUNT), i.e.
+    // two extra sorts per cache miss; the window function replaces all three with a
+    // single statement and returns the nearest-rank values of the old definition.
+    const percentileRow = this.stmt(
+        `SELECT
+           COALESCE(MAX(CASE WHEN rn = MIN(total - 1, CAST((total * 50) / 100 AS INTEGER)) THEN latency_ms END), 0) AS p50,
+           COALESCE(MAX(CASE WHEN rn = MIN(total - 1, CAST((total * 95) / 100 AS INTEGER)) THEN latency_ms END), 0) AS p95
+         FROM (
+           SELECT latency_ms,
+                  ROW_NUMBER() OVER (ORDER BY latency_ms ASC) - 1 AS rn,
+                  COUNT(*) OVER () AS total
+           FROM request_logs WHERE ts >= ? AND latency_ms IS NOT NULL
+         )`,
+      )
+      .get(since) as Row;
 
     const seriesRows = this.stmt(
         `SELECT CAST(ts / ? AS INTEGER) * ? AS bucket,
@@ -941,8 +976,8 @@ export class Repo {
         reasoningTokens: num(totalsRow.reasoning_tokens),
         cachedTokens: num(totalsRow.cached_tokens),
         avgLatencyMs: Math.round(num(totalsRow.avg_latency)),
-        p50LatencyMs: percentile(50),
-        p95LatencyMs: percentile(95),
+        p50LatencyMs: num(percentileRow.p50),
+        p95LatencyMs: num(percentileRow.p95),
         avgTtfbMs: Math.round(num(totalsRow.avg_ttfb)),
       },
       activeRequests,

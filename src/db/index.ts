@@ -3,11 +3,23 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { AppConfig } from '../config.js';
-import { SCHEMA_SQL } from './schema.js';
+import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
 
 export interface DbHandle {
   db: DatabaseSync;
   secret: string;
+}
+
+/** Current `PRAGMA user_version`, or `null` when the file cannot answer it. */
+function schemaUserVersion(db: DatabaseSync): number | null {
+  try {
+    const row = db.prepare('PRAGMA user_version').get() as Record<string, unknown> | undefined;
+    const value = row === undefined ? undefined : Object.values(row)[0];
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -17,6 +29,13 @@ export interface DbHandle {
 export function openDatabase(config: AppConfig): DbHandle {
   const db = new DatabaseSync(config.dbPath);
   db.exec(SCHEMA_SQL);
+
+  // Stamp the schema generation only when it differs: the write needs the header lock,
+  // and an already-initialized file must not take it on every boot (a second process
+  // may be applying the schema while another holds a transaction).
+  if (schemaUserVersion(db) !== SCHEMA_VERSION) {
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  }
 
   const secretFile = resolve(config.dataDir, '.secret');
   let secret = config.secret;
