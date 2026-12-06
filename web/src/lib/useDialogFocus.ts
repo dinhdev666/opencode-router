@@ -30,6 +30,35 @@ function isVisible(element: HTMLElement): boolean {
   return element.offsetParent !== null || element.getClientRects().length > 0;
 }
 
+const NON_INTERACTIVE_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'META']);
+
+/**
+ * `aria-modal` alone leaves the page behind the dialog reachable by Tab and by
+ * pointer; `inert` removes it from both. The dialog's own ancestors must stay live
+ * (they contain the container), so only siblings are inerted, walking up to <body>.
+ * Elements already inerted by a parent overlay are left to that overlay's cleanup.
+ */
+function inertBackground(container: HTMLElement): () => void {
+  const inerted: HTMLElement[] = [];
+  let node: HTMLElement | null = container;
+  while (node && node !== document.body) {
+    const parent: HTMLElement | null = node.parentElement;
+    if (!parent) break;
+    for (const child of Array.from(parent.children)) {
+      if (child === node || !(child instanceof HTMLElement)) continue;
+      // The dismiss backdrop must stay clickable even though it sits outside the dialog.
+      if (child.classList.contains('backdrop')) continue;
+      if (NON_INTERACTIVE_TAGS.has(child.tagName) || child.hasAttribute('inert')) continue;
+      child.setAttribute('inert', '');
+      inerted.push(child);
+    }
+    node = parent;
+  }
+  return () => {
+    for (const element of inerted) element.removeAttribute('inert');
+  };
+}
+
 /**
  * Shared dialog behaviour: autofocus the first focusable element, cycle Tab and
  * Shift+Tab inside the container, restore the previously focused element on close
@@ -103,9 +132,11 @@ export function useDialogFocus<T extends HTMLElement>({
     };
 
     document.addEventListener('keydown', onKeyDown, true);
+    const releaseBackground = inertBackground(container);
     return () => {
       window.cancelAnimationFrame(frame);
       document.removeEventListener('keydown', onKeyDown, true);
+      releaseBackground();
       const restore = restoreRef.current;
       restoreRef.current = null;
       if (restore && document.contains(restore)) restore.focus({ preventScroll: true });

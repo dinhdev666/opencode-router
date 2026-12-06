@@ -47,7 +47,7 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     const body = jsonBody(request);
     const name = requireString(body.name, 'name');
     const { row, plaintext } = ctx.repo.createApiKey(name);
-    audit(ctx, 'key.create', row.id, `name=${name} prefix=${row.keyPrefix}`);
+    audit(ctx, 'key.create', row.id, `name=${name} prefix=${row.keyPrefix}`, request);
     return { key: apiKeyView(row), plaintext };
   });
 
@@ -65,7 +65,7 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     if (Object.keys(patch).length === 0) fail(400, 'invalid_request', 'No supported fields to update');
     const updated = ctx.repo.updateApiKey(id, patch);
     if (!updated) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);
-    audit(ctx, 'key.update', id, `fields=${Object.keys(patch).join(',')}`);
+    audit(ctx, 'key.update', id, `fields=${Object.keys(patch).join(',')}`, request);
     return { key: apiKeyView(updated) };
   });
 
@@ -74,7 +74,7 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     loadKey(ctx, id);
     const revoked = ctx.repo.updateApiKey(id, { revoked: true, enabled: false });
     if (!revoked) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);
-    audit(ctx, 'key.revoke', id, `name=${revoked.name}`);
+    audit(ctx, 'key.revoke', id, `name=${revoked.name}`, request);
     return { key: apiKeyView(revoked) };
   });
 
@@ -87,7 +87,7 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     const plaintext = generateApiKey();
     const rotated = ctx.repo.rotateApiKey(id, plaintext);
     if (!rotated) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);
-    audit(ctx, 'key.rotate', id, `name=${existing.name} prefix=${rotated.keyPrefix}`);
+    audit(ctx, 'key.rotate', id, `name=${existing.name} prefix=${rotated.keyPrefix}`, request);
     return { key: apiKeyView(rotated), plaintext };
   });
 
@@ -95,7 +95,7 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     const id = (request.params as { id: string }).id;
     const removed = ctx.repo.deleteApiKey(id);
     if (!removed) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);
-    audit(ctx, 'key.delete', id, `removed=${removed}`);
+    audit(ctx, 'key.delete', id, `removed=${removed}`, request);
     return { ok: true };
   });
 }

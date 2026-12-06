@@ -7,6 +7,7 @@ import type { ProviderRow } from '../types.js';
 import { upstreamErrorFrom } from '../util/errors.js';
 import { extractModels, type NormalizedModel } from '../util/models.js';
 import { readJsonBody, upstreamFetch } from '../util/upstream.js';
+import { assertPublicProviderUrl } from './util.js';
 
 export const SYNC_TIMEOUT_MS = 20_000;
 
@@ -175,6 +176,10 @@ export async function probeAndRecord(
  * cannot steal it from each other (see SPEC §3 sync semantics).
  */
 export async function syncProviderModels(ctx: AppContext, provider: ProviderRow): Promise<SyncResult> {
+  // AD-03: sync reaches the network exactly like a probe, so the SSRF guard applies
+  // here too (a legacy row may predate the guard, the scheduler calls this directly).
+  assertPublicProviderUrl(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
+
   const probe = await probeProvider({ baseUrl: provider.baseUrl, apiKey: provider.apiKey });
   if (!probe.ok) {
     ctx.logger?.warn?.(
@@ -187,47 +192,54 @@ export async function syncProviderModels(ctx: AppContext, provider: ProviderRow)
     throw new Error(syncFailureMessage(provider.name));
   }
 
-  const existing = ctx.repo.listModels();
-  const byId = new Map(existing.map((model) => [model.id, model]));
-  const upstreamIds = new Set<string>();
-  let added = 0;
-  let updated = 0;
-
-  for (const model of probe.models) {
-    upstreamIds.add(model.id);
-    const current = byId.get(model.id);
-    if (current && current.source === 'manual') continue;
-    if (current && current.providerId !== null && current.providerId !== provider.id) continue;
-    const result = ctx.repo.upsertModel({
-      id: model.id,
-      name: model.name,
-      providerId: provider.id,
-      contextLength: model.contextLength,
-      maxOutputTokens: model.maxOutputTokens,
-      capabilities: model.capabilities,
-      reasoning: model.reasoning,
-      source: 'sync',
-    });
-    if (result.created) added += 1;
-    else updated += 1;
-  }
-
-  let removed = 0;
-  for (const row of existing) {
-    if (row.source !== 'sync') continue;
-    if (row.providerId !== provider.id) continue;
-    if (upstreamIds.has(row.id)) continue;
-    if (ctx.repo.deleteModel(row.id)) removed += 1;
-  }
-
   const syncedAt = Date.now();
-  ctx.repo.setSetting(SETTING_MODELS_SYNCED_AT, String(syncedAt));
-  ctx.repo.setSetting(SETTING_MODELS_SYNC_PROVIDER_ID, provider.id);
+  // OPT-10: the caller already holds the row snapshot, so each upsert skips its own
+  // `getModel`; the whole write set is one transaction (no partially synced catalog).
+  const counts = ctx.repo.transaction(() => {
+    const existing = ctx.repo.listModels();
+    const byId = new Map(existing.map((model) => [model.id, model]));
+    const upstreamIds = new Set<string>();
+    let added = 0;
+    let updated = 0;
+    let removed = 0;
+
+    for (const model of probe.models) {
+      upstreamIds.add(model.id);
+      const current = byId.get(model.id) ?? null;
+      if (current && current.source === 'manual') continue;
+      if (current && current.providerId !== null && current.providerId !== provider.id) continue;
+      const result = ctx.repo.upsertModel(
+        {
+          id: model.id,
+          name: model.name,
+          providerId: provider.id,
+          contextLength: model.contextLength,
+          maxOutputTokens: model.maxOutputTokens,
+          capabilities: model.capabilities,
+          reasoning: model.reasoning,
+          source: 'sync',
+        },
+        current,
+      );
+      byId.set(model.id, result.row);
+      if (result.created) added += 1;
+      else updated += 1;
+    }
+
+    for (const row of existing) {
+      if (row.source !== 'sync') continue;
+      if (row.providerId !== provider.id) continue;
+      if (upstreamIds.has(row.id)) continue;
+      if (ctx.repo.deleteModel(row.id)) removed += 1;
+    }
+
+    ctx.repo.setSetting(SETTING_MODELS_SYNCED_AT, String(syncedAt));
+    ctx.repo.setSetting(SETTING_MODELS_SYNC_PROVIDER_ID, provider.id);
+    return { added, updated, removed };
+  });
 
   return {
-    added,
-    updated,
-    removed,
+    ...counts,
     total: probe.models.length,
     providerId: provider.id,
     syncedAt,

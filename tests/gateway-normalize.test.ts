@@ -147,3 +147,26 @@ describe('normalizeBody', () => {
     expect('stream_options' in body).toBe(false);
   });
 });
+
+describe('model id normalization (GW-11)', () => {
+  it('forwards the trimmed model id', () => {
+    const out = normalizeBody('chat', { model: '  opencode/flint  ' }, null);
+    expect(out.body.model).toBe('opencode/flint');
+  });
+
+  it('leaves an already trimmed id untouched', () => {
+    const body: Json = { model: 'opencode/flint', stream: false };
+    const out = normalizeBody('chat', body, null);
+    expect(out.body.model).toBe('opencode/flint');
+    expect(out.body).not.toBe(body);
+  });
+
+  it('does not mutate the caller body and keeps a non-string model alone', () => {
+    const body: Json = { model: ' x ' };
+    normalizeBody('chat', body, null);
+    expect(body.model).toBe(' x ');
+
+    const numeric: Json = { model: 7 };
+    expect(normalizeBody('chat', numeric, null).body.model).toBe(7);
+  });
+});

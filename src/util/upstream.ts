@@ -15,14 +15,36 @@ export interface UpstreamRequest {
   /** Structured body: serialized with JSON.stringify unless `rawBody` is set. */
   body?: unknown;
   /** Client body kept byte-for-byte; takes precedence over `body`. */
-  rawBody?: string;
+  rawBody?: Buffer;
   /** Extra request headers (client beta/trace headers); router auth headers win. */
   headers?: Record<string, string>;
   timeoutMs?: number;
   signal?: AbortSignal | null;
   userAgent?: string;
+  /** True for a streaming request: `accept` defaults to `text/event-stream`. */
+  stream?: boolean;
+  /** True for the Anthropic Messages surface: `anthropic-version` gets a default. */
+  anthropic?: boolean;
   /** `manual` (default) refuses to follow redirects so credentials never leave the origin. */
   redirect?: 'manual' | 'follow';
+}
+
+/**
+ * Removes userinfo and query from a URL before it is embedded in an error message
+ * that reaches `request_logs.error_message`, `providers.last_error` or the client
+ * (GW-12: `https://user:pass@host/v1` must never leak the credentials).
+ */
+export function redactUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return raw;
+  }
 }
 
 export interface UpstreamResponse {
@@ -40,6 +62,21 @@ export interface UpstreamResponse {
   abort(reason: string): void;
   /** Reason passed to the last `abort()` call, or null. */
   readonly abortReason: string | null;
+}
+
+/**
+ * Scrubs credentials a runtime error may quote verbatim. `fetch` itself rejects a
+ * credentialed URL with the full URL in its message, so redacting only the URL the
+ * gateway composes is not enough (GW-12).
+ */
+export function redactMessage(message: string, url: string): string {
+  let out = message.split(url).join(redactUrl(url));
+  out = out.replace(/(\/\/)[^/@\s]+@/g, '$1');
+  out = out.replace(
+    /([?&](?:api[_-]?key|key|token|access[_-]?token|password)=)[^&\s]*/gi,
+    '$1REDACTED',
+  );
+  return out;
 }
 
 /**
@@ -73,11 +110,15 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
 
   const headers: Record<string, string> = {
     'content-type': 'application/json',
-    accept: 'application/json',
+    // GW-06: a streaming client that sent no `Accept` must still advertise SSE,
+    // otherwise providers that branch on the header answer with a JSON body.
+    accept: req.stream === true ? 'text/event-stream' : 'application/json',
     authorization: `Bearer ${req.apiKey}`,
     'x-api-key': req.apiKey,
-    'anthropic-version': '2023-06-01',
     'user-agent': req.userAgent ?? 'opencode-router/1.0',
+    // GW-07: the Anthropic API version is only a default for the Messages surface;
+    // a client-supplied value (forwarded via `headers`) wins over it.
+    ...(req.anthropic === true ? { 'anthropic-version': '2023-06-01' } : {}),
     ...(req.headers ?? {}),
   };
   // Router-supplied credentials always win over caller-supplied header echoes.
@@ -108,16 +149,20 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
     };
   } catch (error) {
     detach();
-    const message = error instanceof Error ? error.message : String(error);
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    // GW-12: neither the composed URL nor the runtime's own message may echo
+    // `https://user:pass@host` or a query-string secret into logs / client bodies.
+    const message = redactMessage(rawMessage, url);
+    const safeUrl = redactUrl(url);
     if (abortReason === 'client aborted') {
       throw new ApiError('connection_error', 'Client aborted the request.', { code: 'client_aborted' });
     }
     if (abortReason !== null) {
-      throw new ApiError('timeout_error', `Upstream request to ${url} timed out: ${message}`, {
+      throw new ApiError('timeout_error', `Upstream request to ${safeUrl} timed out: ${message}`, {
         code: 'upstream_timeout',
       });
     }
-    throw new ApiError('connection_error', `Cannot reach upstream provider at ${url}: ${message}`, {
+    throw new ApiError('connection_error', `Cannot reach upstream provider at ${safeUrl}: ${message}`, {
       code: 'upstream_unreachable',
     });
   }

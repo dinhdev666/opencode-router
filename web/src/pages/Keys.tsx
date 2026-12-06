@@ -16,6 +16,7 @@ import type { ApiKey } from '../lib/types';
 
 type PendingAction =
   | { kind: 'revoke'; key: ApiKey }
+  | { kind: 'rotate'; key: ApiKey }
   | { kind: 'delete'; key: ApiKey }
   | null;
 
@@ -32,7 +33,7 @@ export function KeysPage(): ReactNode {
   const [newName, setNewName] = useState('');
   const [nameError, setNameError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const [freshKey, setFreshKey] = useState<{ plaintext: string; key: ApiKey } | null>(null);
+  const [freshKey, setFreshKey] = useState<{ plaintext: string; key: ApiKey; rotated: boolean } | null>(null);
   const [editing, setEditing] = useState<ApiKey | null>(null);
   const [editName, setEditName] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
@@ -65,7 +66,7 @@ export function KeysPage(): ReactNode {
     setCreating(true);
     try {
       const created = await api.keys.create(name);
-      setFreshKey({ plaintext: created.plaintext, key: created.key });
+      setFreshKey({ plaintext: created.plaintext, key: created.key, rotated: false });
       setCreateOpen(false);
       setNewName('');
       setNameError(null);
@@ -118,6 +119,14 @@ export function KeysPage(): ReactNode {
       if (pending.kind === 'revoke') {
         await api.keys.revoke(pending.key.id);
         toast.warning('Key revoked', `${pending.key.name} can no longer authenticate.`);
+      } else if (pending.kind === 'rotate') {
+        // The new plaintext is returned exactly once: reuse the create modal so the
+        // operator has the same copy affordance before it is lost.
+        const rotated = await api.keys.rotate(pending.key.id);
+        setPending(null);
+        setFreshKey({ plaintext: rotated.plaintext, key: rotated.key, rotated: true });
+        resource.refresh();
+        return;
       } else {
         await api.keys.remove(pending.key.id);
         toast.success('Key deleted', pending.key.name);
@@ -279,6 +288,14 @@ export function KeysPage(): ReactNode {
                             />
                             {!revoked ? (
                               <IconButton
+                                label="Rotate key"
+                                size="sm"
+                                icon={<RefreshCw className="h-3.5 w-3.5" />}
+                                onClick={() => setPending({ kind: 'rotate', key })}
+                              />
+                            ) : null}
+                            {!revoked ? (
+                              <IconButton
                                 label="Revoke key"
                                 size="sm"
                                 icon={<TriangleAlert className="h-3.5 w-3.5" />}
@@ -358,8 +375,12 @@ export function KeysPage(): ReactNode {
       <Modal
         open={freshKey !== null}
         onClose={() => setFreshKey(null)}
-        title="Copy your new key now"
-        description="This is the only time the admin API returns the plaintext value."
+        title={freshKey?.rotated ? 'Key rotated — copy the new key' : 'Copy your new key now'}
+        description={
+          freshKey?.rotated
+            ? 'The previous secret stopped working immediately. This is the only time the admin API returns the new plaintext value.'
+            : 'This is the only time the admin API returns the plaintext value.'
+        }
         size="sm"
         footer={
           <Button variant="primary" onClick={() => setFreshKey(null)}>
@@ -415,12 +436,24 @@ export function KeysPage(): ReactNode {
 
       <ConfirmDialog
         open={pending !== null}
-        title={pending?.kind === 'revoke' ? 'Revoke this key?' : 'Delete this key?'}
+        title={
+          pending?.kind === 'revoke'
+            ? 'Revoke this key?'
+            : pending?.kind === 'rotate'
+              ? 'Rotate this key?'
+              : 'Delete this key?'
+        }
         message={
           pending?.kind === 'revoke' ? (
             <>
               <strong className="t-fg">{pending.key.name}</strong> will stop authenticating immediately. Existing logs keep
               referencing it.
+            </>
+          ) : pending?.kind === 'rotate' ? (
+            <>
+              <strong className="t-fg">{pending?.key.name}</strong> gets a new secret immediately: the current key stops
+              authenticating right away, so every client using it must be updated. The key id, name and request history are
+              kept.
             </>
           ) : (
             <>
@@ -429,7 +462,7 @@ export function KeysPage(): ReactNode {
             </>
           )
         }
-        confirmLabel={pending?.kind === 'revoke' ? 'Revoke key' : 'Delete key'}
+        confirmLabel={pending?.kind === 'revoke' ? 'Revoke key' : pending?.kind === 'rotate' ? 'Rotate key' : 'Delete key'}
         loading={busyId !== null}
         onCancel={() => setPending(null)}
         onConfirm={() => void runPending()}

@@ -1,5 +1,5 @@
-import { createContext, useCallback, useContext, useMemo, type ReactNode } from 'react';
-import { api } from './api';
+import { createContext, useContext, useMemo, useSyncExternalStore, type ReactNode } from 'react';
+import { api, isUnauthorizedRedirectsSuspended, subscribeUnauthorizedRedirects } from './api';
 import { useAuth } from './auth';
 import { useResource, type Resource } from './hooks';
 import { useRealtime, type RealtimeState } from './realtime';
@@ -11,10 +11,15 @@ export interface ReadinessValue {
   error: Error | null;
   refresh: () => void;
   resource: Resource<Bootstrap>;
-  realtime: RealtimeState;
 }
 
+/**
+ * Readiness and realtime live in two contexts on purpose: the `/stats` heartbeat
+ * replaces the realtime value every 5 s, and a single context would re-render every
+ * consumer (Sidebar, SetupBanner, all pages) at that cadence.
+ */
 const ReadinessContext = createContext<ReadinessValue | null>(null);
+const RealtimeContext = createContext<RealtimeState | null>(null);
 
 /**
  * Single source of truth for gateway readiness (`/admin/api/bootstrap`), the shared SSE
@@ -23,15 +28,22 @@ const ReadinessContext = createContext<ReadinessValue | null>(null);
 export function ReadinessProvider({ children }: { children: ReactNode }): ReactNode {
   const { status } = useAuth();
   const authenticated = status === 'authenticated';
+  // While a freshly rotated signing secret is unacknowledged every poll answers 401;
+  // suspending both the poll and the redirect keeps the one-time-secret modal mounted.
+  const redirectsSuspended = useSyncExternalStore(
+    subscribeUnauthorizedRedirects,
+    isUnauthorizedRedirectsSuspended,
+    () => false,
+  );
 
   const resource = useResource<Bootstrap>((signal) => api.bootstrap(signal), [], {
     enabled: authenticated,
-    pollMs: 10_000,
+    pollMs: redirectsSuspended ? 0 : 10_000,
   });
 
-  const realtime = useRealtime({ enabled: authenticated, pollMs: 5000 });
+  const realtime = useRealtime({ enabled: authenticated && !redirectsSuspended, pollMs: 5000 });
 
-  const refresh = useCallback(() => resource.refresh(), [resource]);
+  const refresh = resource.refresh;
 
   const value = useMemo<ReadinessValue>(
     () => ({
@@ -40,17 +52,27 @@ export function ReadinessProvider({ children }: { children: ReactNode }): ReactN
       error: resource.error,
       refresh,
       resource,
-      realtime,
     }),
-    [resource, refresh, realtime],
+    [resource, refresh],
   );
 
-  return <ReadinessContext.Provider value={value}>{children}</ReadinessContext.Provider>;
+  return (
+    <ReadinessContext.Provider value={value}>
+      <RealtimeContext.Provider value={realtime}>{children}</RealtimeContext.Provider>
+    </ReadinessContext.Provider>
+  );
 }
 
 export function useReadiness(): ReadinessValue {
   const value = useContext(ReadinessContext);
   if (!value) throw new Error('useReadiness must be used inside <ReadinessProvider>');
+  return value;
+}
+
+/** Live SSE/poll state. Separate from readiness so heartbeats do not re-render everything. */
+export function useRealtimeState(): RealtimeState {
+  const value = useContext(RealtimeContext);
+  if (!value) throw new Error('useRealtimeState must be used inside <ReadinessProvider>');
   return value;
 }
 

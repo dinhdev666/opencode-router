@@ -15,6 +15,7 @@ import type {
   ProviderInput,
   RotateSecretResponse,
   SessionResponse,
+  SettingsPatchResponse,
   SettingsResponse,
   SettingsValues,
   StatsResponse,
@@ -44,6 +45,34 @@ let unauthorizedHandler: (() => void) | null = null;
 /** Registered by the auth layer: called whenever any request answers 401. */
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
+}
+
+let redirectsSuspended = false;
+const suspensionListeners = new Set<() => void>();
+
+/**
+ * While suspended, a 401 no longer signs the dashboard out. Signing-secret rotation
+ * invalidates every session, including the caller's, so the page holding the
+ * one-time secret must survive the 401s that follow until the operator acknowledges it.
+ */
+export function setUnauthorizedRedirectsSuspended(suspended: boolean): void {
+  if (redirectsSuspended === suspended) return;
+  redirectsSuspended = suspended;
+  for (const listener of suspensionListeners) listener();
+}
+
+export function isUnauthorizedRedirectsSuspended(): boolean {
+  return redirectsSuspended;
+}
+
+export function subscribeUnauthorizedRedirects(listener: () => void): () => void {
+  suspensionListeners.add(listener);
+  return () => suspensionListeners.delete(listener);
+}
+
+function redirectUnauthorized(): void {
+  if (redirectsSuspended) return;
+  unauthorizedHandler?.();
 }
 
 export function buildQuery(query?: Record<string, QueryValue>): string {
@@ -111,7 +140,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     );
   }
 
-  if (response.status === 401 && redirectOn401) unauthorizedHandler?.();
+  if (response.status === 401 && redirectOn401) redirectUnauthorized();
 
   const payload = await readBody(response);
   if (!response.ok) throw errorFrom(payload, response.status);
@@ -223,6 +252,12 @@ export const api = {
     revoke(id: string): Promise<{ key: ApiKey }> {
       return request<{ key: ApiKey }>(`/keys/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
     },
+    /** Replaces the secret material, keeping the row id and its request counter. */
+    rotate(id: string): Promise<{ key: ApiKey; plaintext: string }> {
+      return request<{ key: ApiKey; plaintext: string }>(`/keys/${encodeURIComponent(id)}/rotate`, {
+        method: 'POST',
+      });
+    },
     remove(id: string): Promise<{ ok: true }> {
       return request<{ ok: true }>(`/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
@@ -245,15 +280,40 @@ export const api = {
     exportUrl(format: 'json' | 'csv', query: LogQuery = {}): string {
       return absolute('/logs/export', { ...logQueryParams(query), format });
     },
-    /** Triggers a browser download of the export file for the current filter. */
-    exportFile(format: 'json' | 'csv', query: LogQuery = {}): void {
+    /**
+     * Downloads the export for the current filter through `fetch` so the
+     * `X-Export-Truncated` header is readable: exports are capped at 500 rows and
+     * an `<a download>` navigation can never see that.
+     */
+    async exportFile(format: 'json' | 'csv', query: LogQuery = {}): Promise<LogExportResult> {
+      let response: Response;
+      try {
+        response = await fetch(absolute('/logs/export', { ...logQueryParams(query), format }), {
+          credentials: 'include',
+          headers: { accept: format === 'csv' ? 'text/csv' : 'application/json' },
+        });
+      } catch (cause) {
+        throw new ApiError(
+          cause instanceof Error ? `Network error: ${cause.message}` : 'Network error reaching the gateway',
+          0,
+          'network_error',
+        );
+      }
+      if (response.status === 401) redirectUnauthorized();
+      if (!response.ok) throw errorFrom(await readBody(response), response.status);
+      const blob = await response.blob();
+      const filename = filenameFromDisposition(response.headers.get('content-disposition'), format);
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      link.href = api.logs.exportUrl(format, query);
+      link.href = url;
+      link.download = filename;
       link.rel = 'noopener';
-      link.download = '';
       document.body.append(link);
       link.click();
       link.remove();
+      // Revoke on the next macrotask so Safari has started the download.
+      window.setTimeout(() => URL.revokeObjectURL(url), 4_000);
+      return { truncated: response.headers.get('x-export-truncated') === 'true', filename };
     },
   },
 
@@ -262,8 +322,8 @@ export const api = {
     get(signal?: AbortSignal): Promise<SettingsResponse> {
       return request<SettingsResponse>('/settings', { signal });
     },
-    patch(values: Partial<SettingsValues>): Promise<{ settings: SettingsValues }> {
-      return request<{ settings: SettingsValues }>('/settings', { method: 'PATCH', body: values });
+    patch(values: Partial<SettingsValues>): Promise<SettingsPatchResponse> {
+      return request<SettingsPatchResponse>('/settings', { method: 'PATCH', body: values });
     },
     password(currentPassword: string, newPassword: string): Promise<{ ok: true }> {
       return request<{ ok: true }>('/settings/password', {
@@ -288,6 +348,27 @@ export const api = {
 };
 
 export type ApiClient = typeof api;
+
+export interface LogExportResult {
+  /** The server set `X-Export-Truncated`: only the first 500 matching rows were written. */
+  truncated: boolean;
+  filename: string;
+}
+
+function filenameFromDisposition(header: string | null, format: 'json' | 'csv'): string {
+  if (header) {
+    const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(header);
+    const candidate = match?.[1]?.trim();
+    if (candidate) {
+      try {
+        return decodeURIComponent(candidate);
+      } catch {
+        return candidate;
+      }
+    }
+  }
+  return `opencode-router-logs.${format}`;
+}
 
 export function extractErrorMessage(error: unknown, fallback = 'Something went wrong'): string {
   if (error instanceof ApiError) return error.message;

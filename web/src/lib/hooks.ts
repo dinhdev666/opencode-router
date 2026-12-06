@@ -37,6 +37,8 @@ export function useResource<T>(
   const [refreshing, setRefreshing] = useState(false);
   const [nonce, setNonce] = useState(0);
   const loadedOnce = useRef(false);
+  const wasHidden = useRef(false);
+  const visible = useDocumentVisible();
 
   const refresh = useCallback(() => setNonce((value) => value + 1), []);
 
@@ -78,23 +80,66 @@ export function useResource<T>(
 
   useEffect(() => {
     if (!enabled || !pollMs || pollMs <= 0) return;
+    // Background tabs stop polling; the first visible tick refreshes immediately so the
+    // operator never reads a stale snapshot when they return to the tab.
+    if (!visible) {
+      wasHidden.current = true;
+      return;
+    }
+    if (wasHidden.current) {
+      wasHidden.current = false;
+      setNonce((value) => value + 1);
+    }
     const id = window.setInterval(() => setNonce((value) => value + 1), pollMs);
     return () => window.clearInterval(id);
-  }, [enabled, pollMs]);
+  }, [enabled, pollMs, visible]);
 
-  return { data, error, loading, refreshing, refresh, setData };
+  // Stable identity: consumers that memoise on this object must not re-render on
+  // every parent render that produced no new payload.
+  return useMemo(
+    () => ({ data, error, loading, refreshing, refresh, setData }),
+    [data, error, loading, refreshing, refresh],
+  );
+}
+
+/* --------------------------------------------------------------- visibility */
+
+/** Tracks `document.hidden` so polling can pause while the tab is in the background. */
+export function useDocumentVisible(): boolean {
+  const [visible, setVisible] = useState(() => (typeof document === 'undefined' ? true : !document.hidden));
+  useEffect(() => {
+    const onChange = (): void => setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onChange);
+    return () => document.removeEventListener('visibilitychange', onChange);
+  }, []);
+  return visible;
 }
 
 /* ------------------------------------------------------------------ timers */
 
+/**
+ * Repeating timer that pauses while the tab is hidden and fires once when it becomes
+ * visible again, so countdowns and relative timestamps are correct on return without
+ * rendering a background tab every second.
+ */
 export function useInterval(callback: () => void, ms: number | null): void {
   const callbackRef = useRef(callback);
   callbackRef.current = callback;
+  const visible = useDocumentVisible();
+  const wasHidden = useRef(false);
   useEffect(() => {
     if (ms === null || ms <= 0) return;
+    if (!visible) {
+      wasHidden.current = true;
+      return;
+    }
+    if (wasHidden.current) {
+      wasHidden.current = false;
+      callbackRef.current();
+    }
     const id = window.setInterval(() => callbackRef.current(), ms);
     return () => window.clearInterval(id);
-  }, [ms]);
+  }, [ms, visible]);
 }
 
 /** Ticking clock used by relative timestamps and cooldown countdowns. */

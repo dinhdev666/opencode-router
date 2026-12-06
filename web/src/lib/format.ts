@@ -18,6 +18,8 @@ const timeFormat = new Intl.DateTimeFormat('en-GB', {
   second: '2-digit',
   hour12: false,
 });
+const axisTimeFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
+const axisDateFormat = new Intl.DateTimeFormat('en-GB', { month: 'short', day: '2-digit' });
 
 export function formatNumber(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '0';
@@ -34,10 +36,13 @@ export function formatTokens(value: number | null | undefined): string {
   return formatCompact(value);
 }
 
-export function formatPercent(value: number | null | undefined, digits = 1): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  const pct = value <= 1 ? value * 100 : value;
-  return `${pct.toFixed(digits)}%`;
+/**
+ * Formats a **fraction** (0.42 → `42.0%`). Callers must pass the raw ratio, never a
+ * value already multiplied by 100; `StatsTotals.successRate` is a fraction.
+ */
+export function formatPercent(fraction: number | null | undefined, digits = 1): string {
+  if (fraction === null || fraction === undefined || !Number.isFinite(fraction)) return '—';
+  return `${(fraction * 100).toFixed(digits)}%`;
 }
 
 export function formatBytes(bytes: number | null | undefined, digits = 1): string {
@@ -117,10 +122,8 @@ export function formatTime(ts: number | null | undefined): string {
 
 /** Timestamp for chart axes: `14:05` inside a day, `Mar 04` beyond it. */
 export function formatAxisTime(ts: number, spanMs: number): string {
-  if (spanMs <= 36 * 3_600_000) {
-    return new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(ts));
-  }
-  return new Intl.DateTimeFormat('en-GB', { month: 'short', day: '2-digit' }).format(new Date(ts));
+  const format = spanMs <= 36 * 3_600_000 ? axisTimeFormat : axisDateFormat;
+  return format.format(new Date(ts));
 }
 
 export function formatSettingsNumber(key: string, value: string | number | null | undefined): string {

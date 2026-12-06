@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AttemptRow, RequestLogRow } from '../src/types.js';
+import { Repo } from '../src/db/repos.js';
 import { createTestDb, type TestDb } from './helpers.js';
 
 let db: TestDb;
@@ -147,5 +148,225 @@ describe('repo: api key rotation', () => {
     expect(db.repo.findApiKeyByPlaintext(plaintext)).toBeNull();
     expect(db.repo.findApiKeyByPlaintext(replacement)?.id).toBe(row.id);
     expect(db.repo.rotateApiKey('missing', replacement)).toBeNull();
+  });
+});
+
+describe('repo: prepared-statement cache (OPT-01)', () => {
+  it('prepares each distinct SQL string once', () => {
+    const db2 = createTestDb('okr-cache-');
+    try {
+      const original = db2.handle.db.prepare.bind(db2.handle.db);
+      let prepares = 0;
+      (db2.handle.db as unknown as { prepare: (sql: string) => unknown }).prepare = (sql: string) => {
+        prepares += 1;
+        return original(sql);
+      };
+      const repo = new Repo(db2.handle.db);
+      repo.insertLog(makeLog({ id: 'c1' }));
+      repo.insertLog(makeLog({ id: 'c2' }));
+      expect(prepares).toBe(1);
+      repo.insertLog(makeLog({ id: 'c3' }));
+      expect(prepares).toBe(1);
+      // A different statement still gets prepared (and cached) on first use.
+      repo.getLog('c1');
+      expect(prepares).toBe(2);
+      repo.getLog('c2');
+      expect(prepares).toBe(2);
+    } finally {
+      db2.cleanup();
+    }
+  });
+});
+
+describe('repo: transactions', () => {
+  it('rolls back every statement when the body throws', () => {
+    expect(() =>
+      db.repo.transaction(() => {
+        db.repo.createProvider({ id: 'p1', name: 'P1', baseUrl: 'http://x/v1', apiKey: 'k' });
+        db.repo.upsertModel({ id: 'm1' });
+        throw new Error('boom');
+      }),
+    ).toThrow('boom');
+    expect(db.repo.listProviders()).toHaveLength(0);
+    expect(db.repo.listModels()).toHaveLength(0);
+  });
+
+  it('joins an outer transaction instead of opening a nested one', () => {
+    const result = db.repo.transaction(() => {
+      db.repo.upsertModel({ id: 'outer' });
+      return db.repo.transaction(() => {
+        db.repo.upsertModel({ id: 'inner' });
+        return 'done';
+      });
+    });
+    expect(result).toBe('done');
+    expect(db.repo.listModels().map((model) => model.id).sort()).toEqual(['inner', 'outer']);
+  });
+});
+
+describe('repo: bulk model writes (AD-05)', () => {
+  it('updates and deletes in one set-based statement', () => {
+    db.repo.upsertModel({ id: 'a' });
+    db.repo.upsertModel({ id: 'b' });
+    db.repo.upsertModel({ id: 'c' });
+
+    expect(db.repo.setModelsEnabled(['a', 'b', 'missing'], false)).toBe(2);
+    expect(db.repo.enabledModelIds()).toEqual(['c']);
+    expect(db.repo.setModelsEnabled(['a', 'c'], true)).toBe(2);
+    expect(db.repo.enabledModelIds().sort()).toEqual(['a', 'c']);
+
+    expect(db.repo.deleteModels(['a', 'nope'])).toBe(1);
+    expect(db.repo.setModelsEnabled([], false)).toBe(0);
+    expect(db.repo.deleteModels([])).toBe(0);
+  });
+});
+
+describe('repo: provider delete cascade (AD-02)', () => {
+  it('removes the provider and its models together', () => {
+    db.repo.createProvider({ id: 'p1', name: 'P1', baseUrl: 'http://x/v1', apiKey: 'k' });
+    db.repo.createProvider({ id: 'p2', name: 'P2', baseUrl: 'http://y/v1', apiKey: 'k' });
+    db.repo.upsertModel({ id: 'owned-1', providerId: 'p1', source: 'sync' });
+    db.repo.upsertModel({ id: 'owned-2', providerId: 'p1', source: 'sync' });
+    db.repo.upsertModel({ id: 'other', providerId: 'p2', source: 'sync' });
+    db.repo.upsertModel({ id: 'manual' });
+
+    expect(db.repo.deleteProviderWithModels('p1')).toEqual({ deleted: true, modelsRemoved: 2 });
+    expect(db.repo.getProvider('p1')).toBeNull();
+    expect(db.repo.listModels().map((model) => model.id).sort()).toEqual(['manual', 'other']);
+    expect(db.repo.deleteModelsByProvider('p1')).toBe(0);
+  });
+});
+
+describe('repo: provider failure cooldown (GW-15)', () => {
+  const cooled = [null, 302, 408, 409, 425, 429, 500, 503, 529];
+  const notCooled = [400, 401, 403, 404, 422];
+
+  it('cools down retryable failures, including network errors and redirects', () => {
+    for (const [index, status] of cooled.entries()) {
+      const id = `cool-${index}`;
+      db.repo.createProvider({ id, name: id, baseUrl: 'http://x/v1', apiKey: 'k' });
+      db.repo.recordProviderFailure(id, status, 'nope', 60_000);
+      const row = db.repo.getProvider(id)!;
+      expect(row.cooldownUntil, `status=${status}`).toBeGreaterThan(Date.now());
+      expect(row.failureCount).toBe(1);
+    }
+  });
+
+  it('leaves client errors without a cooldown', () => {
+    for (const [index, status] of notCooled.entries()) {
+      const id = `hard-${index}`;
+      db.repo.createProvider({ id, name: id, baseUrl: 'http://x/v1', apiKey: 'k' });
+      db.repo.recordProviderFailure(id, status, 'nope', 60_000);
+      const row = db.repo.getProvider(id)!;
+      expect(row.cooldownUntil, `status=${status}`).toBeNull();
+      expect(row.status).toBe('error');
+    }
+  });
+
+  it('keeps the cooldown status only for rate-limit style failures', () => {
+    db.repo.createProvider({ id: 'rl', name: 'rl', baseUrl: 'http://x/v1', apiKey: 'k' });
+    db.repo.recordProviderFailure('rl', 429, 'slow down', 60_000);
+    expect(db.repo.getProvider('rl')?.status).toBe('cooldown');
+
+    db.repo.createProvider({ id: 'net', name: 'net', baseUrl: 'http://x/v1', apiKey: 'k' });
+    db.repo.recordProviderFailure('net', null, 'unreachable', 60_000);
+    expect(db.repo.getProvider('net')?.status).toBe('error');
+    expect(db.repo.getProvider('net')?.cooldownUntil).toBeGreaterThan(Date.now());
+  });
+});
+
+describe('repo: upsert with a known row (OPT-10)', () => {
+  it('does not re-read the row and reports the same shape as before', () => {
+    const created = db.repo.upsertModel({ id: 'a/model', name: 'A', capabilities: undefined });
+    expect(created.created).toBe(true);
+    expect(created.row.name).toBe('A');
+    expect(created.row.enabled).toBe(true);
+    expect(db.repo.getModel('a/model')).toEqual(created.row);
+
+    const known = db.repo.getModel('a/model');
+    const updated = db.repo.upsertModel({ id: 'a/model', name: 'A v2', enabled: false }, known);
+    expect(updated.created).toBe(false);
+    expect(updated.row.name).toBe('A v2');
+    expect(updated.row.enabled).toBe(false);
+    expect(db.repo.getModel('a/model')).toEqual(updated.row);
+
+    // `known: null` claims "does not exist yet" and must not fall back to a read.
+    const missing = db.repo.upsertModel({ id: 'b/model', name: 'B' }, null);
+    expect(missing.created).toBe(true);
+    expect(db.repo.getModel('b/model')?.name).toBe('B');
+  });
+});
+
+describe('repo: stats percentiles (OPT-03)', () => {
+  const reference = (values: number[], p: number): number => {
+    if (values.length === 0) return 0;
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))] ?? 0;
+  };
+
+  it('matches the nearest-rank definition and ignores null latencies', () => {
+    const empty = db.repo.statsOverview(3_600_000, 60_000, 0);
+    expect(empty.totals.p50LatencyMs).toBe(0);
+    expect(empty.totals.p95LatencyMs).toBe(0);
+
+    const latencies: Array<number | null> = [1, 7, 3, null, 99, 42, 5, 13, 8, 21];
+    latencies.forEach((latency, index) => {
+      db.repo.insertLog(makeLog({ id: `p${index}`, latencyMs: latency, ts: Date.now() - 1_000 }));
+    });
+    const present = latencies.filter((value): value is number => value !== null);
+    const stats = db.repo.statsOverview(3_600_000, 60_000, 0);
+    expect(stats.totals.p50LatencyMs).toBe(reference(present, 50));
+    expect(stats.totals.p95LatencyMs).toBe(reference(present, 95));
+    expect(stats.totals.p50LatencyMs).toBe(8);
+    expect(stats.totals.p95LatencyMs).toBe(99);
+  });
+
+  it('is stable for single-row and off-window data', () => {
+    db.repo.insertLog(makeLog({ id: 'only', latencyMs: 250, ts: Date.now() - 1_000 }));
+    db.repo.insertLog(makeLog({ id: 'old', latencyMs: 9_000, ts: Date.now() - 90 * 24 * 60 * 60 * 1000 }));
+    const stats = db.repo.statsOverview(3_600_000, 60_000, 0);
+    expect(stats.totals.p50LatencyMs).toBe(250);
+    expect(stats.totals.p95LatencyMs).toBe(250);
+    expect(stats.totals.requests).toBe(1);
+  });
+});
+
+describe('repo: schema indexes (OPT-02)', () => {
+  it('creates an index for every hot predicate', () => {
+    const names = new Set(
+      (db.handle.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>).map(
+        (row) => row.name,
+      ),
+    );
+    for (const index of [
+      'idx_sessions_expires',
+      'idx_models_enabled',
+      'idx_models_provider',
+      'idx_api_keys_active',
+      'idx_providers_enabled',
+      'idx_request_logs_ts_ok',
+    ]) {
+      expect(names.has(index), index).toBe(true);
+    }
+  });
+});
+
+describe('repo: hot-path existence helpers (OPT-04)', () => {
+  it('keeps hasEnabledModel/countActiveApiKeys consistent with the row lists', () => {
+    expect(db.repo.hasEnabledModel()).toBe(false);
+    expect(db.repo.countActiveApiKeys()).toBe(0);
+    db.repo.upsertModel({ id: 'm1' });
+    const { row } = db.repo.createApiKey('laptop');
+    expect(db.repo.hasEnabledModel()).toBe(true);
+    expect(db.repo.hasEnabledModel()).toBe(db.repo.enabledModelIds().length > 0);
+    expect(db.repo.countActiveApiKeys()).toBe(1);
+    expect(db.repo.hasActiveApiKey()).toBe(true);
+
+    db.repo.updateApiKey(row.id, { revoked: true, enabled: false });
+    expect(db.repo.countActiveApiKeys()).toBe(0);
+    expect(db.repo.hasActiveApiKey()).toBe(false);
+
+    db.repo.updateModel('m1', { enabled: false });
+    expect(db.repo.hasEnabledModel()).toBe(false);
   });
 });

@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { installGatewayErrorHandler } from './errors.js';
 import { registerModelsRoutes } from './models-route.js';
+import { registerUnknownGatewayRoutes } from './not-found.js';
 import { installGatewayHooks } from './preauth.js';
 import { registerProxyRoutes } from './proxy.js';
 
@@ -27,5 +28,7 @@ export async function registerGatewayRoutes(app: FastifyInstance, ctx: AppContex
     installGatewayHooks(scope, ctx);
     registerProxyRoutes(scope, ctx);
     registerModelsRoutes(scope, ctx);
+    // Registered last so it only handles paths no real route claimed (GW-04).
+    registerUnknownGatewayRoutes(scope, ctx);
   });
 }

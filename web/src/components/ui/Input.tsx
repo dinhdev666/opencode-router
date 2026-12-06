@@ -1,4 +1,4 @@
-import { useId, useState, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react';
+import { useEffect, useId, useRef, useState, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react';
 import { Check, Eye, EyeOff } from 'lucide-react';
 
 export function Field({
@@ -25,10 +25,19 @@ export function Field({
       {(label || action) && (
         <div className="flex items-center justify-between gap-2">
           {label ? (
-            <label className="label" htmlFor={htmlFor}>
-              {label}
-              {required ? <span className="t-err">*</span> : null}
-            </label>
+            htmlFor ? (
+              <label className="label" htmlFor={htmlFor}>
+                {label}
+                {required ? <span className="t-err">*</span> : null}
+              </label>
+            ) : (
+              // No control id to point at (e.g. a segmented control): a <label> would
+              // reference a missing element, so render the same visual as plain text.
+              <span className="label">
+                {label}
+                {required ? <span className="t-err">*</span> : null}
+              </span>
+            )
           ) : (
             <span />
           )}
@@ -187,15 +196,24 @@ export function Checkbox({
   disabled?: boolean;
   ariaLabel?: string;
 }): ReactNode {
+  // `indeterminate` is a DOM property only: without it assistive tech (and the native
+  // checkbox) report a plain unchecked box while the visual shows a mixed state.
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (inputRef.current) inputRef.current.indeterminate = indeterminate;
+  }, [indeterminate]);
+
   return (
     <label className={`inline-flex cursor-pointer items-center gap-2 ${disabled ? 'opacity-40' : ''}`}>
       <span className="relative inline-flex">
         <input
+          ref={inputRef}
           type="checkbox"
           className="peer sr-only"
           checked={checked}
           disabled={disabled}
           aria-label={ariaLabel}
+          aria-checked={indeterminate ? 'mixed' : checked}
           onChange={(event) => onChange(event.target.checked)}
         />
         <span

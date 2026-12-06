@@ -37,19 +37,26 @@ React 19 + Tailwind CSS 4. Default port **20125**.
 ## Commands
 
 ```bash
-pnpm install               # install dependencies
+pnpm install               # install dependencies (Node 22+, pnpm 10+; see .nvmrc)
 pnpm dev                   # API with watch (port 20125, serves web/dist)
 pnpm dev:web               # dashboard dev server (proxies /admin and /v1)
-pnpm typecheck             # server + web type checks
+pnpm typecheck             # server + web + tests/scripts type checks (tsconfig.test.json)
 pnpm test                  # vitest unit suite
+pnpm check:docs            # doc-drift check: env vars, routes, settings vs docs/SPEC.md + docs/API.md
 pnpm test:e2e              # full acceptance: real server + deterministic mock upstreams
-pnpm test:live             # smoke test against a real provider (skips on 429)
+pnpm test:live             # smoke test against a real provider (skips on upstream 429)
 pnpm build                 # tsc -> dist/ and vite -> web/dist/
 pnpm start                 # run the compiled server (node dist/src/index.js)
-pnpm exec tsx scripts/screenshots.ts   # headless Chrome UI check + screenshots (skips if Chrome absent)
+pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check; fails (not SKIP) without Chrome
 ```
 
-Before opening a PR run at least: `pnpm typecheck && pnpm test && pnpm build && pnpm test:e2e`.
+Script env knobs: `E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT` (e2e, defaults 20197/20196/20195),
+`MOCK_PORT`/`MOCK_NAME`/`MOCK_KEY` (mock upstream), `LIVE_PORT`/`LIVE_UPSTREAM`/`LIVE_KEY`/`LIVE_MODEL`/
+`LIVE_VISION_MODEL` (live check), `CHROME_PATH` (screenshots). `pnpm lint:commits` runs the commit-message
+linter against `origin/main..HEAD`.
+
+Before opening a PR run at least:
+`pnpm typecheck && pnpm test && pnpm check:docs && pnpm build && pnpm test:e2e`.
 
 ## Layout
 
@@ -63,8 +70,8 @@ Before opening a PR run at least: `pnpm typecheck && pnpm test && pnpm build && 
 | `src/gateway/` | `/v1/*` auth, rotation, pass-through proxy, `/v1/models` |
 | `src/admin/` | `/admin/api/*` (auth, providers, models, keys, logs, settings), scheduler |
 | `web/` | React 19 + Tailwind dashboard (Vite root, builds to `web/dist`) |
-| `scripts/` | e2e, live check, mock upstream, commit-message linter, screenshots |
-| `tests/` | vitest unit tests |
+| `scripts/` | e2e, live check, mock upstream, commit-message linter, doc-drift checker, screenshots |
+| `tests/` | vitest unit tests (incl. `tooling.test.ts` for the repo scripts) |
 | `docs/` | `SPEC.md` (contract), `API.md` (gateway reference), screenshots |
 | `.github/workflows/` | CI |
 
@@ -89,8 +96,13 @@ Before opening a PR run at least: `pnpm typecheck && pnpm test && pnpm build && 
 ```
 
 Allowed types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`.
-Scopes are optional (examples: `gateway`, `admin`, `web`, `db`, `ci`, `docs`, `repo`).
-The PR title is linted too because squash merges use it verbatim.
+Scopes are optional (examples: `gateway`, `admin`, `web`, `db`, `ci`, `docs`, `repo`) and must match
+`[a-z0-9][a-z0-9._/-]*`. The description must start with a lowercase letter (Unicode-aware: `Ä`, `修正` and
+emoji-leading descriptions are rejected), must not end with a period and the whole subject is ≤ 100 chars.
+Real merge commits are excluded via `git log --no-merges`; `fixup!`/`squash!`/`amend!` and the tooling's own
+`Revert "…"`/`Initial commit` subjects are skipped. The PR title is linted too because squash merges use it
+verbatim, and CI lints pushes to `main` as well as PRs. An explicitly supplied base/head range that contains
+zero commits fails instead of passing an empty check.
 
 ## PR workflow
 
@@ -102,5 +114,7 @@ the required checks (`Commit messages`, `Lint & test`, `Build & e2e`), then squa
 - Editing `dist/`, `web/dist/`, `data/` or `tmp/` (generated, git-ignored).
 - Committing `.env`, database files, provider keys or dashboard session secrets.
 - Bypassing the repository layer with ad-hoc SQL outside `src/admin`-level read helpers.
+- Weakening the enforcement scripts to make them pass: `pnpm check:docs`, the commit-message linter and the
+  e2e single-log-row assertions must report real problems. Fix the docs/code, not the checker.
 - Adding Chinese/Japanese/Vietnamese comments or UI copy to code that is otherwise English.
 - Force-pushing `main` (blocked by protection) or disabling CI checks to merge.

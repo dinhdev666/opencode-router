@@ -6,12 +6,17 @@ import { ApiError } from '../util/errors.js';
 export const NO_API_KEY_MESSAGE =
   'No gateway API key configured. Create one in the dashboard (API Keys tab).';
 
-/** Reads the gateway key from `Authorization: Bearer <key>` or `x-api-key`. */
+/**
+ * Reads the gateway key from `Authorization: Bearer <key>` or `x-api-key`.
+ * GW-13: any other `Authorization` scheme (Basic, Digest, a bare token) is treated
+ * as absent instead of being used verbatim as the key — SPEC §Auth documents
+ * `Bearer` or `x-api-key` only.
+ */
 export function extractApiKey(headers: IncomingHttpHeaders): string | null {
   const authorization = headers.authorization;
   if (typeof authorization === 'string' && authorization.trim().length > 0) {
     const match = /^bearer\s+(.+)$/i.exec(authorization.trim());
-    const token = (match?.[1] ?? authorization).trim();
+    const token = match?.[1]?.trim() ?? '';
     if (token.length > 0) return token;
   }
   const headerKey = headers['x-api-key'];

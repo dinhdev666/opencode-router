@@ -40,6 +40,8 @@ interface CheckResult {
 const results: CheckResult[] = [];
 let cookie = '';
 let gatewayKey = '';
+/** Mock upstream counters captured right after the round-robin loop (reset inside it). */
+let roundRobinServed = { a: 0, b: 0 };
 
 function record(name: string, ok: boolean, detail: string, ms: number): void {
   results.push({ name, ok, detail, ms });
@@ -60,10 +62,38 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Fails fast when a fixed e2e port is already taken by a stray process. */
+async function assertPortFree(port: number): Promise<void> {
+  await new Promise<void>((resolvePort, rejectPort) => {
+    const probe = createNetServer();
+    probe.once('error', (error: NodeJS.ErrnoException) => {
+      rejectPort(
+        new Error(
+          error.code === 'EADDRINUSE'
+            ? `port ${port} is already in use; stop that process or override the E2E_*_PORT env vars`
+            : `port ${port}: ${error.message}`,
+        ),
+      );
+    });
+    probe.listen(port, '127.0.0.1', () => probe.close(() => resolvePort()));
+  });
+}
+
+/**
+ * Waits for an HTTP endpoint while watching the child process: a server that dies during
+ * boot must report why immediately instead of burning the 30 s readiness timeout.
+ */
+async function waitForReady(url: string, child: ChildProcess, label: string, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastError = 'timeout';
   while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`${label} exited (code=${child.exitCode}, signal=${child.signalCode}) before ${url} became ready`);
+    }
     try {
       const response = await fetch(url);
       if (response.ok) return;
@@ -71,13 +101,9 @@ async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
     }
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await sleep(150);
   }
   throw new Error(`${url} not ready: ${lastError}`);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** Requests, then waits for the single log row (written in a `finally`) to land. */
@@ -95,6 +121,17 @@ async function waitForLogTotal(expected: number, timeoutMs = 5_000): Promise<num
     await sleep(100);
   }
   return last;
+}
+
+/**
+ * Waits for the expected row count, then re-reads it after a settle window. A duplicate
+ * row written slightly later (double `insertLog`) must fail the check, not flake past it.
+ */
+async function waitForLogTotalStable(expected: number, settleMs = 1_000): Promise<number> {
+  const reached = await waitForLogTotal(expected);
+  if (reached !== expected) return reached;
+  await sleep(settleMs);
+  return logTotal();
 }
 
 interface LogRow {
@@ -116,6 +153,17 @@ async function findLogByUserAgent(marker: string, timeoutMs = 8_000): Promise<Lo
     const body = await adminJson<{ logs: LogRow[] }>('/logs?limit=10');
     const row = body.logs.find((log) => log.userAgent === marker);
     if (row) return row;
+    await sleep(150);
+  }
+  return null;
+}
+
+/** Polls `/logs/:id` (the row is written in a `finally`, so it can lag the response). */
+async function findLogById(id: string, timeoutMs = 8_000): Promise<LogRow | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const response = await admin(`/logs/${id}`);
+    if (response.ok) return ((await response.json()) as { log: LogRow }).log;
     await sleep(150);
   }
   return null;
@@ -301,7 +349,7 @@ async function withAltServer(env: Record<string, string>, fn: (base: string) => 
   });
   collect(child);
   try {
-    await waitFor(`${base}/health`);
+    await waitForReady(`${base}/health`, child, `alt server on ${port}`);
     await fn(base);
   } finally {
     await stop(child);
@@ -322,13 +370,18 @@ async function freePort(): Promise<number> {
   });
 }
 
-/** Logs into an auxiliary server with the default password and returns its cookie. */
-async function altLogin(base: string): Promise<string> {
-  const response = await fetch(`${base}/admin/api/login`, {
+/** POSTs the default password to an auxiliary server (extra headers allow cookie-flag probes). */
+async function altLoginResponse(base: string, headers: Record<string, string> = {}): Promise<Response> {
+  return fetch(`${base}/admin/api/login`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify({ password: '123456' }),
   });
+}
+
+/** Logs into an auxiliary server with the default password and returns its cookie. */
+async function altLogin(base: string, headers: Record<string, string> = {}): Promise<string> {
+  const response = await altLoginResponse(base, headers);
   assert(response.ok, `alt login failed: ${response.status}`);
   return extractCookie(response.headers.get('set-cookie'));
 }
@@ -413,12 +466,24 @@ function extractCookie(setCookie: string | null): string {
   return setCookie.split(';')[0]!;
 }
 
+/** Reads a `Set-Cookie` attribute (`''` for valueless flags such as `HttpOnly`). */
+function cookieAttribute(setCookie: string | null, name: string): string | null {
+  assert(setCookie, 'missing set-cookie header');
+  for (const part of setCookie.split(';').slice(1)) {
+    const [key, ...valueParts] = part.trim().split('=');
+    if (key!.toLowerCase() === name.toLowerCase()) return valueParts.join('=');
+  }
+  return null;
+}
+
 /* ---------------------------------------------------------------------- main */
 
 async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), 'okr-e2e-'));
   const children: ChildProcess[] = [];
   try {
+    // Fail fast (and with a usable message) when a stray process holds a fixed port.
+    await Promise.all([assertPortFree(PORT), assertPortFree(MOCK_A_PORT), assertPortFree(MOCK_B_PORT)]);
     const mockA = startMock(MOCK_A_PORT, 'mockA');
     const mockB = startMock(MOCK_B_PORT, 'mockB');
     const server = startServer(dataDir);
@@ -426,7 +491,11 @@ async function main(): Promise<void> {
     collect(mockA);
     collect(mockB);
     collect(server);
-    await Promise.all([waitFor(`${MOCK_A.replace('/v1', '')}/__stats`), waitFor(`${MOCK_B.replace('/v1', '')}/__stats`), waitFor(`${BASE}/health`)]);
+    await Promise.all([
+      waitForReady(`${MOCK_A.replace('/v1', '')}/__stats`, mockA, 'mockA'),
+      waitForReady(`${MOCK_B.replace('/v1', '')}/__stats`, mockB, 'mockB'),
+      waitForReady(`${BASE}/health`, server, 'server'),
+    ]);
     console.log(`\nOpenCode Router e2e — server ${BASE}, mocks ${MOCK_A} / ${MOCK_B}, data ${dataDir}\n`);
 
     /* ------------------------------------------------------------ routing/health */
@@ -492,6 +561,45 @@ async function main(): Promise<void> {
       assert(response.ok, `status ${response.status}`);
       cookie = extractCookie(response.headers.get('set-cookie'));
       return 'session cookie issued';
+    });
+
+    await check('session cookie carries HttpOnly, SameSite=Lax, Path=/ and Max-Age', async () => {
+      const response = await admin('/login', { body: { password: '123456' }, auth: false });
+      const setCookie = response.headers.get('set-cookie');
+      assert(response.ok, `login failed: ${response.status}`);
+      assert(cookieAttribute(setCookie, 'HttpOnly') === '', `HttpOnly missing: ${setCookie}`);
+      assert(
+        (cookieAttribute(setCookie, 'SameSite') ?? '').toLowerCase() === 'lax',
+        `SameSite=Lax missing: ${setCookie}`,
+      );
+      assert(cookieAttribute(setCookie, 'Path') === '/', `Path=/ missing: ${setCookie}`);
+      const maxAge = Number(cookieAttribute(setCookie, 'Max-Age'));
+      assert(Number.isFinite(maxAge) && maxAge > 600_000, `Max-Age missing/too small: ${setCookie}`);
+      assert(cookieAttribute(setCookie, 'Secure') === null, `plain-http login must not set Secure: ${setCookie}`);
+      return `HttpOnly, SameSite=Lax, Max-Age=${maxAge}`;
+    });
+
+    await check('Secure cookie requires a trusted x-forwarded-proto', async () => {
+      let detail = '';
+      await withAltServer({ TRUST_PROXY: 'true' }, async (base) => {
+        const trusted = await altLoginResponse(base, { 'x-forwarded-proto': 'https' });
+        assert(trusted.ok, `trusted login failed: ${trusted.status}`);
+        assert(
+          cookieAttribute(trusted.headers.get('set-cookie'), 'Secure') === '',
+          `TRUST_PROXY=true + x-forwarded-proto=https must set Secure: ${trusted.headers.get('set-cookie')}`,
+        );
+        detail = 'trusted proxy → Secure';
+      });
+      await withAltServer({}, async (base) => {
+        const untrusted = await altLoginResponse(base, { 'x-forwarded-proto': 'https' });
+        assert(untrusted.ok, `untrusted login failed: ${untrusted.status}`);
+        assert(
+          cookieAttribute(untrusted.headers.get('set-cookie'), 'Secure') === null,
+          `untrusted x-forwarded-proto must not set Secure: ${untrusted.headers.get('set-cookie')}`,
+        );
+        detail += ', no TRUST_PROXY → no Secure';
+      });
+      return detail;
     });
 
     await check('dashboard becomes reachable after login', async () => {
@@ -636,6 +744,51 @@ async function main(): Promise<void> {
       return 'x-api-key accepted';
     });
 
+    await check('revoked gateway key → 401 invalid_api_key with exactly one log row', async () => {
+      const created = await adminJson<{ key: { id: string }; plaintext: string }>('/keys', { body: { name: 'revoked-e2e' } });
+      try {
+        const before = await gateway('/v1/chat/completions', {
+          key: created.plaintext,
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+        });
+        assert(before.ok, `fresh key was rejected (${before.status})`);
+        await adminJson(`/keys/${created.key.id}/revoke`, { method: 'POST' });
+        const total = await logTotal();
+        const response = await gateway('/v1/chat/completions', {
+          key: created.plaintext,
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }] },
+        });
+        const body = (await response.json()) as { error?: { code?: string } };
+        assert(response.status === 401, `expected 401, got ${response.status}`);
+        assert(body.error?.code === 'invalid_api_key', `unexpected code ${body.error?.code}`);
+        const after = await waitForLogTotalStable(total + 1);
+        assert(after === total + 1, `expected exactly one new log row, delta=${after - total}`);
+        return '401 invalid_api_key, log delta 1';
+      } finally {
+        await adminJson(`/keys/${created.key.id}`, { method: 'DELETE' });
+      }
+    });
+
+    await check('disabled gateway key → 401 invalid_api_key with exactly one log row', async () => {
+      const created = await adminJson<{ key: { id: string }; plaintext: string }>('/keys', { body: { name: 'disabled-e2e' } });
+      try {
+        await adminJson(`/keys/${created.key.id}`, { method: 'PATCH', body: { enabled: false } });
+        const total = await logTotal();
+        const response = await gateway('/v1/chat/completions', {
+          key: created.plaintext,
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }] },
+        });
+        const body = (await response.json()) as { error?: { code?: string } };
+        assert(response.status === 401, `expected 401, got ${response.status}`);
+        assert(body.error?.code === 'invalid_api_key', `unexpected code ${body.error?.code}`);
+        const after = await waitForLogTotalStable(total + 1);
+        assert(after === total + 1, `expected exactly one new log row, delta=${after - total}`);
+        return '401 invalid_api_key, log delta 1';
+      } finally {
+        await adminJson(`/keys/${created.key.id}`, { method: 'DELETE' });
+      }
+    });
+
     await check('unauthenticated malformed JSON: 401 missing_api_key, one log row, one start/end pair', async () => {
       const feed = await openEventFeed();
       // Give the SSE listener a moment to attach before the request fires.
@@ -647,7 +800,7 @@ async function main(): Promise<void> {
         const body = (await response.json()) as { error?: { code?: string } };
         assert(response.status === 401, `expected 401 (auth before body parsing), got ${response.status}`);
         assert(body.error?.code === 'missing_api_key', `unexpected code ${body.error?.code}`);
-        const after = await waitForLogTotal(before + 1);
+        const after = await waitForLogTotalStable(before + 1);
         assert(after === before + 1, `expected exactly one new log row, delta=${after - before}`);
         const deadline = Date.now() + 3_000;
         while (Date.now() < deadline) {
@@ -675,7 +828,7 @@ async function main(): Promise<void> {
       const body = (await response.json()) as { error?: { code?: string; type?: string } };
       assert(response.status === 400, `expected 400, got ${response.status}`);
       assert(body.error?.code === 'invalid_request', `unexpected code ${body.error?.code}`);
-      const after = await waitForLogTotal(before + 1);
+      const after = await waitForLogTotalStable(before + 1);
       assert(after === before + 1, `expected exactly one new log row, delta=${after - before}`);
       return '400 invalid_request, log delta 1';
     });
@@ -727,7 +880,7 @@ async function main(): Promise<void> {
       assert(typeof body.data[0]!.reasoning === 'object', 'expected reasoning metadata');
       assert(response.headers.get('x-opencode-router-request-id'), 'missing router request id header');
       assert(response.headers.get('x-opencode-router-provider') === null, 'models list must not carry a provider header');
-      const after = await waitForLogTotal(before + 1);
+      const after = await waitForLogTotalStable(before + 1);
       assert(after === before + 1, `expected one log row for /v1/models, delta=${after - before}`);
       return `${body.data.length} models, request-id + 1 log row`;
     });
@@ -751,7 +904,7 @@ async function main(): Promise<void> {
       const body = (await response.json()) as { error?: { code?: string } };
       assert(response.status === 404, `expected 404, got ${response.status}`);
       assert(body.error?.code === 'model_not_found', `unexpected code ${body.error?.code}`);
-      const after = await waitForLogTotal(before + 1);
+      const after = await waitForLogTotalStable(before + 1);
       assert(after === before + 1, `expected one log row, delta=${after - before}`);
       return '404 model_not_found + 1 log row';
     });
@@ -782,19 +935,74 @@ async function main(): Promise<void> {
       assert(response.ok, `status ${response.status}`);
       assert(type.includes('text/event-stream'), `content-type ${type}`);
       assert(text.includes('chat.completion.chunk'), 'expected chat.completion.chunk frames');
+      assert(!text.includes('x_opencode'), 'x_opencode leaked into the chat SSE stream');
       const usageFrame = sseEvents(text).find((event) => event.usage) as { usage?: { total_tokens?: number } } | undefined;
       assert(usageFrame?.usage?.total_tokens, 'expected a usage frame in the stream');
       return `${sseEvents(text).length} frames, usage=${usageFrame.usage.total_tokens}`;
     });
 
-    await check('chat stream injects include_usage when absent', async () => {
+    await check('chat stream injects include_usage when absent (mock emits usage only when asked)', async () => {
       const response = await gateway('/v1/chat/completions', {
         body: { model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: true, max_tokens: 8 },
       });
       const text = await response.text();
       const usage = (sseEvents(text).find((event) => event.usage) as { usage?: unknown } | undefined)?.usage;
       assert(usage, 'gateway did not request/forward usage');
-      return 'usage forwarded';
+      return 'usage forwarded without client stream_options';
+    });
+
+    await check('chat stream keeps an explicit include_usage and never fabricates usage', async () => {
+      const explicit = await gateway('/v1/chat/completions', {
+        body: {
+          model: MODEL,
+          messages: [{ role: 'user', content: 'hi' }],
+          stream: true,
+          stream_options: { include_usage: true },
+          max_tokens: 8,
+        },
+      });
+      const explicitText = await explicit.text();
+      assert(explicit.ok, `status ${explicit.status}`);
+      assert(
+        sseEvents(explicitText).some((event) => event.usage),
+        'explicit include_usage=true did not reach the upstream',
+      );
+
+      // The mock now omits usage entirely: the gateway must forward that absence
+      // instead of inventing a usage frame.
+      await mockControl(MOCK_A_PORT, { omitUsage: true });
+      try {
+        const suppressed = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: true, max_tokens: 8 },
+        });
+        const suppressedText = await suppressed.text();
+        assert(suppressed.ok, `status ${suppressed.status}`);
+        assert(
+          !sseEvents(suppressedText).some((event) => event.usage),
+          'gateway fabricated a usage frame the upstream never sent',
+        );
+        return 'explicit include_usage honoured, absent usage not invented';
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+      }
+    });
+
+    await check('chat stream strips an x_opencode key injected into an SSE frame', async () => {
+      await mockControl(MOCK_A_PORT, { chatStreamXOpencode: true });
+      try {
+        const response = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], stream: true, max_tokens: 8 },
+        });
+        const text = await response.text();
+        assert(response.ok, `status ${response.status}`);
+        assert(!text.includes('x_opencode'), 'x_opencode leaked from a chat SSE frame');
+        assert(!text.includes('ses_mock_stream_should_be_stripped'), 'provider session id leaked from an SSE frame');
+        assert(sseEvents(text).length >= 3, 'frames were dropped while stripping x_opencode');
+        assert(text.includes('chat.completion.chunk'), 'stream lost its chat chunks');
+        return `${sseEvents(text).length} frames, injected x_opencode stripped`;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+      }
     });
 
     /* ------------------------------------------------------ OpenAI responses */
@@ -804,6 +1012,7 @@ async function main(): Promise<void> {
       assert(response.ok, `status ${response.status}`);
       assert(body.object === 'response', `unexpected object ${body.object}`);
       assert(body.output_text === 'responses', `unexpected text ${body.output_text}`);
+      assert(!JSON.stringify(body).includes('x_opencode'), 'x_opencode leaked from the responses body');
       return `status=${body.status} text=${body.output_text}`;
     });
 
@@ -813,6 +1022,7 @@ async function main(): Promise<void> {
       assert(response.ok, `status ${response.status}`);
       assert(text.includes('response.created'), 'expected response.created');
       assert(text.includes('response.completed'), 'expected response.completed');
+      assert(!text.includes('x_opencode'), 'x_opencode leaked into the responses SSE stream');
       const completed = sseEvents(text).find((event) => event.type === 'response.completed') as
         | { response?: { usage?: { total_tokens?: number } } }
         | undefined;
@@ -829,6 +1039,7 @@ async function main(): Promise<void> {
       assert(response.ok, `status ${response.status}`);
       assert(body.type === 'message', `unexpected type ${body.type}`);
       assert(body.content?.[0]?.text === 'messages', `unexpected text ${JSON.stringify(body.content)}`);
+      assert(!JSON.stringify(body).includes('x_opencode'), 'x_opencode leaked from the messages body');
       return `type=message blocks=${body.content.length}`;
     });
 
@@ -840,6 +1051,7 @@ async function main(): Promise<void> {
       assert(response.ok, `status ${response.status}`);
       assert(text.includes('message_start'), 'expected message_start');
       assert(text.includes('message_stop'), 'expected message_stop');
+      assert(!text.includes('x_opencode'), 'x_opencode leaked into the messages SSE stream');
       const delta = sseEvents(text).find((event) => event.type === 'message_delta') as
         | { usage?: { output_tokens?: number } }
         | undefined;
@@ -1073,23 +1285,39 @@ async function main(): Promise<void> {
     });
 
     await check('round-robin distributes across both providers', async () => {
+      // Reset the mock counters first: without this the previous checks' traffic would
+      // satisfy the assertions below even if this loop only ever hit one provider.
+      await mockControl(MOCK_A_PORT, { reset: true });
+      await mockControl(MOCK_B_PORT, { reset: true });
       for (let index = 0; index < 6; index += 1) {
         const response = await gateway('/v1/chat/completions', {
           body: { model: MODEL, messages: [{ role: 'user', content: `ping ${index}` }], max_tokens: 8 },
         });
         assert(response.ok, `request ${index} failed with ${response.status}`);
       }
+      roundRobinServed = { a: (await mockStats(MOCK_A_PORT)).served, b: (await mockStats(MOCK_B_PORT)).served };
+      assert(
+        roundRobinServed.a >= 1 && roundRobinServed.b >= 1,
+        `expected both providers to serve, got A=${roundRobinServed.a} B=${roundRobinServed.b}`,
+      );
+      assert(
+        roundRobinServed.a + roundRobinServed.b === 6,
+        `expected exactly 6 upstream calls, got A=${roundRobinServed.a} B=${roundRobinServed.b}`,
+      );
       const stats = await adminJson<{ byProvider: Array<{ providerId: string }> }>('/stats?window=1h');
       const ids = new Set(stats.byProvider.map((entry) => entry.providerId));
       assert(ids.has('primary') && ids.has('secondary'), `expected both providers, got ${[...ids].join(',') || 'none'}`);
-      return `providers used: ${[...ids].sort().join(', ')}`;
+      return `providers used: ${[...ids].sort().join(', ')} (A=${roundRobinServed.a} B=${roundRobinServed.b})`;
     });
 
     await check('mock upstreams actually served the traffic', async () => {
       const a = await mockStats(MOCK_A_PORT);
       const b = await mockStats(MOCK_B_PORT);
-      assert(a.served >= 3 && b.served >= 3, `expected both mocks used, got A=${a.served} B=${b.served}`);
-      return `A=${a.served} B=${b.served}`;
+      assert(
+        a.served === roundRobinServed.a && b.served === roundRobinServed.b,
+        `unexpected extra upstream traffic since the round-robin loop: A=${a.served} B=${b.served}`,
+      );
+      return `A=${a.served} B=${b.served} (6 round-robin calls, no retries)`;
     });
 
     /* ------------------------------------------------------------ stream fidelity */
@@ -1130,7 +1358,7 @@ async function main(): Promise<void> {
           );
         });
         const row = await findLogByUserAgent(marker);
-        if (!row) return 'skipped: server never logged the aborted request';
+        assert(row, 'server never logged the aborted request');
         assert(row.status === 499, `expected status 499, got ${row.status} (errorCode=${row.errorCode})`);
         assert(row.errorCode === 'client_aborted', `expected errorCode client_aborted, got ${row.errorCode}`);
         assert(row.ok === false, 'aborted request must not be ok');
@@ -1249,6 +1477,99 @@ async function main(): Promise<void> {
       }
     });
 
+    await check('non-retryable 400 → single attempt, no other provider burned', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      await mockControl(MOCK_B_PORT, { reset: true });
+      await mockControl(MOCK_A_PORT, { alwaysStatus: 400 });
+      // Deterministic order: the round-robin cursor is process state from earlier checks.
+      await adminJson('/settings', { method: 'PATCH', body: { rotation_strategy: 'priority' } });
+      await adminJson('/providers', { body: { id: 'nr-400', name: 'NR 400', baseUrl: MOCK_A, apiKey: MOCK_KEY, priority: 1 } });
+      await adminJson('/providers', { body: { id: 'nr-healthy', name: 'NR Healthy', baseUrl: MOCK_B, apiKey: MOCK_KEY, priority: 2 } });
+      try {
+        let detail = '';
+        await withOnlyProviders(['nr-400', 'nr-healthy'], async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'client error' }], max_tokens: 8 },
+          });
+          const body = (await response.json()) as { error?: { code?: string } };
+          assert(response.status === 400, `expected 400, got ${response.status}: ${JSON.stringify(body).slice(0, 150)}`);
+          assert(body.error?.code === 'provider.free-limit', `unexpected code ${body.error?.code}`);
+          const attempts = Number(response.headers.get('x-opencode-router-attempts'));
+          assert(attempts === 1, `expected exactly 1 attempt for a client error, got ${attempts}`);
+          const healthyTraffic = await mockStats(MOCK_B_PORT);
+          assert(healthyTraffic.served === 0, `a client error burned another provider (mockB served ${healthyTraffic.served})`);
+          detail = '400, attempts=1, second provider untouched';
+        });
+        return detail;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+        await adminJson('/settings', { method: 'PATCH', body: { rotation_strategy: 'round-robin' } });
+        await adminJson('/providers/nr-400', { method: 'DELETE' });
+        await adminJson('/providers/nr-healthy', { method: 'DELETE' });
+      }
+    });
+
+    await check('503 failover: retryable upstream error moves to the next provider', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      await mockControl(MOCK_B_PORT, { reset: true });
+      await mockControl(MOCK_A_PORT, { alwaysStatus: 503 });
+      await adminJson('/settings', { method: 'PATCH', body: { rotation_strategy: 'priority' } });
+      await adminJson('/providers', { body: { id: 'fo503-a', name: 'FO503 A', baseUrl: MOCK_A, apiKey: MOCK_KEY, priority: 1 } });
+      await adminJson('/providers', { body: { id: 'fo503-b', name: 'FO503 B', baseUrl: MOCK_B, apiKey: MOCK_KEY, priority: 2 } });
+      try {
+        let detail = '';
+        await withOnlyProviders(['fo503-a', 'fo503-b'], async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+          });
+          const body = (await response.json()) as { choices?: Array<{ message?: { content?: string } }> };
+          assert(response.ok, `expected failover success, got ${response.status}: ${JSON.stringify(body).slice(0, 150)}`);
+          assert((body.choices?.[0]?.message?.content ?? '').includes('mockB'), 'the healthy provider did not serve the failover');
+          const attempts = Number(response.headers.get('x-opencode-router-attempts'));
+          assert(attempts === 2, `expected 2 attempts, got ${attempts}`);
+          detail = '503 → next provider, attempts=2';
+        });
+        return detail;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+        await adminJson('/settings', { method: 'PATCH', body: { rotation_strategy: 'round-robin' } });
+        await adminJson('/providers/fo503-a', { method: 'DELETE' });
+        await adminJson('/providers/fo503-b', { method: 'DELETE' });
+      }
+    });
+
+    await check('short request_timeout_ms → 504 upstream_timeout, logged and attributed', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      await mockControl(MOCK_A_PORT, { delayMs: 5_000 });
+      await adminJson('/settings', { method: 'PATCH', body: { request_timeout_ms: '1500' } });
+      await adminJson('/providers', { body: { id: 'slow-a', name: 'Slow A', baseUrl: MOCK_A, apiKey: MOCK_KEY, priority: 1 } });
+      try {
+        let detail = '';
+        await withOnlyProviders(['slow-a'], async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'too slow' }], max_tokens: 8 },
+          });
+          const body = (await response.json()) as { error?: { code?: string } };
+          assert(response.status === 504, `expected 504, got ${response.status}: ${JSON.stringify(body).slice(0, 150)}`);
+          assert(body.error?.code === 'upstream_timeout', `unexpected code ${body.error?.code}`);
+          const requestId = response.headers.get('x-opencode-router-request-id');
+          assert(requestId, 'missing request id on the timeout response');
+          const row = await findLogById(requestId);
+          assert(row, 'the timed-out request was never logged');
+          assert(row.status === 504, `log status=${row.status}`);
+          assert(row.errorCode === 'upstream_timeout', `log errorCode=${row.errorCode}`);
+          assert(row.attempts === 1, `log attempts=${row.attempts}, expected 1`);
+          assert(row.providerId === 'slow-a', `timed-out attempt not attributed: ${row.providerId}`);
+          detail = '504 upstream_timeout, attempts=1, attributed to slow-a';
+        });
+        return detail;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+        await adminJson('/providers/slow-a', { method: 'DELETE' });
+        await adminJson('/settings', { method: 'PATCH', body: { request_timeout_ms: '600000' } });
+      }
+    });
+
     await check('Retry-After longer than the configured cooldown is honoured', async () => {
       await mockControl(MOCK_A_PORT, { reset: true });
       await mockControl(MOCK_A_PORT, { retryAfterSeconds: 2 });
@@ -1306,7 +1627,14 @@ async function main(): Promise<void> {
         const body = (await response.json()) as { error?: { code?: string } };
         assert(response.status === 429, `expected 429, got ${response.status}`);
         assert(body.error?.code === 'all_providers_rate_limited', `unexpected code ${body.error?.code}`);
-        return '429 all_providers_rate_limited';
+        const retryAfter = Number(response.headers.get('retry-after'));
+        assert(Number.isInteger(retryAfter) && retryAfter >= 1, `retry-after header=${response.headers.get('retry-after')}`);
+        const cooldownUntil = Number(response.headers.get('x-opencode-router-cooldown-until'));
+        assert(
+          Number.isFinite(cooldownUntil) && cooldownUntil > Date.now(),
+          `x-opencode-router-cooldown-until=${response.headers.get('x-opencode-router-cooldown-until')}`,
+        );
+        return `429 all_providers_rate_limited, retry-after=${retryAfter}s, cooldown-until set`;
       } finally {
         await mockControl(MOCK_A_PORT, { reset: true });
         await mockControl(MOCK_B_PORT, { reset: true });
@@ -1335,14 +1663,20 @@ async function main(): Promise<void> {
         body.logs.filter((log) => log.ok && log.attempts > 0).every((log) => log.providerName !== null),
         'expected provider attribution on successful proxied rows',
       );
-      // `/v1/models*` is now logged too (FIX-16): one row per metadata read, no provider.
-      const modelsRows = body.logs.filter((log) => log.attempts === 0 && log.ok);
-      assert(modelsRows.length > 0, 'expected /v1/models metadata reads to produce log rows');
-      assert(
-        modelsRows.every((log) => log.providerId === null && log.providerName === null && log.surface === 'chat'),
-        'models rows must have attempts=0, no provider attribution and the chat surface',
-      );
-      return `total=${body.total} (${modelsRows.length} models rows)`;
+      // `/v1/models*` is logged too (FIX-16). Identify the row by the captured router
+      // request id instead of guessing from `attempts === 0`, which also matches
+      // rejected/unauthenticated rows.
+      const modelsResponse = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}` } });
+      const modelsRequestId = modelsResponse.headers.get('x-opencode-router-request-id');
+      assert(modelsResponse.ok, `models list failed: ${modelsResponse.status}`);
+      assert(modelsRequestId, 'models response is missing x-opencode-router-request-id');
+      await modelsResponse.text();
+      const modelsRow = await findLogById(modelsRequestId);
+      assert(modelsRow, `no log row recorded for the /v1/models request ${modelsRequestId}`);
+      assert(modelsRow.attempts === 0, `models row attempts=${modelsRow.attempts}, expected 0`);
+      assert(modelsRow.providerId === null && modelsRow.providerName === null, 'models rows must not carry provider attribution');
+      assert(modelsRow.surface === 'chat', `models row surface=${modelsRow.surface}, expected chat`);
+      return `total=${body.total} (models row ${modelsRequestId.slice(0, 8)}: attempts=0, no provider)`;
     });
 
     await check('stats overview aggregates traffic', async () => {
@@ -1510,6 +1844,57 @@ async function main(): Promise<void> {
         detail = '400 invalid_request (loopback provider refused)';
       });
       return detail;
+    });
+
+    await check('login brute-force guard → 429 with Retry-After after 10 failures', async () => {
+      let detail = '';
+      await withAltServer({}, async (base) => {
+        const statuses: number[] = [];
+        for (let index = 0; index < 11; index += 1) {
+          const response = await fetch(`${base}/admin/api/login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ password: `wrong-${index}` }),
+          });
+          statuses.push(response.status);
+          if (response.status === 429) {
+            const body = (await response.json()) as { error?: { code?: string; retryAfter?: number } };
+            assert(body.error?.code === 'too_many_attempts', `unexpected code ${body.error?.code}`);
+            const retryAfter = body.error?.retryAfter;
+            assert(typeof retryAfter === 'number' && retryAfter >= 1, `body retryAfter=${retryAfter}`);
+            assert(
+              response.headers.get('retry-after') === String(retryAfter),
+              `retry-after header ${response.headers.get('retry-after')} != body retryAfter ${retryAfter}`,
+            );
+          } else {
+            // Drain the body so the connection can be reused.
+            await response.text();
+          }
+        }
+        assert(
+          statuses.slice(0, 10).every((status) => status === 401),
+          `expected ten 401s first, got ${statuses.join(',')}`,
+        );
+        assert(statuses[10] === 429, `expected the 11th attempt to be 429, got ${statuses.join(',')}`);
+        detail = '401×10 then 429 with Retry-After header + body retryAfter';
+      });
+      return detail;
+    });
+
+    await check('no provider key material in any admin response', async () => {
+      const endpoints = ['/providers', '/bootstrap', '/models', '/keys', '/settings', '/logs?limit=200', '/audit?limit=200', '/stats?window=1h'];
+      for (const endpoint of endpoints) {
+        const response = await admin(endpoint);
+        assert(response.ok, `${endpoint} → ${response.status}`);
+        const text = await response.text();
+        assert(!text.includes(MOCK_KEY), `${endpoint} leaked the provider API key`);
+        assert(!text.includes('"apiKey"'), `${endpoint} exposes a raw apiKey field`);
+      }
+      const exportJson = await admin('/logs/export?format=json');
+      assert(exportJson.ok, `log export ${exportJson.status}`);
+      const exportText = await exportJson.text();
+      assert(!exportText.includes(MOCK_KEY), 'log export leaked the provider API key');
+      return `${endpoints.length} admin endpoints + log export clean`;
     });
 
     await check('rotate-secret refuses with 409 when ROUTER_SECRET is set and keeps sessions', async () => {

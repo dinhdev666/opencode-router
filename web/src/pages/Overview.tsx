@@ -7,6 +7,7 @@ import {
   Cpu,
   Gauge,
   Hash,
+  KeyRound,
   Layers,
   RefreshCw,
   Server,
@@ -18,13 +19,13 @@ import { PageHeader, SectionCard } from '../components/ui/Card';
 import { KpiCard } from '../components/KpiCard';
 import { AreaChart } from '../components/charts/AreaChart';
 import { Donut } from '../components/charts/Donut';
-import { Bars } from '../components/charts/Bars';
+import { Bars, RankedBars } from '../components/charts/Bars';
 import { IconButton } from '../components/ui/Button';
 import { HttpStatusPill, Pill, ProviderStatusPill, StatusDot } from '../components/ui/Badge';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
 import { SegmentedControl } from '../components/ui/misc';
 import { SetupBanner } from '../components/SetupBanner';
-import { useReadiness } from '../lib/readiness';
+import { useReadiness, useRealtimeState } from '../lib/readiness';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { api } from '../lib/api';
 import {
@@ -58,11 +59,7 @@ const WINDOW_BUCKET_MS: Record<StatsWindow, number> = {
 };
 
 function activityLabel(item: ActivityItem): string {
-  if (item.title) return item.title;
-  if (item.message) return item.message;
-  if (item.detail) return item.detail;
-  const kind = item.kind ?? item.type ?? 'event';
-  return item.state ? `${kind} · ${item.state}` : kind;
+  return item.title;
 }
 
 function feedBuckets(feed: RequestLog[], bucketMs: number): StatsSeriesPoint[] {
@@ -98,12 +95,17 @@ function mergeSeries(series: StatsSeriesPoint[], feed: RequestLog[]): StatsSerie
 
 export function OverviewPage(): ReactNode {
   useDocumentTitle('Overview · OpenCode Router');
-  const { realtime, bootstrap } = useReadiness();
+  const { bootstrap } = useReadiness();
+  const realtime = useRealtimeState();
   const now = useNow(1000);
   const [windowKey, setWindowKey] = useState<StatsWindow>('24h');
 
   const statsResource = useResource((signal) => api.stats(windowKey, signal), [windowKey], { pollMs: 5000 });
-  const activityResource = useResource((signal) => api.activity(12, signal), [], { pollMs: 15_000 });
+  // `/activity` is only a fallback for the feed: while SSE is healthy the poll is dead
+  // weight, and it costs two full log scans per tick server-side.
+  const activityResource = useResource((signal) => api.activity(12, signal), [], {
+    pollMs: realtime.mode === 'sse' ? 0 : 15_000,
+  });
 
   const stats = statsResource.data;
   const series = stats?.series ?? [];
@@ -143,6 +145,27 @@ export function OverviewPage(): ReactNode {
   const loading = statsResource.loading && !stats;
   const topModels = stats?.byModel ?? [];
   const maxModelRequests = Math.max(1, ...topModels.map((entry) => entry.requests));
+
+  const providerBars = useMemo(
+    () =>
+      (stats?.byProvider ?? []).map((entry) => ({
+        label: entry.providerName || entry.providerId || 'unknown',
+        value: entry.requests,
+        tone: entry.errors > 0 ? ('warn' as const) : ('accent' as const),
+        hint: `${formatNumber(entry.errors)} errors · avg ${formatDuration(entry.avgLatencyMs)}`,
+      })),
+    [stats?.byProvider],
+  );
+
+  const keyBars = useMemo(
+    () =>
+      (stats?.byKey ?? []).map((entry) => ({
+        label: entry.keyName || entry.keyId || 'unknown',
+        value: entry.requests,
+        hint: `${formatTokens(entry.tokens)} tokens`,
+      })),
+    [stats?.byKey],
+  );
 
   return (
     <div>
@@ -188,8 +211,9 @@ export function OverviewPage(): ReactNode {
         />
         <KpiCard
           label="Success rate"
-          value={(totals?.successRate ?? 1) * 100}
-          format={(value) => formatPercent(value / 100, 1)}
+          // `successRate` is a fraction (0..1); `formatPercent` multiplies by 100 once.
+          value={totals?.successRate ?? 1}
+          format={(value) => formatPercent(value, 1)}
           tone={(totals?.successRate ?? 1) >= 0.98 ? 'ok' : (totals?.successRate ?? 1) >= 0.9 ? 'warn' : 'err'}
           icon={<Zap className="h-4 w-4" aria-hidden />}
           hint={`${formatNumber(totals?.errors ?? 0)} errors`}
@@ -357,6 +381,40 @@ export function OverviewPage(): ReactNode {
             />
           ) : (
             <Bars data={statusBars} height={132} />
+          )}
+        </SectionCard>
+      </div>
+
+      <div className="mb-4 grid gap-3 lg:grid-cols-2">
+        <SectionCard
+          title="Top providers"
+          description={`Requests per provider · ${windowKey}`}
+          icon={<Server className="h-4 w-4" aria-hidden />}
+        >
+          {providerBars.length === 0 ? (
+            <EmptyState
+              icon={<Server className="h-5 w-5" aria-hidden />}
+              title="No provider traffic yet"
+              description="Providers appear here once requests are routed through them."
+            />
+          ) : (
+            <RankedBars data={providerBars} formatValue={formatNumber} />
+          )}
+        </SectionCard>
+
+        <SectionCard
+          title="Top keys"
+          description={`Requests per API key · ${windowKey}`}
+          icon={<KeyRound className="h-4 w-4" aria-hidden />}
+        >
+          {keyBars.length === 0 ? (
+            <EmptyState
+              icon={<KeyRound className="h-5 w-5" aria-hidden />}
+              title="No key traffic yet"
+              description="Client keys appear here once they authenticate a request."
+            />
+          ) : (
+            <RankedBars data={keyBars} formatValue={formatNumber} />
           )}
         </SectionCard>
       </div>
