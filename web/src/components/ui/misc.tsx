@@ -45,13 +45,13 @@ export function CopyableId({
   const { copied, copy } = useCopy();
   const display = truncateAt > 0 && value.length > truncateAt ? `${value.slice(0, truncateAt)}…` : value;
   return (
-    <span className={`group/id inline-flex max-w-full items-center gap-1 ${className}`}>
+    <span className={`copy-id inline-flex max-w-full items-center gap-1 ${className}`}>
       <code className="mono truncate t-fg" title={title ?? value}>
         {display}
       </code>
       <button
         type="button"
-        className="flex-none rounded p-0.5 opacity-0 transition-opacity group-hover/id:opacity-100 focus-visible:opacity-100"
+        className="copy-btn flex-none rounded p-0.5 transition-opacity"
         style={{ color: copied ? 'var(--ok)' : 'var(--fg-subtle)' }}
         onClick={() => copy(value)}
         aria-label={copied ? 'Copied' : `Copy ${value}`}
@@ -60,11 +60,6 @@ export function CopyableId({
       </button>
     </span>
   );
-}
-
-export interface PageSizeOption {
-  value: number;
-  label: string;
 }
 
 export function Pagination({
@@ -188,83 +183,5 @@ export function InfoRow({
       <span className="flex-none text-[12px] t-subtle">{label}</span>
       <span className={`min-w-0 break-words text-right text-[12.5px] t-fg ${mono ? 'mono' : 'num'}`}>{value}</span>
     </div>
-  );
-}
-
-export function ProgressBar({
-  value,
-  tone = 'accent',
-  className = '',
-}: {
-  value: number;
-  tone?: 'accent' | 'ok' | 'warn' | 'err';
-  className?: string;
-}): ReactNode {
-  const clamped = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
-  const color = tone === 'ok' ? 'var(--ok)' : tone === 'warn' ? 'var(--warn)' : tone === 'err' ? 'var(--err)' : 'var(--accent)';
-  return (
-    <div
-      className={`h-1.5 w-full overflow-hidden rounded-full ${className}`}
-      style={{ background: 'var(--accent-soft)' }}
-      role="progressbar"
-      aria-valuenow={Math.round(clamped * 100)}
-      aria-valuemin={0}
-      aria-valuemax={100}
-    >
-      <div
-        className="h-full rounded-full transition-[width] duration-500"
-        style={{ width: `${clamped * 100}%`, background: color }}
-      />
-    </div>
-  );
-}
-
-/** Small key/value tag used in metadata strips. */
-export function MetaTag({ children, title }: { children: ReactNode; title?: string }): ReactNode {
-  return (
-    <span className="pill" title={title}>
-      {children}
-    </span>
-  );
-}
-
-/** Tabs used inside log detail drawers. */
-export function TabStrip<T extends string>({
-  tabs,
-  value,
-  onChange,
-}: {
-  tabs: ReadonlyArray<{ value: T; label: string }>;
-  value: T;
-  onChange: (value: T) => void;
-}): ReactNode {
-  return (
-    <div className="flex gap-1 border-b" style={{ borderColor: 'var(--border)' }} role="group" aria-label="Detail sections">
-      {tabs.map((tab) => (
-        <button
-          key={tab.value}
-          type="button"
-          aria-pressed={tab.value === value}
-          className="-mb-px border-b-2 px-3 py-2 text-[12px] font-medium transition-colors"
-          style={{
-            borderColor: tab.value === value ? 'var(--fg)' : 'transparent',
-            color: tab.value === value ? 'var(--fg)' : 'var(--fg-subtle)',
-          }}
-          onClick={() => onChange(tab.value)}
-        >
-          {tab.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/** Renders inside tables: compact boolean cell. */
-export function BoolCell({ value }: { value: boolean }): ReactNode {
-  return (
-    <span className="inline-flex items-center gap-1.5">
-      <span className="dot" style={{ background: value ? 'var(--ok)' : 'var(--fg-subtle)' }} aria-hidden />
-      <span className="text-[12px] t-muted">{value ? 'Yes' : 'No'}</span>
-    </span>
   );
 }

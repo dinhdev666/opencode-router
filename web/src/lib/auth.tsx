@@ -1,8 +1,18 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  type ReactNode,
+} from 'react';
 import { api, setUnauthorizedHandler } from './api';
+import { authReducer, initialAuthState, type AuthStatus } from './auth-state';
 import type { SessionResponse } from './types';
 
-export type AuthStatus = 'loading' | 'authenticated' | 'anonymous';
+export type { AuthStatus } from './auth-state';
 
 export interface AuthValue {
   status: AuthStatus;
@@ -18,8 +28,7 @@ export interface AuthValue {
 const AuthContext = createContext<AuthValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }): ReactNode {
-  const [status, setStatus] = useState<AuthStatus>('loading');
-  const [session, setSession] = useState<SessionResponse | null>(null);
+  const [state, dispatch] = useReducer(authReducer<SessionResponse>, initialAuthState<SessionResponse>());
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -33,12 +42,10 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactNode {
     try {
       const next = await api.session();
       if (!mounted.current) return;
-      setSession(next);
-      setStatus(next.authenticated ? 'authenticated' : 'anonymous');
+      dispatch({ type: 'resolved', session: next, authenticated: next.authenticated });
     } catch {
       if (!mounted.current) return;
-      setSession(null);
-      setStatus('anonymous');
+      dispatch({ type: 'resolved', session: null, authenticated: false });
     }
   }, []);
 
@@ -46,37 +53,33 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactNode {
     await api.login(password);
     const next = await api.session();
     if (!mounted.current) return;
-    setSession(next);
-    setStatus('authenticated');
+    dispatch({ type: 'resolved', session: next, authenticated: true });
   }, []);
 
   const logout = useCallback(async () => {
     try {
       await api.logout();
     } finally {
-      if (mounted.current) {
-        setSession(null);
-        setStatus('anonymous');
-      }
+      if (mounted.current) dispatch({ type: 'resolved', session: null, authenticated: false });
     }
   }, []);
 
-  const touch = useCallback(() => {
-    setStatus((current) => (current === 'loading' ? 'authenticated' : current));
-  }, []);
+  const touch = useCallback(() => dispatch({ type: 'touch' }), []);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => setStatus('anonymous'));
+    // A 401 must clear the stale session payload, not only the status: otherwise
+    // components keep rendering the expired operator's identity.
+    setUnauthorizedHandler(() => dispatch({ type: 'unauthorized' }));
     return () => setUnauthorizedHandler(null);
   }, []);
 
   const value = useMemo<AuthValue>(
-    () => ({ status, session, refresh, login, logout, touch }),
-    [status, session, refresh, login, logout, touch],
+    () => ({ status: state.status, session: state.session, refresh, login, logout, touch }),
+    [state.status, state.session, refresh, login, logout, touch],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

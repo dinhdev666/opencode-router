@@ -347,8 +347,6 @@ export const api = {
   },
 };
 
-export type ApiClient = typeof api;
-
 export interface LogExportResult {
   /** The server set `X-Export-Truncated`: only the first 500 matching rows were written. */
   truncated: boolean;
@@ -379,11 +377,6 @@ export function extractErrorMessage(error: unknown, fallback = 'Something went w
 
 export function eventStreamUrl(): string {
   return `${ADMIN_BASE}/events`;
-}
-
-/** True when an error means "the API is reachable but the request was rejected" (4xx). */
-export function isAuthError(error: unknown): boolean {
-  return error instanceof ApiError && error.status === 401;
 }
 
 /** Flattens the log filter into a query record, dropping empty values. */

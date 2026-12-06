@@ -22,6 +22,11 @@ export interface KpiCardProps {
   /** Stagger index for the entrance animation. */
   index?: number;
   live?: boolean;
+  /**
+   * Series identity (e.g. the stats window): when it changes the counter snaps to the
+   * new value instead of animating across unrelated data. See C-18.
+   */
+  resetKey?: string | number;
 }
 
 export function KpiCard({
@@ -34,6 +39,7 @@ export function KpiCard({
   spark,
   index = 0,
   live = false,
+  resetKey,
 }: KpiCardProps): ReactNode {
   return (
     <div className="panel panel-hover enter p-4" style={{ '--i': String(index) } as CSSProperties}>
@@ -44,7 +50,7 @@ export function KpiCard({
             {live ? <span className="live-dot" aria-label="live" /> : null}
           </p>
           <p className="mt-2 text-[26px] font-semibold leading-none tracking-[-0.03em]" style={{ color: toneColor[tone] }}>
-            <AnimatedNumber value={value} format={format} />
+            <AnimatedNumber value={value} format={format} resetKey={resetKey} />
           </p>
         </div>
         {icon ? (

@@ -373,10 +373,6 @@ export interface SessionResponse {
   startedAt: number;
 }
 
-export interface ApiErrorBody {
-  error: { message: string; code: string | null };
-}
-
 export interface LiveStats {
   activeRequests: number;
   requestsLast60s: number;
@@ -404,20 +400,6 @@ export interface ProviderUpdateEvent {
   message: string | null;
   ts: number;
 }
-
-export const SETTINGS_KEYS = [
-  'rotation_strategy',
-  'max_retries',
-  'provider_cooldown_ms',
-  'request_timeout_ms',
-  'auto_sync_models',
-  'model_sync_interval_ms',
-  'log_retention_days',
-  'model_allow_unknown',
-  'upstream_user_agent',
-] as const;
-
-export type SettingsKey = (typeof SETTINGS_KEYS)[number];
 
 export const SURFACES: Surface[] = ['chat', 'responses', 'messages'];
 

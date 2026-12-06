@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatAxisTime, formatCompact } from '../../lib/format';
+import { nearestSeriesIndex } from '../../lib/series';
 
 export interface AreaPoint {
   t: number;
@@ -181,16 +182,7 @@ export function AreaChart({
               return;
             }
             const target = t0 + (Math.max(0, Math.min(innerWidth, relative)) / innerWidth) * span;
-            let nearest = 0;
-            let distance = Number.POSITIVE_INFINITY;
-            for (let index = 0; index < series.length; index += 1) {
-              const current = Math.abs(series[index]!.t - target);
-              if (current < distance) {
-                distance = current;
-                nearest = index;
-              }
-            }
-            setHover(nearest);
+            setHover(nearestSeriesIndex(series, target));
           }}
         >
           <defs>

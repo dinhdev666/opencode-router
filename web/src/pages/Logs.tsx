@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
+  BookmarkPlus,
   ChevronRight,
   CircleAlert,
   Download,
@@ -17,26 +19,27 @@ import { HttpStatusPill, Pill, SurfaceBadge } from '../components/ui/Badge';
 import { CopyableId, InfoRow, Pagination, SegmentedControl } from '../components/ui/misc';
 import { Drawer } from '../components/ui/Drawer';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
-import { ConfirmDialog } from '../components/ui/Modal';
+import { Modal } from '../components/ui/Modal';
 import { Field, Select, Switch, TextInput } from '../components/ui/Input';
 import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useRealtimeState } from '../lib/readiness';
 import { api, extractErrorMessage } from '../lib/api';
-import { useDebounced, useDocumentTitle, useInterval, useResource } from '../lib/hooks';
+import { useDebounced, useDocumentTitle, useInterval, useNow, useResource } from '../lib/hooks';
 import { formatDateTime, formatDuration, formatNumber, formatRelative, formatTokens, surfaceLabel } from '../lib/format';
-import { SURFACES, type Attempt, type LogQuery, type RequestLog, type Surface } from '../lib/types';
-
-type OkFilter = 'all' | 'ok' | 'error';
-type StreamFilter = 'all' | 'stream' | 'buffered';
-type RangeFilter = 'any' | '15m' | '1h' | '24h' | '7d';
-
-const RANGE_MS: Record<Exclude<RangeFilter, 'any'>, number> = {
-  '15m': 15 * 60_000,
-  '1h': 60 * 60_000,
-  '24h': 24 * 60 * 60_000,
-  '7d': 7 * 24 * 60 * 60_000,
-};
+import {
+  DEFAULT_LOG_FILTERS,
+  LOG_RANGE_MS,
+  logFiltersToQuery,
+  parseLogFilters,
+  serializeLogFilters,
+  type LogFilters,
+  type LogOkFilter,
+  type LogRangeFilter,
+  type LogStreamFilter,
+  type LogSurfaceFilter,
+} from '../lib/log-filter';
+import { SURFACES, type Attempt, type LogQuery, type RequestLog } from '../lib/types';
 
 /** Poll-fallback tail cadence; matches the realtime poll interval. */
 const TAIL_POLL_MS = 5_000;
@@ -44,9 +47,49 @@ const TAIL_POLL_MS = 5_000;
 const TAIL_SSE_REFRESH_MS = 1_000;
 
 /** Resolves a relative range at request time so "15m" keeps sliding with the clock. */
-function withSince(query: LogQuery, range: RangeFilter): LogQuery {
+function withSince(query: LogQuery, range: LogRangeFilter): LogQuery {
   if (range === 'any') return query;
-  return { ...query, since: Date.now() - RANGE_MS[range] };
+  return { ...query, since: Date.now() - LOG_RANGE_MS[range] };
+}
+
+/* --------------------------------------------------------- saved views (C-05) */
+
+interface SavedView {
+  name: string;
+  /** The exact query string the view was saved from, so applying it round-trips. */
+  query: string;
+}
+
+const VIEWS_STORAGE_KEY = 'opencode-router.logs.saved-views';
+const MAX_SAVED_VIEWS = 10;
+
+function isSavedView(value: unknown): value is SavedView {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { name?: unknown }).name === 'string' &&
+    typeof (value as { query?: unknown }).query === 'string'
+  );
+}
+
+function readSavedViews(): SavedView[] {
+  try {
+    const raw = window.localStorage.getItem(VIEWS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isSavedView).slice(0, MAX_SAVED_VIEWS);
+  } catch {
+    return [];
+  }
+}
+
+function writeSavedViews(views: SavedView[]): void {
+  try {
+    window.localStorage.setItem(VIEWS_STORAGE_KEY, JSON.stringify(views));
+  } catch {
+    /* ignore quota / private mode */
+  }
 }
 
 export function LogsPage(): ReactNode {
@@ -54,22 +97,31 @@ export function LogsPage(): ReactNode {
   const toast = useToast();
   const realtime = useRealtimeState();
 
-  const [surface, setSurface] = useState<'all' | Surface>('all');
-  const [okFilter, setOkFilter] = useState<OkFilter>('all');
-  const [streamFilter, setStreamFilter] = useState<StreamFilter>('all');
-  const [range, setRange] = useState<RangeFilter>('any');
-  const [model, setModel] = useState('');
-  const [providerId, setProviderId] = useState('');
-  const [keyId, setKeyId] = useState('');
-  const [search, setSearch] = useState('');
+  // The query string owns every filter, so a copied URL restores the exact query.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const filters = useMemo(() => parseLogFilters(searchParams), [searchParams]);
+  const {
+    surface,
+    ok: okFilter,
+    stream: streamFilter,
+    range,
+    model,
+    providerId,
+    keyId,
+    search,
+    page,
+    pageSize,
+    liveTail,
+  } = filters;
   const debouncedSearch = useDebounced(search, 280);
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(25);
-  const [liveTail, setLiveTail] = useState(false);
+  const [views, setViews] = useState<SavedView[]>(() => readSavedViews());
+  const [viewName, setViewName] = useState('');
+  const [selectedView, setSelectedView] = useState('');
   const [detailId, setDetailId] = useState<string | null>(null);
   const [clearOpen, setClearOpen] = useState(false);
   const [pruneDays, setPruneDays] = useState('30');
-  const [clearing, setClearing] = useState(false);
+  const [confirmPhrase, setConfirmPhrase] = useState('');
+  const [pendingAction, setPendingAction] = useState<'prune' | 'clear' | null>(null);
   const [exporting, setExporting] = useState<'json' | 'csv' | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [pendingNew, setPendingNew] = useState(0);
@@ -77,23 +129,52 @@ export function LogsPage(): ReactNode {
   const lastTailRefresh = useRef(0);
   const seenFeedKey = useRef('');
 
+  /** Patches the URL query string; the next render reads the filters back out of it. */
+  const updateFilters = useCallback(
+    (patch: Partial<LogFilters>, options: { resetPage?: boolean; replace?: boolean } = {}): void => {
+      // A manual edit means the picked saved view no longer describes the query.
+      setSelectedView('');
+      setSearchParams(
+        (current) => {
+          const next: LogFilters = { ...parseLogFilters(current), ...patch };
+          if (options.resetPage) next.page = 1;
+          return serializeLogFilters(next);
+        },
+        { replace: options.replace ?? true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  // Any filter change returns to the first page without an extra effect bounce.
+  const setSurface = (value: LogSurfaceFilter): void => updateFilters({ surface: value }, { resetPage: true });
+  const setOkFilter = (value: LogOkFilter): void => updateFilters({ ok: value }, { resetPage: true });
+  const setStreamFilter = (value: LogStreamFilter): void => updateFilters({ stream: value }, { resetPage: true });
+  const setRange = (value: LogRangeFilter): void => updateFilters({ range: value }, { resetPage: true });
+  const setModel = (value: string): void => updateFilters({ model: value }, { resetPage: true });
+  const setProviderId = (value: string): void => updateFilters({ providerId: value }, { resetPage: true });
+  const setKeyId = (value: string): void => updateFilters({ keyId: value }, { resetPage: true });
+  const setSearch = (value: string): void => updateFilters({ search: value }, { resetPage: true });
+  const setPage = (value: number): void => updateFilters({ page: value });
+  const setPageSize = (value: number): void => updateFilters({ pageSize: value }, { resetPage: true });
+  const setLiveTail = (value: boolean): void => updateFilters({ liveTail: value });
+
   // Filter option sources: the log query takes ids, so the selects must offer the
   // configured providers and keys rather than free text.
   const providersResource = useResource((signal) => api.providers.list(signal), []);
   const keysResource = useResource((signal) => api.keys.list(signal), []);
 
+  // Only the search term is debounced; the other filters apply immediately.
+  const debouncedFilters = useMemo<LogFilters>(
+    () => ({ ...filters, search: debouncedSearch }),
+    [filters, debouncedSearch],
+  );
   const baseQuery = useMemo<LogQuery>(() => {
-    const next: LogQuery = { limit: pageSize, offset: (page - 1) * pageSize };
-    if (surface !== 'all') next.surface = surface;
-    if (okFilter === 'ok') next.ok = true;
-    if (okFilter === 'error') next.ok = false;
-    if (streamFilter !== 'all') next.stream = streamFilter === 'stream';
-    if (model.trim()) next.model = model.trim();
-    if (providerId) next.providerId = providerId;
-    if (keyId) next.keyId = keyId;
-    if (debouncedSearch.trim()) next.search = debouncedSearch.trim();
-    return next;
-  }, [page, pageSize, surface, okFilter, streamFilter, model, providerId, keyId, debouncedSearch]);
+    const query: LogQuery = logFiltersToQuery(debouncedFilters, Date.now());
+    // The relative range is resolved per request below, not when the query is built.
+    delete query.since;
+    return query;
+  }, [debouncedFilters]);
 
   const resource = useResource((signal) => api.logs.list(withSince(baseQuery, range), signal), [
     JSON.stringify(baseQuery),
@@ -121,11 +202,6 @@ export function LogsPage(): ReactNode {
   const pruneDaysValue = pruneDays.trim() === '' ? Number.NaN : Number(pruneDays);
   const pruneValid = /^\d+$/.test(pruneDays.trim()) && pruneDaysValue >= 1 && pruneDaysValue <= 3650;
   const pruneError = pruneValid ? null : 'Enter a whole number of days between 1 and 3650.';
-
-  // Filters always start from the first page.
-  useEffect(() => {
-    setPage(1);
-  }, [surface, okFilter, streamFilter, range, model, providerId, keyId, debouncedSearch]);
 
   // Never strand the operator on a page that no longer has rows.
   useEffect(() => {
@@ -196,28 +272,60 @@ export function LogsPage(): ReactNode {
   ].filter(Boolean) as string[];
 
   const resetFilters = (): void => {
-    setSurface('all');
-    setOkFilter('all');
-    setStreamFilter('all');
-    setRange('any');
-    setModel('');
-    setProviderId('');
-    setKeyId('');
-    setSearch('');
-    setPage(1);
+    setSelectedView('');
+    updateFilters({ ...DEFAULT_LOG_FILTERS });
+  };
+
+  const saveView = (): void => {
+    const name = viewName.trim();
+    if (!name) {
+      toast.error('Name the view', 'Enter a name before saving the current filters.');
+      return;
+    }
+    // Saving an existing name replaces that view instead of adding a duplicate.
+    const entry: SavedView = { name, query: serializeLogFilters(filters).toString() };
+    const next = [...views.filter((view) => view.name !== name), entry].slice(-MAX_SAVED_VIEWS);
+    setViews(next);
+    writeSavedViews(next);
+    setSelectedView(name);
+    setViewName('');
+    toast.success('View saved', name);
+  };
+
+  const applyView = (name: string): void => {
+    setSelectedView(name);
+    const view = views.find((entry) => entry.name === name);
+    if (!view) return;
+    // Push a history entry so Back returns to the filters that were active before.
+    setSearchParams(new URLSearchParams(view.query), { replace: false });
+  };
+
+  const deleteView = (): void => {
+    if (!selectedView) return;
+    const name = selectedView;
+    const next = views.filter((view) => view.name !== name);
+    setViews(next);
+    writeSavedViews(next);
+    setSelectedView('');
+    toast.success('View deleted', name);
+  };
+
+  const closeClearDialog = (): void => {
+    setClearOpen(false);
+    setConfirmPhrase('');
   };
 
   const clearLogs = async (): Promise<void> => {
-    setClearing(true);
+    setPendingAction('clear');
     try {
       const result = await api.logs.clear();
       toast.success('Logs cleared', `${formatNumber(result.removed)} rows removed.`);
-      setClearOpen(false);
+      closeClearDialog();
       resource.refresh();
     } catch (cause) {
       toast.error('Could not clear logs', extractErrorMessage(cause));
     } finally {
-      setClearing(false);
+      setPendingAction(null);
     }
   };
 
@@ -227,16 +335,16 @@ export function LogsPage(): ReactNode {
       return;
     }
     const days = pruneDaysValue;
-    setClearing(true);
+    setPendingAction('prune');
     try {
       const result = await api.logs.prune(days);
       toast.success('Logs pruned', `${formatNumber(result.removed)} rows removed.`);
-      setClearOpen(false);
+      closeClearDialog();
       resource.refresh();
     } catch (cause) {
       toast.error('Prune failed', extractErrorMessage(cause));
     } finally {
-      setClearing(false);
+      setPendingAction(null);
     }
   };
 
@@ -267,7 +375,7 @@ export function LogsPage(): ReactNode {
             <Button
               variant={liveTail ? 'primary' : 'secondary'}
               icon={<History className="h-4 w-4" aria-hidden />}
-              onClick={() => setLiveTail((current) => !current)}
+              onClick={() => setLiveTail(!liveTail)}
             >
               {liveTail ? 'Live tail on' : 'Live tail'}
             </Button>
@@ -308,10 +416,7 @@ export function LogsPage(): ReactNode {
                 className="!pl-8"
                 placeholder="flint-40b"
                 value={search}
-                onChange={(event) => {
-                  setSearch(event.target.value);
-                  setPage(1);
-                }}
+                onChange={(event) => setSearch(event.target.value)}
               />
             </div>
           </Field>
@@ -320,10 +425,7 @@ export function LogsPage(): ReactNode {
             <Select
               id="log-surface"
               value={surface}
-              onChange={(event) => {
-                setSurface(event.target.value as 'all' | Surface);
-                setPage(1);
-              }}
+              onChange={(event) => setSurface(event.target.value as LogSurfaceFilter)}
             >
               <option value="all">All surfaces</option>
               {SURFACES.map((value) => (
@@ -338,10 +440,7 @@ export function LogsPage(): ReactNode {
             <Select
               id="log-ok"
               value={okFilter}
-              onChange={(event) => {
-                setOkFilter(event.target.value as OkFilter);
-                setPage(1);
-              }}
+              onChange={(event) => setOkFilter(event.target.value as LogOkFilter)}
             >
               <option value="all">Any outcome</option>
               <option value="ok">Success only</option>
@@ -353,10 +452,7 @@ export function LogsPage(): ReactNode {
             <Select
               id="log-stream"
               value={streamFilter}
-              onChange={(event) => {
-                setStreamFilter(event.target.value as StreamFilter);
-                setPage(1);
-              }}
+              onChange={(event) => setStreamFilter(event.target.value as LogStreamFilter)}
             >
               <option value="all">Stream + buffered</option>
               <option value="stream">Streaming</option>
@@ -370,10 +466,7 @@ export function LogsPage(): ReactNode {
               mono
               placeholder="opencode/"
               value={model}
-              onChange={(event) => {
-                setModel(event.target.value);
-                setPage(1);
-              }}
+              onChange={(event) => setModel(event.target.value)}
             />
           </Field>
 
@@ -382,10 +475,7 @@ export function LogsPage(): ReactNode {
               id="log-provider"
               value={providerId}
               disabled={providersResource.loading && providerOptions.length === 0}
-              onChange={(event) => {
-                setProviderId(event.target.value);
-                setPage(1);
-              }}
+              onChange={(event) => setProviderId(event.target.value)}
             >
               <option value="">All providers</option>
               {providerOptions.map((provider) => (
@@ -401,10 +491,7 @@ export function LogsPage(): ReactNode {
               id="log-key"
               value={keyId}
               disabled={keysResource.loading && keyOptions.length === 0}
-              onChange={(event) => {
-                setKeyId(event.target.value);
-                setPage(1);
-              }}
+              onChange={(event) => setKeyId(event.target.value)}
             >
               <option value="">All keys</option>
               {keyOptions.map((key) => (
@@ -426,10 +513,7 @@ export function LogsPage(): ReactNode {
                 { value: '7d', label: '7d' },
               ]}
               value={range}
-              onChange={(value) => {
-                setRange(value);
-                setPage(1);
-              }}
+              onChange={setRange}
               ariaLabel="Time range"
             />
           </Field>
@@ -446,6 +530,55 @@ export function LogsPage(): ReactNode {
               }
             />
           </div>
+        </div>
+
+        {/* C-05: named local views and the note that the URL itself is shareable. */}
+        <div className="mt-3.5 flex flex-wrap items-end gap-2.5 pt-3.5" style={{ borderTop: '1px solid var(--border)' }}>
+          <Field label="Saved views" htmlFor="log-saved-view" className="min-w-[12rem]">
+            <Select
+              id="log-saved-view"
+              value={selectedView}
+              disabled={views.length === 0}
+              onChange={(event) => applyView(event.target.value)}
+            >
+              <option value="">{views.length === 0 ? 'No saved views yet' : 'Apply a saved view…'}</option>
+              {views.map((view) => (
+                <option key={view.name} value={view.name}>
+                  {view.name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Save current filters" htmlFor="log-view-name" className="min-w-[14rem]">
+            <div className="flex items-center gap-2">
+              <TextInput
+                id="log-view-name"
+                value={viewName}
+                maxLength={60}
+                placeholder="Failed payments"
+                onChange={(event) => setViewName(event.target.value)}
+              />
+              <Button
+                variant="secondary"
+                icon={<BookmarkPlus className="h-3.5 w-3.5" aria-hidden />}
+                disabled={viewName.trim() === ''}
+                onClick={saveView}
+              >
+                Save
+              </Button>
+            </div>
+          </Field>
+          <IconButton
+            label="Delete saved view"
+            size="sm"
+            icon={<Trash2 className="h-3.5 w-3.5" />}
+            disabled={selectedView === ''}
+            onClick={deleteView}
+          />
+          <p className="hint w-full">
+            Every filter lives in the URL — copy the address bar to share this exact query. Saved views stay in this
+            browser (max {MAX_SAVED_VIEWS}, no server round-trip).
+          </p>
         </div>
       </SectionCard>
 
@@ -489,7 +622,15 @@ export function LogsPage(): ReactNode {
             >
               CSV
             </Button>
-            <Button size="sm" variant="danger" icon={<Trash2 className="h-3.5 w-3.5" aria-hidden />} onClick={() => setClearOpen(true)}>
+            <Button
+              size="sm"
+              variant="danger"
+              icon={<Trash2 className="h-3.5 w-3.5" aria-hidden />}
+              onClick={() => {
+                setConfirmPhrase('');
+                setClearOpen(true);
+              }}
+            >
               Clear
             </Button>
           </div>
@@ -536,7 +677,7 @@ export function LogsPage(): ReactNode {
                   {logs.map((log) => (
                     <tr key={log.id} onClick={() => setDetailId(log.id)} className="cursor-pointer">
                       <td className="whitespace-nowrap t-muted num" title={formatDateTime(log.ts)}>
-                        {formatRelative(log.ts)}
+                        <RelativeTime ts={log.ts} />
                       </td>
                       <td>
                         <HttpStatusPill status={log.status} ok={log.ok} />
@@ -587,10 +728,7 @@ export function LogsPage(): ReactNode {
                 pageSize={pageSize}
                 total={total}
                 onPageChange={setPage}
-                onPageSizeChange={(size) => {
-                  setPageSize(size);
-                  setPage(1);
-                }}
+                onPageSizeChange={setPageSize}
               />
             </div>
           </>
@@ -619,37 +757,119 @@ export function LogsPage(): ReactNode {
         )}
       </Drawer>
 
-      <ConfirmDialog
+      <RetentionDialog
         open={clearOpen}
-        title="Clear request logs?"
-        message={
-          <div className="space-y-3">
-            <p>
-              This deletes every row in <code className="mono">request_logs</code>. Consider pruning older entries instead.
-            </p>
-            <Field label="Prune entries older than (days)" htmlFor="prune-days" error={pruneError}>
-              <div className="flex items-center gap-2">
-                <TextInput
-                  id="prune-days"
-                  value={pruneDays}
-                  inputMode="numeric"
-                  className="num !w-24"
-                  invalid={!pruneValid}
-                  onChange={(event) => setPruneDays(event.target.value)}
-                />
-                <Button variant="secondary" size="sm" loading={clearing} disabled={!pruneValid} onClick={() => void prune()}>
-                  Prune instead
-                </Button>
-              </div>
-            </Field>
-          </div>
-        }
-        confirmLabel="Clear all logs"
-        loading={clearing}
-        onCancel={() => setClearOpen(false)}
-        onConfirm={() => void clearLogs()}
+        pruneDays={pruneDays}
+        onPruneDaysChange={setPruneDays}
+        pruneValid={pruneValid}
+        pruneError={pruneError}
+        confirmPhrase={confirmPhrase}
+        onConfirmPhraseChange={setConfirmPhrase}
+        pendingAction={pendingAction}
+        onClose={closeClearDialog}
+        onPrune={() => void prune()}
+        onClear={() => void clearLogs()}
       />
     </div>
+  );
+}
+
+interface RetentionDialogProps {
+  open: boolean;
+  pruneDays: string;
+  onPruneDaysChange: (value: string) => void;
+  pruneValid: boolean;
+  pruneError: string | null;
+  confirmPhrase: string;
+  onConfirmPhraseChange: (value: string) => void;
+  pendingAction: 'prune' | 'clear' | null;
+  onClose: () => void;
+  onPrune: () => void;
+  onClear: () => void;
+}
+
+/**
+ * C-01: pruning is the primary action. Deleting every row is demoted to a danger
+ * action that only enables once the operator types the confirmation phrase, so a
+ * mis-click in the old dialog can no longer wipe the audit trail.
+ */
+export function RetentionDialog({
+  open,
+  pruneDays,
+  onPruneDaysChange,
+  pruneValid,
+  pruneError,
+  confirmPhrase,
+  onConfirmPhraseChange,
+  pendingAction,
+  onClose,
+  onPrune,
+  onClear,
+}: RetentionDialogProps): ReactNode {
+  const confirmPhraseValid = confirmPhrase.trim().toLowerCase() === 'clear';
+  const busy = pendingAction !== null;
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Log retention"
+      description="Prune old rows by default. Deleting the whole table cannot be undone."
+      size="sm"
+      busy={busy}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={busy}>
+            Cancel
+          </Button>
+          <Button variant="primary" loading={pendingAction === 'prune'} disabled={!pruneValid || busy} onClick={onPrune}>
+            Prune older
+          </Button>
+          <Button
+            variant="danger"
+            loading={pendingAction === 'clear'}
+            disabled={!confirmPhraseValid || busy}
+            onClick={onClear}
+          >
+            Clear all logs
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <div className="panel-flat p-3.5">
+          <p className="text-[12.5px] font-medium t-fg">Prune older entries</p>
+          <p className="hint mt-1">Keeps the newest rows and removes everything older than the retention window.</p>
+          <Field label="Prune entries older than (days)" htmlFor="prune-days" error={pruneError} className="mt-2.5">
+            <TextInput
+              id="prune-days"
+              value={pruneDays}
+              inputMode="numeric"
+              className="num !w-24"
+              invalid={!pruneValid}
+              onChange={(event) => onPruneDaysChange(event.target.value)}
+            />
+          </Field>
+        </div>
+
+        <div className="panel-flat p-3.5" style={{ borderColor: 'var(--err-border)' }}>
+          <p className="text-[12.5px] font-medium" style={{ color: 'var(--err)' }}>
+            Delete every row in <code className="mono">request_logs</code>
+          </p>
+          <p className="hint mt-1">
+            This is irreversible and also removes the per-attempt history. Type <code className="mono">clear</code> to
+            enable the danger action.
+          </p>
+          <TextInput
+            className="mt-2.5"
+            value={confirmPhrase}
+            autoComplete="off"
+            aria-label="Type clear to confirm deleting every log row"
+            placeholder="clear"
+            onChange={(event) => onConfirmPhraseChange(event.target.value)}
+          />
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -750,4 +970,12 @@ function RequestDetail({ log, attempts }: { log: RequestLog; attempts: Attempt[]
       </section>
     </div>
   );
+}
+/**
+ * C-10: relative timestamps advance on their own. The page-local ticker keeps the
+ * per-interval re-render inside this cell instead of the whole Logs page.
+ */
+function RelativeTime({ ts, intervalMs = 30_000 }: { ts: number | null | undefined; intervalMs?: number }): ReactNode {
+  const now = useNow(intervalMs);
+  return <>{formatRelative(ts, now)}</>;
 }

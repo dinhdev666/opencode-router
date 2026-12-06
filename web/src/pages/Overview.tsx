@@ -28,6 +28,7 @@ import { SetupBanner } from '../components/SetupBanner';
 import { useReadiness, useRealtimeState } from '../lib/readiness';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { api } from '../lib/api';
+import { isSuccessRatePlaceholder, successRateValue } from '../lib/stats-view';
 import {
   formatCompact,
   formatCountdown,
@@ -97,7 +98,6 @@ export function OverviewPage(): ReactNode {
   useDocumentTitle('Overview · OpenCode Router');
   const { bootstrap } = useReadiness();
   const realtime = useRealtimeState();
-  const now = useNow(1000);
   const [windowKey, setWindowKey] = useState<StatsWindow>('24h');
 
   const statsResource = useResource((signal) => api.stats(windowKey, signal), [windowKey], { pollMs: 5000 });
@@ -145,6 +145,11 @@ export function OverviewPage(): ReactNode {
   const loading = statsResource.loading && !stats;
   const topModels = stats?.byModel ?? [];
   const maxModelRequests = Math.max(1, ...topModels.map((entry) => entry.requests));
+  // C-03: unknown (in flight) and empty windows both resolve to `null`, so the card
+  // renders '—' instead of a favourable default such as a fake 100 %.
+  const successLoading = statsResource.loading;
+  const successRate = successRateValue(totals, { loading: successLoading });
+  const successPlaceholder = isSuccessRatePlaceholder(totals, { loading: successLoading });
 
   const providerBars = useMemo(
     () =>
@@ -208,17 +213,27 @@ export function OverviewPage(): ReactNode {
           hint={`${windowKey} window · ${formatNumber(totals?.streaming ?? 0)} streamed`}
           spark={kpiSpark}
           index={0}
+          resetKey={windowKey}
         />
         <KpiCard
           label="Success rate"
           // `successRate` is a fraction (0..1); `formatPercent` multiplies by 100 once.
-          value={totals?.successRate ?? 1}
-          format={(value) => formatPercent(value, 1)}
-          tone={(totals?.successRate ?? 1) >= 0.98 ? 'ok' : (totals?.successRate ?? 1) >= 0.9 ? 'warn' : 'err'}
+          value={successRate ?? 0}
+          format={successRate === null ? () => '—' : (value) => formatPercent(value, 1)}
+          tone={successRate === null ? 'neutral' : successRate >= 0.98 ? 'ok' : successRate >= 0.9 ? 'warn' : 'err'}
           icon={<Zap className="h-4 w-4" aria-hidden />}
-          hint={`${formatNumber(totals?.errors ?? 0)} errors`}
-          spark={errorSpark}
+          hint={
+            successPlaceholder
+              ? statsResource.error
+                ? 'Stats unavailable'
+                : loading
+                  ? 'Loading stats…'
+                  : 'No requests in this window'
+              : `${formatNumber(totals?.errors ?? 0)} errors`
+          }
+          spark={successRate === null ? undefined : errorSpark}
           index={1}
+          resetKey={windowKey}
         />
         <KpiCard
           label="Tokens"
@@ -228,6 +243,7 @@ export function OverviewPage(): ReactNode {
           hint={`${formatTokens(totals?.tokensIn ?? 0)} in · ${formatTokens(totals?.tokensOut ?? 0)} out`}
           spark={tokenSpark}
           index={2}
+          resetKey={windowKey}
         />
         <KpiCard
           label="Avg latency"
@@ -236,6 +252,7 @@ export function OverviewPage(): ReactNode {
           icon={<Timer className="h-4 w-4" aria-hidden />}
           hint={`p95 ${formatDuration(totals?.p95LatencyMs ?? 0)} · ttfb ${formatDuration(totals?.avgTtfbMs ?? 0)}`}
           index={3}
+          resetKey={windowKey}
         />
         <KpiCard
           label="Active now"
@@ -306,7 +323,6 @@ export function OverviewPage(): ReactNode {
           ) : (
             <ul className="space-y-1">
               {healthProviders.map((provider) => {
-                const cooling = provider.cooldownUntil ? provider.cooldownUntil > now : false;
                 const total = provider.successCount + provider.failureCount;
                 const rate = total > 0 ? provider.successCount / total : 1;
                 return (
@@ -321,11 +337,7 @@ export function OverviewPage(): ReactNode {
                       </div>
                       <div className="flex flex-none flex-col items-end gap-1">
                         <ProviderStatusPill status={provider.status} enabled={provider.enabled} />
-                        {cooling ? (
-                          <span className="pill pill-warn num">cooldown {formatCountdown(provider.cooldownUntil, now)}</span>
-                        ) : (
-                          <span className="text-[10.5px] t-subtle num">{formatPercent(rate)} ok</span>
-                        )}
+                        <ProviderHealthBadge cooldownUntil={provider.cooldownUntil} successRate={rate} />
                       </div>
                     </div>
                   </li>
@@ -439,7 +451,7 @@ export function OverviewPage(): ReactNode {
                   <span className="mono min-w-0 flex-1 truncate t-fg">{log.model ?? 'unknown model'}</span>
                   <span className="hidden text-[11px] t-subtle sm:inline">{surfaceLabel(log.surface)}</span>
                   <span className="flex-none text-[11px] t-subtle num">{formatDuration(log.latencyMs)}</span>
-                  <span className="flex-none text-[11px] t-subtle num">{formatRelative(log.ts, now)}</span>
+                  <span className="flex-none text-[11px] t-subtle num"><RelativeTime ts={log.ts} /></span>
                 </li>
               ))}
             </ul>
@@ -449,7 +461,7 @@ export function OverviewPage(): ReactNode {
                 <li key={item.id} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-[12px] hover:bg-[var(--accent-soft)]">
                   <span className="dot flex-none" style={{ background: item.ok === false ? 'var(--err)' : 'var(--fg-subtle)' }} aria-hidden />
                   <span className="min-w-0 flex-1 truncate t-fg">{activityLabel(item)}</span>
-                  <span className="flex-none text-[11px] t-subtle num">{formatRelative(item.ts, now)}</span>
+                  <span className="flex-none text-[11px] t-subtle num"><RelativeTime ts={item.ts} /></span>
                 </li>
               ))}
             </ul>
@@ -496,7 +508,7 @@ export function OverviewPage(): ReactNode {
                   <div className="flex items-center gap-2">
                     <HttpStatusPill status={error.status} ok={false} />
                     <span className="mono min-w-0 flex-1 truncate t-fg">{error.errorCode ?? 'upstream_error'}</span>
-                    <span className="flex-none text-[11px] t-subtle num">{formatRelative(error.ts, now)}</span>
+                    <span className="flex-none text-[11px] t-subtle num"><RelativeTime ts={error.ts} /></span>
                   </div>
                   <p className="hint mt-1 line-clamp-2">
                     {error.providerName ?? 'unknown provider'} · {error.model ?? 'unknown model'} · {error.errorMessage ?? 'no message'}
@@ -509,4 +521,27 @@ export function OverviewPage(): ReactNode {
       </div>
     </div>
   );
+}
+/**
+ * C-15: the per-second clock is scoped to this label, so an active cooldown no longer
+ * re-renders the whole Overview page every second.
+ */
+function ProviderHealthBadge({
+  cooldownUntil,
+  successRate,
+}: {
+  cooldownUntil: number | null;
+  successRate: number;
+}): ReactNode {
+  const now = useNow(1000);
+  if (cooldownUntil && cooldownUntil > now) {
+    return <span className="pill pill-warn num">cooldown {formatCountdown(cooldownUntil, now)}</span>;
+  }
+  return <span className="text-[10.5px] t-subtle num">{formatPercent(successRate)} ok</span>;
+}
+
+/** Relative timestamp that advances on its own slow interval (C-10). */
+function RelativeTime({ ts, intervalMs = 30_000 }: { ts: number | null | undefined; intervalMs?: number }): ReactNode {
+  const now = useNow(intervalMs);
+  return <>{formatRelative(ts, now)}</>;
 }

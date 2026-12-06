@@ -24,11 +24,14 @@
   --border-strong: rgba(9, 9, 11, 0.16);
   --fg: #09090b;
   --fg-muted: #52525b;
-  --fg-subtle: #71717a;
+  --fg-subtle: #6b6b74;
   --accent: #18181b;
   --accent-fg: #fafafa;
   --accent-soft: rgba(9, 9, 11, 0.06);
-  --ring: rgba(9, 9, 11, 0.18);
+  /* Focus indicator: solid `--fg`-based ring, 19.1:1 on the field background (C-07). */
+  --ring: #09090b;
+  --ring-soft: rgba(9, 9, 11, 0.45);
+  --ring-glow: rgba(9, 9, 11, 0.18);
   --ok: #059669;
   --warn: #b45309;
   --err: #e11d48;
@@ -61,11 +64,14 @@
   --border-strong: rgba(255, 255, 255, 0.16);
   --fg: #fafafa;
   --fg-muted: #a1a1aa;
-  --fg-subtle: #71717a;
+  --fg-subtle: #82828b;
   --accent: #fafafa;
   --accent-fg: #09090b;
   --accent-soft: rgba(255, 255, 255, 0.08);
-  --ring: rgba(255, 255, 255, 0.24);
+  /* Focus indicator: 18.7:1 on the field background; `--fg-subtle` is AA at 5.3:1 (C-16). */
+  --ring: #fafafa;
+  --ring-soft: rgba(255, 255, 255, 0.5);
+  --ring-glow: rgba(255, 255, 255, 0.24);
   --ok: #34d399;
   --warn: #fbbf24;
   --err: #fb7185;
@@ -344,7 +350,7 @@
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
 }
 .btn-primary:hover:not(:disabled) {
-  box-shadow: 0 6px 20px -6px var(--ring);
+  box-shadow: 0 6px 20px -6px var(--ring-glow);
   filter: brightness(1.05);
 }
 
@@ -420,7 +426,6 @@
     border-color 160ms ease,
     box-shadow 160ms ease,
     background-color 160ms ease;
-  outline: none;
 }
 .input::placeholder,
 .textarea::placeholder {
@@ -431,12 +436,20 @@
 .textarea:hover {
   border-color: var(--border-strong);
 }
+/* Pointer focus keeps the soft ring; keyboard focus gets the solid high-contrast
+   outline from the global `:focus-visible` rule (1px offset, 2px wide). */
 .input:focus,
 .select:focus,
 .textarea:focus {
-  border-color: var(--ring);
+  border-color: var(--ring-soft);
   box-shadow: 0 0 0 3px var(--accent-soft);
   background: var(--panel);
+}
+.input:focus-visible,
+.select:focus-visible,
+.textarea:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
 }
 .input[aria-invalid='true'],
 .textarea[aria-invalid='true'] {
@@ -598,6 +611,22 @@ tr:focus-within .row-actions,
 /* Touch devices have no hover state: keep row actions permanently visible. */
 @media (hover: none) {
   .row-actions {
+    opacity: 1;
+  }
+}
+
+/* Inline copy affordance (C-19): revealed on hover for pointers, but always visible on
+   coarse pointers and whenever the button itself has keyboard focus. */
+.copy-id .copy-btn {
+  opacity: 0;
+}
+.copy-id:hover .copy-btn,
+.copy-id:focus-within .copy-btn,
+.copy-btn:focus-visible {
+  opacity: 1;
+}
+@media (hover: none) {
+  .copy-id .copy-btn {
     opacity: 1;
   }
 }

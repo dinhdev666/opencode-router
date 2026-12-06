@@ -1,13 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, eventStreamUrl } from './api';
+import { createPollOrderGuard, isLiveAt, nextRetryDelay } from './realtime-policy';
 import type { LiveStats, ProviderUpdateEvent, RequestEndEvent, RequestLog, RequestStartEvent } from './types';
 
 export type RealtimeMode = 'off' | 'connecting' | 'sse' | 'poll';
-
-/** First SSE reconnect delay; doubles per consecutive failure up to `RETRY_MAX_MS`. */
-const RETRY_BASE_MS = 15_000;
-const RETRY_MAX_MS = 60_000;
-const RETRY_JITTER_RATIO = 0.25;
 
 export interface RealtimeOptions {
   /** Disable entirely (e.g. on the login page). */
@@ -55,6 +51,10 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
   useEffect(() => {
     if (!enabled) {
       setMode('off');
+      // Drop the last live payload with the session: after a 401/logout the dashboard
+      // must not keep rendering stale counters from the previous operator.
+      setStats(null);
+      setFeed([]);
       return;
     }
 
@@ -63,6 +63,11 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
     let retryTimer: number | null = null;
     let pollTimer: number | null = null;
     let retryAttempt = 0;
+    /** True while a fallback poll is awaited: a slow response must not stack. */
+    let pollInFlight = false;
+    let pollController: AbortController | null = null;
+    /** Drops responses that resolve after a newer request was already applied. */
+    const pollOrder = createPollOrderGuard();
     /** True while the fallback poll is the active mode (survives a hidden-tab pause). */
     let pollingWanted = false;
 
@@ -72,10 +77,26 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
       handlers.current.onStats?.(next);
     };
 
+    const abortPoll = (): void => {
+      if (pollController) {
+        pollController.abort();
+        pollController = null;
+      }
+      pollInFlight = false;
+    };
+
     const pollOnce = async (): Promise<void> => {
+      // In-flight guard: a slow /stats must not overlap the next tick or an SSE re-attach.
+      if (disposed || pollInFlight) return;
+      const controller = new AbortController();
+      const token = pollOrder.begin();
+      pollController = controller;
+      pollInFlight = true;
       try {
-        const data = await api.stats('1h');
-        if (disposed) return;
+        const data = await api.stats('1h', controller.signal);
+        if (disposed || controller.signal.aborted) return;
+        // Out-of-order rejection: an older response never overwrites a newer payload.
+        if (!pollOrder.accept(token)) return;
         const now = Date.now();
         // The stats payload carries exact trailing-60s counters; the sparse series
         // only under-reports when every bucket in the window happens to be non-empty.
@@ -90,6 +111,9 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
         publish({ activeRequests: data.activeRequests, requestsLast60s, errorsLast60s, at: now });
       } catch {
         /* the next tick retries; a hard 401 already redirects through the api layer */
+      } finally {
+        if (pollController === controller) pollController = null;
+        pollInFlight = false;
       }
     };
 
@@ -121,9 +145,8 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
       if (disposed || retryTimer !== null) return;
       // Exponential backoff with jitter: a router that is down must not collect a
       // synchronised retry storm from every open dashboard tab.
-      const base = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** retryAttempt);
+      const delay = nextRetryDelay(retryAttempt);
       retryAttempt += 1;
-      const delay = Math.round(base * (1 + Math.random() * RETRY_JITTER_RATIO));
       retryTimer = window.setTimeout(() => {
         retryTimer = null;
         connect();
@@ -149,6 +172,8 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
         pollingWanted = false;
         setMode('sse');
         stopPolling();
+        // SSE took over: a fallback poll still in flight is now redundant.
+        abortPoll();
       });
 
       stream.addEventListener('stats', (event: Event) => {
@@ -201,6 +226,8 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
       disposed = true;
       document.removeEventListener('visibilitychange', onVisibilityChange);
       stopPolling();
+      // Abort the pending poll so it can neither publish nor warn after unmount.
+      abortPoll();
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (source) {
         try {
@@ -223,5 +250,5 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
 /** True when the dashboard recently observed traffic (used by the live indicator). */
 export function isLive(stats: LiveStats | null, now = Date.now()): boolean {
   if (!stats) return false;
-  return now - stats.at < 20_000;
+  return isLiveAt(stats.at, now);
 }

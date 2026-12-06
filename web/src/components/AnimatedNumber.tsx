@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { planAnimation } from '../lib/animation';
 
 function prefersReducedMotion(): boolean {
   try {
@@ -13,6 +14,11 @@ export interface AnimatedNumberProps {
   format?: (value: number) => string;
   durationMs?: number;
   className?: string;
+  /**
+   * Identifies the series the value belongs to (e.g. the stats window). A change snaps
+   * to the new value instead of easing from a number that belongs to another series.
+   */
+  resetKey?: string | number;
 }
 
 /**
@@ -24,19 +30,33 @@ export function AnimatedNumber({
   format = (current) => String(Math.round(current)),
   durationMs = 750,
   className = '',
+  resetKey,
 }: AnimatedNumberProps): ReactNode {
   const [display, setDisplay] = useState(() => (prefersReducedMotion() ? value : 0));
   const fromRef = useRef(0);
+  const resetRef = useRef(resetKey);
   const frameRef = useRef<number | null>(null);
 
   useEffect(() => {
-    const from = fromRef.current;
-    const to = Number.isFinite(value) ? value : 0;
-    if (prefersReducedMotion() || durationMs <= 0 || from === to) {
-      fromRef.current = to;
-      setDisplay(to);
+    const resetKeyChanged = resetRef.current !== resetKey;
+    resetRef.current = resetKey;
+    const plan = planAnimation({
+      from: fromRef.current,
+      to: value,
+      resetKeyChanged,
+      durationMs,
+      reducedMotion: prefersReducedMotion(),
+    });
+    if (frameRef.current !== null) {
+      window.cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
+    }
+    if (!plan.animate) {
+      fromRef.current = plan.to;
+      setDisplay(plan.to);
       return;
     }
+    const { from, to } = plan;
     const startedAt = performance.now();
     const tick = (now: number): void => {
       const progress = Math.min(1, (now - startedAt) / durationMs);
@@ -45,7 +65,7 @@ export function AnimatedNumber({
       if (progress < 1) {
         frameRef.current = window.requestAnimationFrame(tick);
       } else {
-        fromRef.current = to;
+        frameRef.current = null;
       }
     };
     frameRef.current = window.requestAnimationFrame(tick);
@@ -53,7 +73,7 @@ export function AnimatedNumber({
       if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
       fromRef.current = to;
     };
-  }, [value, durationMs]);
+  }, [value, durationMs, resetKey]);
 
   return <span className={`num ${className}`}>{format(display)}</span>;
 }
