@@ -9,43 +9,66 @@ Authorization: Bearer okr-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 x-api-key: okr-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
+Only `Bearer` is accepted in `Authorization`; any other scheme (`Basic …`) is treated as no credential
+and rejected with `401 missing_api_key`.
+
 Response headers:
 
 | Header | Set on | Meaning |
 | --- | --- | --- |
 | `x-opencode-router-request-id` | every `/v1/*` response | gateway request id (same id as in the Logs tab) |
-| `x-opencode-router-provider` | proxied responses | id of the provider that served the request |
-| `x-opencode-router-attempts` | proxied responses | number of upstream attempts (1 = first provider worked) |
+| `x-opencode-router-provider` | proxied/failed-attempt responses | id of the provider that served (or failed) the request |
+| `x-opencode-router-name` | proxied/failed-attempt responses | display name of that provider |
+| `x-opencode-router-attempts` | proxied/failed-attempt responses | number of upstream attempts (1 = first provider worked) |
+| `retry-after` | `429 all_providers_rate_limited` | seconds to wait before retrying (min 1) |
+| `x-opencode-router-cooldown-until` | `429 all_providers_rate_limited` | epoch milliseconds when the smallest provider cooldown expires |
 
 Errors raised before an upstream attempt (auth, routing, validation) carry `x-opencode-router-request-id` only.
+
+Upstream response headers are relayed to the client: `retry-after`, `request-id`, `x-request-id`,
+`openai-processing-ms`, `openai-version`, `anthropic-version`, `x-ratelimit-*`, `anthropic-ratelimit-*`
+and `x-stainless-*`. Router headers, `content-type` and `content-length` win, and `content-encoding` is
+never forwarded.
 
 Error envelope follows the client surface: OpenAI style `{"error":{"message","type","param","code"}}`
 for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}` for messages.
 
 | HTTP | `code` | Meaning |
 | --- | --- | --- |
-| 401 | `missing_api_key` | no `Authorization`/`x-api-key` header |
+| 401 | `missing_api_key` | no `Authorization: Bearer`/`x-api-key` header (non-Bearer schemes count as missing) |
 | 401 | `no_api_key_configured` | no gateway key exists yet → create one in the dashboard |
 | 401 | `invalid_api_key` | unknown, disabled or revoked key |
 | 400 | `model_required` | request body has no `model` |
 | 404 | `model_not_found` | model missing/disabled in the registry |
+| 404 | `unknown_endpoint` | authenticated request to an unknown `/v1/*` path |
 | 503 | `no_provider_configured` | no enabled provider |
 | 503 | `no_models_configured` | model registry empty |
-| 429 | `all_providers_rate_limited` | every attempt hit a rate limit |
+| 429 | `all_providers_rate_limited` | every attempt hit a rate limit (carries `Retry-After`) |
 | 502 | `all_providers_failed` | every attempt failed (network/5xx) |
+| 502 | `upstream_body_failed` | a `2xx` upstream body could not be read (truncated/RST) |
+| 502 | `upstream_frame_too_large` | an unterminated SSE frame exceeded the 1 MiB cap |
+| 504 | `upstream_timeout` | every candidate timed out (aggregated after exhaustion) |
 
 The router retries the next provider for `408`, `409`, `425`, `429`, `5xx` and network/timeout errors, up to
-the configured retry budget (Dashboard → Settings → Routing). Client errors (`400/401/403/404/422`) are
-returned immediately without burning other providers.
+the configured retry budget (Dashboard → Settings → Routing). A timed-out attempt is logged, cools its
+provider down and fails over like any other retryable failure; the `504 upstream_timeout` is only returned
+after all candidates are exhausted. Client errors (`400/401/403/404/422`) are returned immediately without
+burning other providers.
+
+Unknown `/v1/*` paths (and bare `/v1`) require a valid gateway key, are logged as one `request_logs` row and
+answer `404` with code `unknown_endpoint` in the surface-appropriate error envelope.
 
 ## Upstream requests
 
-Request bodies are forwarded byte-for-byte; a JSON body is only re-serialized when reasoning normalization or
-the `stream_options.include_usage` injection actually changed it. Provider credentials (`Authorization`,
-`x-api-key`), `host`, `content-length` and `connection` always come from the router, while the client's
-`anthropic-beta`, `openai-beta`, `x-stainless-*`, `accept` and trace headers are forwarded through an
-allowlist. Upstream redirects are refused (`redirect: 'manual'`): a `3xx` response is a fatal upstream error
-instead of being followed with the provider key.
+Request bodies are forwarded byte-for-byte from the raw client bytes (invalid UTF-8 included); a JSON body is
+only re-serialized when reasoning normalization, model-id trimming or the `stream_options.include_usage`
+injection actually changed it. Provider credentials (`Authorization`, `x-api-key`), `host`, `content-length`
+and `connection` always come from the router, while the client's `anthropic-beta`, `anthropic-version`,
+`anthropic-dangerous-direct-browser-access`, `openai-beta`, `x-stainless-*`, `accept` and trace headers are
+forwarded through an allowlist. `anthropic-version: 2023-06-01` is only defaulted for the
+messages/count_tokens surfaces, and a streaming request without an `accept` header is forwarded as
+`text/event-stream`. Upstream redirects are refused (`redirect: 'manual'`): a `3xx` response is a fatal
+upstream error instead of being followed with the provider key.
 
 ---
 
@@ -163,5 +186,7 @@ only to extract token usage and to strip provider-internal `x_opencode` metadata
 leading BOM reach the client unchanged.
 
 `request_timeout_ms` (Dashboard → Settings → Routing) is a total deadline that covers the streamed body, and
-a stalled upstream is additionally cut off by an idle timeout between frames. Client aborts terminate the
-upstream request and are logged with `client_aborted`.
+`stream_idle_timeout_ms` (default 120000, min 1000) cuts off an upstream that goes silent between frames/reads.
+An unterminated SSE frame is capped at 1 MiB: the upstream is aborted and the request fails with
+`502 upstream_frame_too_large`. Client aborts terminate the upstream request and are logged with
+`client_aborted` (status 499).
