@@ -1,0 +1,110 @@
+/**
+ * `/admin/api/logs` — filtered query, detail with attempts, clear/prune and
+ * JSON/CSV export.
+ */
+import type { FastifyInstance } from 'fastify';
+import type { AppContext } from '../core/context.js';
+import type { RequestLogRow } from '../types.js';
+import {
+  HttpError,
+  asInt,
+  asString,
+  audit,
+  csvEscape,
+  fail,
+  jsonBody,
+  parseLogQuery,
+} from './util.js';
+
+const CSV_COLUMNS: Array<keyof RequestLogRow> = [
+  'id',
+  'ts',
+  'keyId',
+  'keyName',
+  'providerId',
+  'providerName',
+  'model',
+  'surface',
+  'stream',
+  'status',
+  'ok',
+  'errorCode',
+  'errorMessage',
+  'latencyMs',
+  'ttfbMs',
+  'inputTokens',
+  'outputTokens',
+  'totalTokens',
+  'reasoningTokens',
+  'cachedTokens',
+  'attempts',
+  'clientIp',
+  'userAgent',
+];
+
+function toCsv(rows: RequestLogRow[]): string {
+  const header = [...CSV_COLUMNS, 'iso'].join(',');
+  const lines = rows.map((row) => {
+    const cells = CSV_COLUMNS.map((column) => csvEscape(row[column]));
+    cells.push(csvEscape(new Date(row.ts).toISOString()));
+    return cells.join(',');
+  });
+  return `${[header, ...lines].join('\r\n')}\r\n`;
+}
+
+export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void {
+  scope.get('/logs', async (request) => {
+    const query = parseLogQuery(request);
+    const { rows, total } = ctx.repo.listLogs(query);
+    return { logs: rows, total, limit: query.limit ?? 50, offset: query.offset ?? 0 };
+  });
+
+  scope.get('/logs/export', async (request, reply) => {
+    const rawFormat = asString((request.query as Record<string, unknown>).format) ?? 'json';
+    const format = rawFormat.toLowerCase();
+    if (format !== 'json' && format !== 'csv') {
+      fail(400, 'invalid_request', 'format must be json or csv');
+    }
+    const query = parseLogQuery(request);
+    query.limit = 500;
+    query.offset = 0;
+    const { rows, total } = ctx.repo.listLogs(query);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    audit(ctx, 'log.export', null, `format=${format} rows=${rows.length} total=${total}`);
+    if (format === 'csv') {
+      reply
+        .header('content-type', 'text/csv; charset=utf-8')
+        .header('content-disposition', `attachment; filename="opencode-router-logs-${stamp}.csv"`);
+      return reply.send(toCsv(rows));
+    }
+    reply
+      .header('content-type', 'application/json; charset=utf-8')
+      .header('content-disposition', `attachment; filename="opencode-router-logs-${stamp}.json"`);
+    return reply.send(JSON.stringify({ exportedAt: Date.now(), total, count: rows.length, logs: rows }, null, 2));
+  });
+
+  scope.get('/logs/:id', async (request) => {
+    const id = (request.params as { id: string }).id;
+    const row = ctx.repo.getLog(id);
+    if (!row) throw new HttpError(404, 'log_not_found', `Log "${id}" not found`);
+    return { log: row, attempts: ctx.repo.listAttempts(id) };
+  });
+
+  scope.delete('/logs', async () => {
+    const removed = ctx.repo.clearLogs();
+    audit(ctx, 'log.clear', null, `removed=${removed}`);
+    return { ok: true, removed };
+  });
+
+  scope.post('/logs/prune', async (request) => {
+    const body = jsonBody(request);
+    const parsed = asInt(body.days);
+    if (parsed === null || parsed < 1 || parsed > 3650) {
+      fail(400, 'invalid_request', 'days must be an integer between 1 and 3650');
+    }
+    const cutoff = Date.now() - parsed * 24 * 60 * 60 * 1000;
+    const removed = ctx.repo.deleteLogsBefore(cutoff);
+    audit(ctx, 'log.prune', null, `days=${parsed} removed=${removed}`);
+    return { removed };
+  });
+}

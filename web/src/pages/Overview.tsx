@@ -1,0 +1,444 @@
+import { useMemo, useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  Activity,
+  ArrowUpRight,
+  CircleAlert,
+  Cpu,
+  Gauge,
+  Hash,
+  Layers,
+  RefreshCw,
+  Server,
+  Timer,
+  TriangleAlert,
+  Zap,
+} from 'lucide-react';
+import { PageHeader, SectionCard } from '../components/ui/Card';
+import { KpiCard } from '../components/KpiCard';
+import { AreaChart } from '../components/charts/AreaChart';
+import { Donut } from '../components/charts/Donut';
+import { Bars } from '../components/charts/Bars';
+import { IconButton } from '../components/ui/Button';
+import { HttpStatusPill, Pill, ProviderStatusPill, StatusDot } from '../components/ui/Badge';
+import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
+import { SegmentedControl } from '../components/ui/misc';
+import { SetupBanner } from '../components/SetupBanner';
+import { useReadiness } from '../lib/readiness';
+import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
+import { api } from '../lib/api';
+import {
+  formatCompact,
+  formatCountdown,
+  formatDuration,
+  formatNumber,
+  formatPercent,
+  formatRelative,
+  formatTokens,
+  surfaceLabel,
+} from '../lib/format';
+import type { ActivityItem, RequestLog, StatsSeriesPoint, StatsWindow } from '../lib/types';
+import { STATS_WINDOWS } from '../lib/types';
+
+const WINDOW_LABELS: Record<StatsWindow, string> = {
+  '1h': '1h',
+  '6h': '6h',
+  '24h': '24h',
+  '7d': '7d',
+  '30d': '30d',
+};
+
+function activityLabel(item: ActivityItem): string {
+  if (item.title) return item.title;
+  if (item.message) return item.message;
+  if (item.detail) return item.detail;
+  const kind = item.kind ?? item.type ?? 'event';
+  return item.state ? `${kind} · ${item.state}` : kind;
+}
+
+function feedBuckets(feed: RequestLog[], bucketMs: number): StatsSeriesPoint[] {
+  if (feed.length === 0) return [];
+  const buckets = new Map<number, { requests: number; errors: number; tokens: number }>();
+  for (const log of feed) {
+    const key = Math.floor(log.ts / bucketMs) * bucketMs;
+    const bucket = buckets.get(key) ?? { requests: 0, errors: 0, tokens: 0 };
+    bucket.requests += 1;
+    if (!log.ok) bucket.errors += 1;
+    bucket.tokens += log.totalTokens;
+    buckets.set(key, bucket);
+  }
+  return [...buckets.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([t, value]) => ({ t, requests: value.requests, errors: value.errors, tokens: value.tokens }));
+}
+
+/** Merges the server-side series with live SSE observations for the newest bucket. */
+function mergeSeries(series: StatsSeriesPoint[], feed: RequestLog[]): StatsSeriesPoint[] {
+  if (series.length === 0) return feedBuckets(feed, 5_000);
+  const lastStart = series[series.length - 1]!.t;
+  const recent = feed.filter((log) => log.ts >= lastStart);
+  if (recent.length === 0) return series;
+  const liveRequests = recent.length;
+  const liveErrors = recent.filter((log) => !log.ok).length;
+  return series.map((point) =>
+    point.t === lastStart
+      ? { ...point, requests: Math.max(point.requests, liveRequests), errors: Math.max(point.errors, liveErrors) }
+      : point,
+  );
+}
+
+export function OverviewPage(): ReactNode {
+  useDocumentTitle('Overview · OpenCode Router');
+  const { realtime, bootstrap } = useReadiness();
+  const now = useNow(1000);
+  const [windowKey, setWindowKey] = useState<StatsWindow>('24h');
+
+  const statsResource = useResource((signal) => api.stats(windowKey, signal), [windowKey], { pollMs: 5000 });
+  const activityResource = useResource((signal) => api.activity(12, signal), [], { pollMs: 15_000 });
+
+  const stats = statsResource.data;
+  const series = stats?.series ?? [];
+  const chartPoints = useMemo(() => mergeSeries(series, realtime.feed), [series, realtime.feed]);
+  const kpiSpark = useMemo(() => series.map((point) => point.requests), [series]);
+  const tokenSpark = useMemo(() => series.map((point) => point.tokens), [series]);
+  const errorSpark = useMemo(() => series.map((point) => point.errors), [series]);
+
+  const activeRequests = realtime.stats?.activeRequests ?? stats?.activeRequests ?? bootstrap?.activeRequests ?? 0;
+  const totals = stats?.totals;
+  const requestsLast60s = realtime.stats?.requestsLast60s;
+
+  const surfaceSlices = useMemo(
+    () => (stats?.bySurface ?? []).map((entry) => ({ label: surfaceLabel(entry.surface), value: entry.requests })),
+    [stats?.bySurface],
+  );
+
+  const statusBars = useMemo(
+    () =>
+      (stats?.byStatus ?? []).slice(0, 6).map((entry) => ({
+        label: String(entry.status),
+        value: entry.requests,
+        tone:
+          entry.status >= 500
+            ? ('err' as const)
+            : entry.status >= 400
+              ? ('warn' as const)
+              : entry.status >= 200 && entry.status < 300
+                ? ('ok' as const)
+                : ('accent' as const),
+        hint: `${entry.requests} responses with HTTP ${entry.status}`,
+      })),
+    [stats?.byStatus],
+  );
+
+  const healthProviders = stats?.health.providers ?? [];
+  const loading = statsResource.loading && !stats;
+  const topModels = stats?.byModel ?? [];
+  const maxModelRequests = Math.max(1, ...topModels.map((entry) => entry.requests));
+
+  return (
+    <div>
+      <PageHeader
+        eyebrow="Control plane"
+        title="Overview"
+        description="Live traffic, provider health and gateway readiness. Streams /admin/api/events and falls back to 5s polling of /admin/api/stats."
+        actions={
+          <>
+            <SegmentedControl
+              options={STATS_WINDOWS.map((value) => ({ value, label: WINDOW_LABELS[value] }))}
+              value={windowKey}
+              onChange={setWindowKey}
+              ariaLabel="Stats window"
+            />
+            <IconButton
+              label="Refresh stats"
+              icon={<RefreshCw className={`h-4 w-4 ${statsResource.refreshing ? 'spin' : ''}`} />}
+              onClick={() => {
+                statsResource.refresh();
+                activityResource.refresh();
+              }}
+            />
+          </>
+        }
+      />
+
+      <SetupBanner />
+
+      {statsResource.error ? (
+        <ErrorNote className="mb-4" message={statsResource.error.message} onRetry={statsResource.refresh} />
+      ) : null}
+
+      <div className="mb-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <KpiCard
+          label="Requests"
+          value={totals?.requests ?? 0}
+          format={formatNumber}
+          icon={<Activity className="h-4 w-4" aria-hidden />}
+          hint={`${windowKey} window · ${formatNumber(totals?.streaming ?? 0)} streamed`}
+          spark={kpiSpark}
+          index={0}
+        />
+        <KpiCard
+          label="Success rate"
+          value={(totals?.successRate ?? 1) * 100}
+          format={(value) => formatPercent(value / 100, 1)}
+          tone={(totals?.successRate ?? 1) >= 0.98 ? 'ok' : (totals?.successRate ?? 1) >= 0.9 ? 'warn' : 'err'}
+          icon={<Zap className="h-4 w-4" aria-hidden />}
+          hint={`${formatNumber(totals?.errors ?? 0)} errors`}
+          spark={errorSpark}
+          index={1}
+        />
+        <KpiCard
+          label="Tokens"
+          value={totals?.tokensTotal ?? 0}
+          format={formatTokens}
+          icon={<Hash className="h-4 w-4" aria-hidden />}
+          hint={`${formatTokens(totals?.tokensIn ?? 0)} in · ${formatTokens(totals?.tokensOut ?? 0)} out`}
+          spark={tokenSpark}
+          index={2}
+        />
+        <KpiCard
+          label="Avg latency"
+          value={totals?.avgLatencyMs ?? 0}
+          format={(value) => formatDuration(value)}
+          icon={<Timer className="h-4 w-4" aria-hidden />}
+          hint={`p95 ${formatDuration(totals?.p95LatencyMs ?? 0)} · ttfb ${formatDuration(totals?.avgTtfbMs ?? 0)}`}
+          index={3}
+        />
+        <KpiCard
+          label="Active now"
+          value={activeRequests}
+          format={formatNumber}
+          icon={<Gauge className="h-4 w-4" aria-hidden />}
+          hint={`${formatNumber(requestsLast60s ?? 0)} requests in the last 60s`}
+          tone={activeRequests > 0 ? 'ok' : 'neutral'}
+          live
+          index={4}
+        />
+      </div>
+
+      <div className="mb-4 grid gap-3 xl:grid-cols-3">
+        <SectionCard
+          className="xl:col-span-2"
+          title="Requests per minute"
+          description="Server buckets merged with live SSE observations"
+          icon={<Gauge className="h-4 w-4" aria-hidden />}
+          action={
+            <div className="flex items-center gap-2">
+              <Pill tone={realtime.mode === 'sse' ? 'ok' : 'warn'}>
+                <StatusDot tone={realtime.mode === 'sse' ? 'ok' : 'warn'} />
+                {realtime.mode === 'sse' ? 'SSE stream' : realtime.mode === 'poll' ? 'Polling' : 'Connecting'}
+              </Pill>
+              <Pill tone="neutral" className="num">
+                {formatNumber(requestsLast60s ?? 0)}/min
+              </Pill>
+            </div>
+          }
+        >
+          {loading ? (
+            <SkeletonTable rows={4} cols={4} />
+          ) : (
+            <AreaChart
+              points={chartPoints.map((point) => ({ t: point.t, value: point.requests, secondary: point.errors }))}
+              height={248}
+              primaryLabel="Requests"
+              secondaryLabel="Errors"
+              formatValue={formatCompact}
+            />
+          )}
+        </SectionCard>
+
+        <SectionCard
+          title="Provider health"
+          description="Cooldowns, latency and failure counts"
+          icon={<Server className="h-4 w-4" aria-hidden />}
+          action={
+            <Link to="/dashboard/providers" className="btn btn-ghost btn-sm">
+              Manage
+            </Link>
+          }
+          bodyClassName="p-2.5"
+        >
+          {healthProviders.length === 0 ? (
+            <EmptyState
+              icon={<Server className="h-5 w-5" aria-hidden />}
+              title="No providers configured"
+              description="Add an upstream provider to start routing requests."
+              action={
+                <Link to="/dashboard/providers" className="btn btn-primary btn-sm">
+                  Add provider
+                </Link>
+              }
+            />
+          ) : (
+            <ul className="space-y-1">
+              {healthProviders.map((provider) => {
+                const cooling = provider.cooldownUntil ? provider.cooldownUntil > now : false;
+                const total = provider.successCount + provider.failureCount;
+                const rate = total > 0 ? provider.successCount / total : 1;
+                return (
+                  <li key={provider.id} className="rounded-lg px-2 py-2 transition-colors hover:bg-[var(--accent-soft)]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate text-[12.5px] font-medium t-fg">{provider.name}</p>
+                        <p className="hint mt-0.5 truncate num">
+                          {provider.lastLatencyMs ? formatDuration(provider.lastLatencyMs) : 'no samples'} ·{' '}
+                          {formatNumber(provider.successCount)} ok / {formatNumber(provider.failureCount)} fail
+                        </p>
+                      </div>
+                      <div className="flex flex-none flex-col items-end gap-1">
+                        <ProviderStatusPill status={provider.status} enabled={provider.enabled} />
+                        {cooling ? (
+                          <span className="pill pill-warn num">cooldown {formatCountdown(provider.cooldownUntil, now)}</span>
+                        ) : (
+                          <span className="text-[10.5px] t-subtle num">{formatPercent(rate)} ok</span>
+                        )}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </SectionCard>
+      </div>
+
+      <div className="mb-4 grid gap-3 lg:grid-cols-3">
+        <SectionCard title="Top models" description={`By request volume · ${windowKey}`} icon={<Cpu className="h-4 w-4" aria-hidden />}>
+          {topModels.length === 0 ? (
+            <EmptyState
+              icon={<Cpu className="h-5 w-5" aria-hidden />}
+              title="No model traffic yet"
+              description="Requests will appear here once clients call /v1 with an enabled model."
+            />
+          ) : (
+            <ul className="space-y-2.5">
+              {topModels.slice(0, 7).map((model) => (
+                <li key={model.model}>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="mono min-w-0 truncate t-fg" title={model.model}>
+                      {model.model}
+                    </span>
+                    <span className="flex-none text-[11.5px] t-muted num">
+                      {formatNumber(model.requests)} · {formatCompact(model.tokens)} tok
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 overflow-hidden rounded-full" style={{ background: 'var(--accent-soft)' }}>
+                    <div
+                      className="h-full rounded-full"
+                      style={{ width: `${(model.requests / maxModelRequests) * 100}%`, background: 'var(--fg)', opacity: 0.75 }}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </SectionCard>
+
+        <SectionCard title="Surface split" description="Chat · Responses · Messages" icon={<Layers className="h-4 w-4" aria-hidden />}>
+          <Donut slices={surfaceSlices} centerLabel="Requests" size={156} thickness={15} />
+        </SectionCard>
+
+        <SectionCard title="Response codes" description={`HTTP status distribution · ${windowKey}`} icon={<Activity className="h-4 w-4" aria-hidden />}>
+          {statusBars.length === 0 ? (
+            <EmptyState
+              icon={<Activity className="h-5 w-5" aria-hidden />}
+              title="No responses logged"
+              description="Status codes appear as soon as traffic flows."
+            />
+          ) : (
+            <Bars data={statusBars} height={132} />
+          )}
+        </SectionCard>
+      </div>
+
+      <div className="grid gap-3 lg:grid-cols-2">
+        <SectionCard
+          title="Live activity"
+          description={realtime.mode === 'sse' ? 'Streaming requests from /admin/api/events' : 'Polled activity feed'}
+          icon={<Activity className="h-4 w-4" aria-hidden />}
+          action={
+            <Link to="/dashboard/logs" className="btn btn-ghost btn-sm">
+              All logs
+            </Link>
+          }
+          bodyClassName="p-2.5"
+        >
+          {realtime.feed.length > 0 ? (
+            <ul className="space-y-0.5">
+              {realtime.feed.slice(0, 7).map((log) => (
+                <li key={log.id} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-[12px] hover:bg-[var(--accent-soft)]">
+                  <HttpStatusPill status={log.status} ok={log.ok} />
+                  <span className="mono min-w-0 flex-1 truncate t-fg">{log.model ?? 'unknown model'}</span>
+                  <span className="hidden text-[11px] t-subtle sm:inline">{surfaceLabel(log.surface)}</span>
+                  <span className="flex-none text-[11px] t-subtle num">{formatDuration(log.latencyMs)}</span>
+                  <span className="flex-none text-[11px] t-subtle num">{formatRelative(log.ts, now)}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (activityResource.data?.items ?? []).length > 0 ? (
+            <ul className="space-y-0.5">
+              {(activityResource.data?.items ?? []).slice(0, 7).map((item) => (
+                <li key={item.id} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-[12px] hover:bg-[var(--accent-soft)]">
+                  <span className="dot flex-none" style={{ background: item.ok === false ? 'var(--err)' : 'var(--fg-subtle)' }} aria-hidden />
+                  <span className="min-w-0 flex-1 truncate t-fg">{activityLabel(item)}</span>
+                  <span className="flex-none text-[11px] t-subtle num">{formatRelative(item.ts, now)}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <EmptyState
+              icon={<Activity className="h-5 w-5" aria-hidden />}
+              title="No activity yet"
+              description="Send a request to /v1/chat/completions to see it stream in here."
+              action={
+                <Link to="/dashboard/logs" className="btn btn-secondary btn-sm">
+                  Open logs
+                </Link>
+              }
+            />
+          )}
+        </SectionCard>
+
+        <SectionCard
+          title="Recent errors"
+          description={`Failed requests · ${windowKey}`}
+          icon={<TriangleAlert className="h-4 w-4" aria-hidden />}
+          action={
+            <Link to="/dashboard/logs" className="btn btn-ghost btn-sm">
+              Investigate <ArrowUpRight className="h-3 w-3" aria-hidden />
+            </Link>
+          }
+          bodyClassName="p-2.5"
+        >
+          {(stats?.recentErrors ?? []).length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-10 text-center">
+              <span
+                className="mb-2 flex h-10 w-10 items-center justify-center rounded-xl border"
+                style={{ borderColor: 'var(--ok-border)', background: 'var(--ok-bg)', color: 'var(--ok)' }}
+              >
+                <CircleAlert className="h-5 w-5" aria-hidden />
+              </span>
+              <p className="text-[13px] font-medium t-fg">No errors in this window</p>
+              <p className="hint mt-1">Failed attempts will surface here with codes and provider names.</p>
+            </div>
+          ) : (
+            <ul className="space-y-1">
+              {(stats?.recentErrors ?? []).map((error, index) => (
+                <li key={`${error.ts}-${index}`} className="rounded-lg px-2 py-2 transition-colors hover:bg-[var(--accent-soft)]">
+                  <div className="flex items-center gap-2">
+                    <HttpStatusPill status={error.status} ok={false} />
+                    <span className="mono min-w-0 flex-1 truncate t-fg">{error.errorCode ?? 'upstream_error'}</span>
+                    <span className="flex-none text-[11px] t-subtle num">{formatRelative(error.ts, now)}</span>
+                  </div>
+                  <p className="hint mt-1 line-clamp-2">
+                    {error.providerName ?? 'unknown provider'} · {error.model ?? 'unknown model'} · {error.errorMessage ?? 'no message'}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </SectionCard>
+      </div>
+    </div>
+  );
+}

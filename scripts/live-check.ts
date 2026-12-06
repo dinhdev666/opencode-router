@@ -1,0 +1,283 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+/**
+ * Live smoke test against a real provider endpoint (default: the reference provider).
+ *
+ * Unlike scripts/e2e.ts (deterministic mocks) this hits the network. When the provider
+ * answers with a rate-limit/quota error every probe is reported as SKIP instead of FAIL,
+ * so the command stays useful after a free-tier quota is exhausted.
+ *
+ * Usage: pnpm test:live
+ * Env: LIVE_PORT (20194), LIVE_UPSTREAM, LIVE_KEY, LIVE_MODEL, LIVE_VISION_MODEL
+ */
+
+const PORT = Number(process.env.LIVE_PORT ?? 20194);
+const BASE = `http://127.0.0.1:${PORT}`;
+const UPSTREAM = process.env.LIVE_UPSTREAM ?? process.env.E2E_UPSTREAM ?? 'http://127.0.0.1:20123/v1';
+const UPSTREAM_KEY = process.env.LIVE_KEY ?? process.env.E2E_UPSTREAM_KEY ?? 'sk-dummy-123';
+const MODEL = process.env.LIVE_MODEL ?? 'opencode/flint-40b-free';
+const VISION_MODEL = process.env.LIVE_VISION_MODEL ?? 'opencode/hy4-flash-free';
+
+type Outcome = 'PASS' | 'FAIL' | 'SKIP';
+const outcomes: Array<{ name: string; outcome: Outcome; detail: string }> = [];
+let cookie = '';
+let gatewayKey = '';
+let quotaBlocked = false;
+
+function report(name: string, outcome: Outcome, detail: string): void {
+  outcomes.push({ name, outcome, detail });
+  console.log(`${outcome}  ${name}${detail ? ` — ${detail}` : ''}`);
+}
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+async function check(name: string, fn: () => Promise<string | void>): Promise<void> {
+  try {
+    const detail = await fn();
+    report(name, 'PASS', detail ?? '');
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (quotaBlocked || /free-limit|rate limit|429|quota/i.test(message)) {
+      report(name, 'SKIP', `upstream quota/rate limit: ${message.slice(0, 200)}`);
+      return;
+    }
+    report(name, 'FAIL', message.slice(0, 300));
+  }
+}
+
+async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if ((await fetch(url)).ok) return;
+    } catch {
+      /* retry */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error(`${url} not ready`);
+}
+
+async function admin(path: string, options: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<Response> {
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) headers['content-type'] = 'application/json';
+  if (options.auth !== false && cookie) headers.cookie = cookie;
+  return fetch(`${BASE}/admin/api${path}`, {
+    method: options.method ?? (options.body !== undefined ? 'POST' : 'GET'),
+    headers,
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+  });
+}
+
+async function adminJson<T>(path: string, options: { method?: string; body?: unknown } = {}): Promise<T> {
+  const response = await admin(path, options);
+  const text = await response.text();
+  if (!response.ok) throw new Error(`${path} → ${response.status}: ${text.slice(0, 300)}`);
+  return text ? (JSON.parse(text) as T) : ({} as T);
+}
+
+async function gateway(path: string, payload: { body: unknown } | unknown): Promise<Response> {
+  // Call sites pass either the raw request body or a `{ body }` wrapper.
+  const body =
+    payload && typeof payload === 'object' && 'body' in payload
+      ? (payload as { body: unknown }).body
+      : payload;
+  return fetch(`${BASE}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${gatewayKey}` },
+    body: JSON.stringify(body),
+  });
+}
+
+async function stop(child: ChildProcess | null): Promise<void> {
+  if (!child || child.exitCode !== null) return;
+  child.kill('SIGTERM');
+  const deadline = Date.now() + 4000;
+  while (child.exitCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 80));
+  if (child.exitCode === null) child.kill('SIGKILL');
+}
+
+async function main(): Promise<void> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'okr-live-'));
+  let server: ChildProcess | null = null;
+  try {
+    console.log(`\nOpenCode Router live check — ${UPSTREAM} via ${BASE}\n`);
+    server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+      cwd: process.cwd(),
+      env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR: dataDir, LOG_LEVEL: 'warn' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    server.stdout?.on('data', () => undefined);
+    server.stderr?.on('data', () => undefined);
+    await waitFor(`${BASE}/health`);
+
+    const login = await admin('/login', { body: { password: '123456' }, auth: false });
+    cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+
+    const providerTest = await admin('/providers/test', { body: { baseUrl: UPSTREAM, apiKey: UPSTREAM_KEY } });
+    const probe = (await providerTest.json()) as { ok: boolean; models: number; error: string | null; status: number };
+    report('provider reachable', probe.ok ? 'PASS' : 'SKIP', probe.ok ? `${probe.models} models` : `status=${probe.status} ${probe.error}`);
+
+    await adminJson('/providers', {
+      body: { id: 'live', name: 'Live Provider', baseUrl: UPSTREAM, apiKey: UPSTREAM_KEY, priority: 1 },
+    });
+
+    if (probe.ok) {
+      await check('sync models', async () => {
+        const body = await adminJson<{ total: number }>('/models/sync', { body: { providerId: 'live' } });
+        assert(body.total > 0, 'no models returned');
+        return `${body.total} models`;
+      });
+    } else {
+      await adminJson('/models', { body: { id: MODEL, name: MODEL } });
+      report('sync models', 'SKIP', 'provider unreachable, added manual model row instead');
+    }
+
+    const key = await adminJson<{ plaintext: string }>('/keys', { body: { name: 'live' } });
+    gatewayKey = key.plaintext;
+
+    await check('chat completions (non-stream)', async () => {
+      const response = await gateway('/v1/chat/completions', {
+        body: { model: MODEL, messages: [{ role: 'user', content: 'Reply with the single word: router' }], max_tokens: 32 },
+      });
+      const text = await response.text();
+      if (response.status === 429) {
+        quotaBlocked = true;
+        throw new Error(text.slice(0, 200));
+      }
+      assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
+      const body = JSON.parse(text) as { choices?: Array<{ message?: { content?: string } }>; usage?: { total_tokens?: number } };
+      return `provider=${response.headers.get('x-opencode-router-provider')} tokens=${body.usage?.total_tokens} text="${(body.choices?.[0]?.message?.content ?? '').slice(0, 24)}"`;
+    });
+
+    await check('chat completions (stream)', async () => {
+      const response = await gateway('/v1/chat/completions', {
+        body: { model: MODEL, stream: true, max_tokens: 32, messages: [{ role: 'user', content: 'Count 1 to 3.' }] },
+      });
+      const text = await response.text();
+      if (response.status === 429) {
+        quotaBlocked = true;
+        throw new Error(text.slice(0, 200));
+      }
+      assert(response.ok, `status ${response.status}`);
+      assert(text.includes('chat.completion.chunk'), 'no SSE chunks');
+      return `${text.split('\n\n').length} frames`;
+    });
+
+    await check('responses API', async () => {
+      const response = await gateway('/v1/responses', { body: { model: MODEL, input: 'Reply with the single word: responses' } });
+      const text = await response.text();
+      if (response.status === 429) {
+        quotaBlocked = true;
+        throw new Error(text.slice(0, 200));
+      }
+      assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
+      const body = JSON.parse(text) as { object?: string; output_text?: string };
+      return `${body.object} "${(body.output_text ?? '').slice(0, 24)}"`;
+    });
+
+    await check('messages API', async () => {
+      const response = await gateway('/v1/messages', {
+        body: { model: MODEL, max_tokens: 32, messages: [{ role: 'user', content: 'Reply with the single word: messages' }] },
+      });
+      const text = await response.text();
+      if (response.status === 429) {
+        quotaBlocked = true;
+        throw new Error(text.slice(0, 200));
+      }
+      assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
+      const body = JSON.parse(text) as { type?: string; content?: Array<{ text?: string }> };
+      return `${body.type ?? 'unknown'} "${(body.content?.[0]?.text ?? '').slice(0, 24)}"`;
+    });
+
+    await check('tool calling (chat)', async () => {
+      const response = await gateway('/v1/chat/completions', {
+        body: {
+          model: MODEL,
+          max_tokens: 120,
+          messages: [{ role: 'user', content: 'What is the weather in Hanoi? You must call the tool.' }],
+          tools: [
+            {
+              type: 'function',
+              function: {
+                name: 'get_weather',
+                description: 'Weather',
+                parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+              },
+            },
+          ],
+        },
+      });
+      const text = await response.text();
+      if (response.status === 429) {
+        quotaBlocked = true;
+        throw new Error(text.slice(0, 200));
+      }
+      assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
+      const body = JSON.parse(text) as { choices?: Array<{ message?: { tool_calls?: Array<{ function: { name: string } }> } }> };
+      const call = body.choices?.[0]?.message?.tool_calls?.[0];
+      assert(call, `no tool call: ${text.slice(0, 200)}`);
+      return `tool=${call.function.name}`;
+    });
+
+    await check('vision (data URI image)', async () => {
+      const image =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      const response = await gateway('/v1/chat/completions', {
+        body: {
+          model: VISION_MODEL,
+          max_tokens: 32,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'One word describing this image.' },
+                { type: 'image_url', image_url: { url: image } },
+              ],
+            },
+          ],
+        },
+      });
+      const text = await response.text();
+      if (response.status === 429) {
+        quotaBlocked = true;
+        throw new Error(text.slice(0, 200));
+      }
+      assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
+      const body = JSON.parse(text) as { choices?: Array<{ message?: { content?: string } }> };
+      return `"${(body.choices?.[0]?.message?.content ?? '').slice(0, 24)}"`;
+    });
+
+    await check('GET /v1/models', async () => {
+      const response = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}` } });
+      assert(response.ok, `status ${response.status}`);
+      const body = (await response.json()) as { data: unknown[] };
+      return `${body.data.length} models`;
+    });
+  } finally {
+    await stop(server);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+
+  const failed = outcomes.filter((entry) => entry.outcome === 'FAIL');
+  const skipped = outcomes.filter((entry) => entry.outcome === 'SKIP');
+  const passed = outcomes.filter((entry) => entry.outcome === 'PASS');
+  console.log(`\n${passed.length} passed, ${skipped.length} skipped, ${failed.length} failed`);
+  if (failed.length > 0) {
+    console.log('\nFailures:');
+    for (const failure of failed) console.log(`  - ${failure.name}: ${failure.detail}`);
+    process.exitCode = 1;
+  } else if (skipped.length > 0) {
+    console.log('Live provider quota unavailable — re-run `pnpm test:live` once it resets.');
+  }
+}
+
+main().catch((error) => {
+  console.error('live check crashed:', error);
+  process.exitCode = 1;
+});

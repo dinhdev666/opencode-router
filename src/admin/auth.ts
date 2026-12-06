@@ -1,0 +1,148 @@
+/**
+ * Dashboard authentication: public login/logout/session endpoints, the session
+ * guard used by every other `/admin/api/*` route and the brute-force limiter.
+ */
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { AppContext } from '../core/context.js';
+import { verifyDashboardPassword } from '../core/seed.js';
+import { ADMIN_VERSION, HttpError, asString, audit, clientIp, jsonBody, userAgent } from './util.js';
+import { clearSessionCookie, createSession, resolveSession, setSessionCookie } from './session.js';
+
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+
+interface AttemptRecord {
+  count: number;
+  firstAt: number;
+}
+
+const attempts = new Map<string, AttemptRecord>();
+
+export const PUBLIC_ADMIN_ROUTES = new Set([
+  'POST /admin/api/login',
+  'POST /admin/api/logout',
+  'GET /admin/api/session',
+]);
+
+/** Test/ops helper: forget every recorded failed login. */
+export function resetLoginAttempts(): void {
+  attempts.clear();
+}
+
+export function normalizeAdminPath(url: string): string {
+  const withoutQuery = url.split('?')[0] ?? url;
+  const withoutHash = withoutQuery.split('#')[0] ?? withoutQuery;
+  if (withoutHash.length > 1 && withoutHash.endsWith('/')) return withoutHash.replace(/\/+$/, '');
+  return withoutHash;
+}
+
+export function isPublicAdminRoute(method: string, url: string): boolean {
+  return PUBLIC_ADMIN_ROUTES.has(`${method.toUpperCase()} ${normalizeAdminPath(url)}`);
+}
+
+interface RateLimitHit {
+  retryAfterMs: number;
+}
+
+function checkLoginRateLimit(ip: string): RateLimitHit | null {
+  const record = attempts.get(ip);
+  if (!record) return null;
+  const now = Date.now();
+  if (now - record.firstAt > LOGIN_WINDOW_MS) {
+    attempts.delete(ip);
+    return null;
+  }
+  if (record.count < LOGIN_MAX_ATTEMPTS) return null;
+  return { retryAfterMs: LOGIN_WINDOW_MS - (now - record.firstAt) };
+}
+
+function recordLoginFailure(ip: string): void {
+  const now = Date.now();
+  const record = attempts.get(ip);
+  if (!record || now - record.firstAt > LOGIN_WINDOW_MS) {
+    attempts.set(ip, { count: 1, firstAt: now });
+    return;
+  }
+  record.count += 1;
+}
+
+function pruneAttempts(): void {
+  const now = Date.now();
+  for (const [ip, record] of attempts) {
+    if (now - record.firstAt > LOGIN_WINDOW_MS) attempts.delete(ip);
+  }
+}
+
+/** `onRequest` hook: rejects unauthenticated requests with `401 unauthorized`. */
+export function createAuthGuard(ctx: AppContext) {
+  return async function authGuard(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (request.method === 'OPTIONS' || isPublicAdminRoute(request.method, request.url)) {
+      request.adminSession = null;
+      return;
+    }
+    const resolved = resolveSession(ctx, request);
+    if (!resolved) {
+      request.adminSession = null;
+      await reply.status(401).send({ error: { message: 'Authentication required', code: 'unauthorized' } });
+      return;
+    }
+    request.adminSession = resolved.session;
+    ctx.repo.touchSession(resolved.session.id);
+  };
+}
+
+export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): void {
+  scope.post('/login', async (request, reply) => {
+    const ip = clientIp(request) ?? 'unknown';
+    pruneAttempts();
+    const limited = checkLoginRateLimit(ip);
+    if (limited) {
+      const seconds = Math.max(1, Math.ceil(limited.retryAfterMs / 1000));
+      throw new HttpError(429, 'too_many_attempts', `Too many failed login attempts. Try again in ${seconds}s.`);
+    }
+
+    const body = jsonBody(request);
+    const password = asString(body.password);
+    if (!password) throw new HttpError(400, 'invalid_request', 'password is required');
+
+    if (!verifyDashboardPassword(ctx, password)) {
+      recordLoginFailure(ip);
+      audit(ctx, 'auth.login.failed', ip, `userAgent=${userAgent(request) ?? '-'}`);
+      throw new HttpError(401, 'invalid_password', 'Invalid password');
+    }
+
+    attempts.delete(ip);
+    const session = createSession(ctx, request);
+    setSessionCookie(ctx, request, reply, session.id, session.expiresAt);
+    audit(ctx, 'auth.login', session.id, `ip=${ip}`);
+    return { ok: true, expiresAt: session.expiresAt, sessionId: session.id };
+  });
+
+  scope.post('/logout', async (request, reply) => {
+    const resolved = resolveSession(ctx, request);
+    if (resolved) {
+      ctx.repo.deleteSession(resolved.session.id);
+      audit(ctx, 'auth.logout', resolved.session.id, null);
+    }
+    clearSessionCookie(ctx, request, reply);
+    return { ok: true };
+  });
+
+  // Never returns 401: the dashboard uses this to decide between /login and /dashboard.
+  scope.get('/session', async (request) => {
+    const resolved = resolveSession(ctx, request);
+    const base = {
+      version: ADMIN_VERSION,
+      uptimeMs: Date.now() - ctx.startedAt,
+      startedAt: ctx.startedAt,
+    };
+    if (!resolved) return { authenticated: false, ...base };
+    ctx.repo.touchSession(resolved.session.id);
+    return {
+      authenticated: true,
+      expiresAt: resolved.session.expiresAt,
+      sessionId: resolved.session.id,
+      ...base,
+    };
+  });
+}

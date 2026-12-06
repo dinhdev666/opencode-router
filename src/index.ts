@@ -1,0 +1,68 @@
+import { loadConfig } from './config.js';
+import { openDatabase } from './db/index.js';
+import { Repo } from './db/repos.js';
+import { EventBus } from './core/events.js';
+import { seedDefaults, pruneLogs } from './core/seed.js';
+import { buildServer } from './server.js';
+import { startScheduler } from './admin/scheduler.js';
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const handle = openDatabase(config);
+  const repo = new Repo(handle.db);
+  const events = new EventBus();
+
+  const startedAt = Date.now();
+  const ctx = {
+    config,
+    db: handle,
+    repo,
+    events,
+    logger: null as never,
+    startedAt,
+  };
+  // buildServer assigns ctx.logger once the Fastify instance exists.
+  const app = await buildServer(ctx);
+
+  seedDefaults(ctx);
+  const stopScheduler = startScheduler(ctx);
+
+  app.addHook('onClose', async () => {
+    stopScheduler();
+    handle.db.close();
+  });
+
+  try {
+    await app.listen({ host: config.host, port: config.port });
+    app.log.info(
+      { port: config.port, web: config.webDistDir, db: config.dbPath },
+      'OpenCode Router ready on http://127.0.0.1:' + config.port,
+    );
+  } catch (error) {
+    app.log.error({ err: error }, 'failed to start');
+    process.exitCode = 1;
+    return;
+  }
+
+  // Daily log retention sweep.
+  const pruneTimer = setInterval(() => {
+    try {
+      const removed = pruneLogs(ctx);
+      if (removed > 0) app.log.info({ removed }, 'pruned old request logs');
+    } catch (error) {
+      app.log.warn({ err: error }, 'log pruning failed');
+    }
+  }, 6 * 60 * 60 * 1000);
+  pruneTimer.unref();
+
+  const shutdown = async (signal: string): Promise<void> => {
+    app.log.info({ signal }, 'shutting down');
+    clearInterval(pruneTimer);
+    await app.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+void main();

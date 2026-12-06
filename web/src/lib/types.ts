@@ -1,0 +1,394 @@
+/**
+ * Types mirroring the admin API contract (docs/SPEC.md §3) and the core domain types
+ * (src/types.ts). The dashboard never invents fields: anything optional here is optional
+ * because a backend implementation detail may leave it out.
+ */
+
+export type Surface = 'chat' | 'responses' | 'messages';
+export type StatsWindow = '1h' | '6h' | '24h' | '7d' | '30d';
+export type ProviderStatus = 'unknown' | 'ok' | 'error' | 'cooldown';
+export type ModelSource = 'sync' | 'manual';
+
+export const STATS_WINDOWS: StatsWindow[] = ['1h', '6h', '24h', '7d', '30d'];
+
+export interface Provider {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKeyMasked: string;
+  hasApiKey: boolean;
+  enabled: boolean;
+  priority: number;
+  status: ProviderStatus;
+  cooldownUntil: number | null;
+  lastError: string | null;
+  lastCheckedAt: number | null;
+  lastLatencyMs: number | null;
+  successCount: number;
+  failureCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProviderInput {
+  id?: string;
+  name: string;
+  baseUrl: string;
+  apiKey?: string;
+  enabled?: boolean;
+  priority?: number;
+}
+
+export interface ModelCapabilities {
+  tools: boolean;
+  input: string[];
+  output: string[];
+  temperature: boolean;
+}
+
+export interface ModelReasoning {
+  supported: boolean;
+  efforts: string[];
+  defaultEffort: string | null;
+}
+
+export interface ModelRow {
+  id: string;
+  name: string;
+  providerId: string | null;
+  contextLength: number | null;
+  maxOutputTokens: number | null;
+  capabilities: ModelCapabilities;
+  reasoning: ModelReasoning;
+  enabled: boolean;
+  source: ModelSource;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ModelInput {
+  id: string;
+  name?: string;
+  contextLength?: number | null;
+  maxOutputTokens?: number | null;
+  capabilities?: Partial<ModelCapabilities>;
+  reasoning?: Partial<ModelReasoning>;
+  enabled?: boolean;
+}
+
+export type ModelPatch = Partial<Omit<ModelInput, 'id'>>;
+
+export type BulkAction = 'enable' | 'disable' | 'delete';
+
+export interface ApiKey {
+  id: string;
+  name: string;
+  prefix: string;
+  suffix: string;
+  enabled: boolean;
+  requestCount: number;
+  lastUsedAt: number | null;
+  createdAt: number;
+  revokedAt: number | null;
+}
+
+export interface RequestLog {
+  id: string;
+  ts: number;
+  keyId: string | null;
+  keyName: string | null;
+  providerId: string | null;
+  providerName: string | null;
+  model: string | null;
+  surface: Surface;
+  stream: boolean;
+  status: number;
+  ok: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+  latencyMs: number | null;
+  ttfbMs: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  attempts: number;
+  clientIp: string | null;
+  userAgent: string | null;
+}
+
+export interface Attempt {
+  id: string;
+  requestId: string;
+  ts: number;
+  providerId: string;
+  providerName: string | null;
+  attempt: number;
+  status: number | null;
+  ok: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+  latencyMs: number | null;
+}
+
+export interface SessionInfo {
+  id: string;
+  createdAt: number;
+  expiresAt: number;
+  lastSeenAt: number;
+  clientIp: string | null;
+  userAgent: string | null;
+  current: boolean;
+}
+
+export interface AuditItem {
+  id: string;
+  ts: number;
+  actor: string;
+  action: string;
+  target: string | null;
+  detail: string | null;
+}
+
+export interface StatsSeriesPoint {
+  t: number;
+  requests: number;
+  errors: number;
+  tokens: number;
+}
+
+export interface StatsTotals {
+  requests: number;
+  ok: number;
+  errors: number;
+  successRate: number;
+  streaming: number;
+  tokensIn: number;
+  tokensOut: number;
+  tokensTotal: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  avgLatencyMs: number;
+  p50LatencyMs: number;
+  p95LatencyMs: number;
+  avgTtfbMs: number;
+}
+
+export interface ProviderHealth {
+  id: string;
+  name: string;
+  status: ProviderStatus;
+  enabled: boolean;
+  cooldownUntil: number | null;
+  lastLatencyMs: number | null;
+  successCount: number;
+  failureCount: number;
+  lastError: string | null;
+  lastCheckedAt: number | null;
+}
+
+export interface StatsHealth {
+  status: ProviderStatus | 'ok' | 'degraded';
+  activeRequests: number;
+  providers: ProviderHealth[];
+  modelsEnabled: number;
+  keysActive: number;
+}
+
+export interface StatsResponse {
+  window: StatsWindow;
+  windowMs: number;
+  activeRequests: number;
+  totals: StatsTotals;
+  series: StatsSeriesPoint[];
+  byModel: Array<{ model: string; requests: number; tokens: number; errors: number; avgLatencyMs: number }>;
+  byProvider: Array<{ providerId: string; providerName: string; requests: number; errors: number; avgLatencyMs: number }>;
+  bySurface: Array<{ surface: string; requests: number; errors: number }>;
+  byKey: Array<{ keyId: string; keyName: string; requests: number; tokens: number }>;
+  byStatus: Array<{ status: number; requests: number }>;
+  recentErrors: Array<{
+    ts: number;
+    model: string | null;
+    providerName: string | null;
+    status: number;
+    errorCode: string | null;
+    errorMessage: string | null;
+  }>;
+  health: StatsHealth;
+}
+
+export interface Bootstrap {
+  version: string;
+  uptimeMs: number;
+  startedAt: number;
+  gatewayReady: boolean;
+  hasProviders: boolean;
+  hasApiKeys: boolean;
+  hasModels: boolean;
+  providerCount: number;
+  modelCount: number;
+  keyCount: number;
+  syncedAt: number | null;
+  syncProviderId: string | null;
+  activeRequests: number;
+  settings: SettingsValues;
+}
+
+export type SettingsValues = Record<string, string>;
+
+export interface ServerCounts {
+  providers?: number;
+  models?: number;
+  keys?: number;
+  logs?: number;
+  sessions?: number;
+  audit?: number;
+  [key: string]: number | undefined;
+}
+
+export interface SettingsResponse {
+  settings: SettingsValues;
+  sessions: SessionInfo[];
+  dbPath: string;
+  dataDir: string;
+  version: string;
+  uptimeMs: number;
+  counts: ServerCounts;
+}
+
+export interface ActivityItem {
+  id: string;
+  ts: number;
+  kind?: string;
+  type?: string;
+  title?: string;
+  message?: string | null;
+  detail?: string | null;
+  status?: number | null;
+  ok?: boolean | null;
+  model?: string | null;
+  providerId?: string | null;
+  providerName?: string | null;
+  state?: string | null;
+}
+
+export interface LogQuery {
+  limit?: number;
+  offset?: number;
+  surface?: string;
+  model?: string;
+  providerId?: string;
+  keyId?: string;
+  ok?: boolean | string;
+  stream?: boolean | string;
+  search?: string;
+  since?: number;
+  until?: number;
+}
+
+export interface LogListResponse {
+  logs: RequestLog[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface LogDetailResponse {
+  log: RequestLog;
+  attempts: Attempt[];
+}
+
+export interface SyncResult {
+  added: number;
+  updated: number;
+  removed: number;
+  total: number;
+  providerId?: string | null;
+  syncedAt?: number;
+}
+
+export interface TestResult {
+  ok: boolean;
+  status: number | null;
+  latencyMs: number | null;
+  models: number;
+  error: string | null;
+}
+
+export interface LoginResponse {
+  ok: true;
+  expiresAt: number;
+}
+
+export interface SessionResponse {
+  authenticated: boolean;
+  expiresAt?: number;
+  version: string;
+  uptimeMs: number;
+  startedAt: number;
+}
+
+export interface ApiErrorBody {
+  error: { message: string; code: string | null };
+}
+
+export interface LiveStats {
+  activeRequests: number;
+  requestsLast60s: number;
+  errorsLast60s: number;
+  at: number;
+}
+
+export interface RequestStartEvent {
+  id: string;
+  ts: number;
+  surface: Surface;
+  model: string | null;
+  stream: boolean;
+  keyName: string | null;
+}
+
+export interface RequestEndEvent {
+  log: RequestLog;
+}
+
+export interface ProviderUpdateEvent {
+  providerId: string;
+  state: string;
+  status: number | null;
+  message: string | null;
+  ts: number;
+}
+
+export const SETTINGS_KEYS = [
+  'rotation_strategy',
+  'max_retries',
+  'provider_cooldown_ms',
+  'request_timeout_ms',
+  'auto_sync_models',
+  'model_sync_interval_ms',
+  'log_retention_days',
+  'log_store_bodies',
+  'model_allow_unknown',
+] as const;
+
+export type SettingsKey = (typeof SETTINGS_KEYS)[number];
+
+export const SURFACES: Surface[] = ['chat', 'responses', 'messages'];
+
+export const DEFAULT_MODEL_CAPABILITIES: ModelCapabilities = {
+  tools: true,
+  input: ['text'],
+  output: ['text'],
+  temperature: true,
+};
+
+export const DEFAULT_MODEL_REASONING: ModelReasoning = {
+  supported: false,
+  efforts: [],
+  defaultEffort: null,
+};
+
+export const EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const IO_MODALITIES = ['text', 'image', 'audio', 'video', 'pdf'] as const;
