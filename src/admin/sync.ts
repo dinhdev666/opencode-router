@@ -7,7 +7,7 @@ import type { ProviderRow } from '../types.js';
 import { upstreamErrorFrom } from '../util/errors.js';
 import { extractModels, type NormalizedModel } from '../util/models.js';
 import { readJsonBody, upstreamFetch } from '../util/upstream.js';
-import { assertPublicProviderUrl } from './util.js';
+import { HttpError, assertPublicProviderUrl } from './util.js';
 
 export const SYNC_TIMEOUT_MS = 20_000;
 
@@ -25,6 +25,11 @@ export interface ProviderProbe {
   status: number;
   latencyMs: number;
   models: NormalizedModel[];
+  /**
+   * AD-16: true when the 2xx body contained a recognizable model array, even an
+   * empty one. `false` means `{}`/HTML/`{data:null}` and must not prune the catalog.
+   */
+  catalogLocated: boolean;
   /** Client-safe failure message ('' on success); never contains the response body. */
   error: string;
   /** Server-side detail (upstream body excerpt); never returned to clients. */
@@ -40,6 +45,30 @@ export interface SyncResult {
   syncedAt: number;
   /** Extra: upstream `/models` round-trip measured for this sync. */
   latencyMs: number;
+  /**
+   * AD-16: present when the upstream answered 2xx without a recognizable model
+   * list. The catalog is left untouched and `models_synced_at` is not advanced.
+   */
+  warning?: string;
+}
+
+/** Client-safe warning for an upstream 2xx body that is not a model list. */
+export const UNRECOGNIZED_CATALOG_WARNING =
+  'Upstream returned no recognizable model list; the synced catalog was left unchanged';
+
+/**
+ * AD-16: separates "explicit empty catalog" (prune as usual) from "unrecognized
+ * payload" (`{}`, HTML, `{data:null}`), which must never wipe synced rows.
+ */
+function locateModels(payload: unknown): { models: NormalizedModel[]; located: boolean } {
+  if (Array.isArray(payload)) return { models: extractModels(payload), located: true };
+  if (payload !== null && typeof payload === 'object') {
+    const record = payload as Record<string, unknown>;
+    if (Array.isArray(record.data) || Array.isArray(record.models)) {
+      return { models: extractModels(payload), located: true };
+    }
+  }
+  return { models: extractModels(payload), located: false };
 }
 
 /** Client-facing probe failure message — deliberately generic (no body echo). */
@@ -53,8 +82,8 @@ export function syncFailureMessage(providerName: string): string {
 }
 
 /** Detailed upstream error text; kept for logs only, never sent to clients. */
-function errorMessageFrom(status: number, body: string, baseUrl: string): string {
-  return upstreamErrorFrom(status, body, baseUrl).message;
+function errorMessageFrom(status: number, body: string, baseUrl: string, secrets: readonly string[] = []): string {
+  return upstreamErrorFrom(status, body, baseUrl, secrets).message;
 }
 
 /** GETs `{baseUrl}/models` and reports success, latency and parsed models. */
@@ -71,33 +100,48 @@ export async function probeProvider(
       method: 'GET',
       timeoutMs,
     });
-    const latencyMs = Date.now() - started;
-    if (!response.ok) {
-      let body = '';
-      try {
-        body = await response.response.text();
-        response.dispose();
-      } catch {
-        body = '';
+    // AD-15: the body read can throw (aborted socket, bad encoding); `dispose()` must
+    // still run so the abort/timeout machinery is released instead of leaking.
+    try {
+      const latencyMs = Date.now() - started;
+      if (!response.ok) {
+        let body = '';
+        try {
+          body = await response.response.text();
+        } catch {
+          body = '';
+        }
+        return {
+          ok: false,
+          status: response.status,
+          latencyMs,
+          models: [],
+          catalogLocated: false,
+          error: probeFailureMessage(response.status),
+          detail: errorMessageFrom(response.status, body, credentials.baseUrl, [credentials.apiKey]),
+        };
       }
+      const payload = await readJsonBody(response.response);
+      const located = locateModels(payload);
       return {
-        ok: false,
+        ok: true,
         status: response.status,
         latencyMs,
-        models: [],
-        error: probeFailureMessage(response.status),
-        detail: errorMessageFrom(response.status, body, credentials.baseUrl),
+        models: located.models,
+        catalogLocated: located.located,
+        error: '',
+        detail: null,
       };
+    } finally {
+      response.dispose();
     }
-    const payload = await readJsonBody(response.response);
-    response.dispose();
-    return { ok: true, status: response.status, latencyMs, models: extractModels(payload), error: '', detail: null };
   } catch (error) {
     return {
       ok: false,
       status: 0,
       latencyMs: Date.now() - started,
       models: [],
+      catalogLocated: false,
       error: probeFailureMessage(0),
       detail: error instanceof Error ? error.message : String(error),
     };
@@ -157,6 +201,9 @@ export async function probeAndRecord(
     timeoutMs?: number;
   },
 ): Promise<ProviderProbe> {
+  // AD-03: the scheduler probes stored rows directly, so the SSRF guard lives on the
+  // shared path instead of only on the routes.
+  assertPublicProviderUrl(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
   const probe = await probeProvider(
     { baseUrl: provider.baseUrl, apiKey: provider.apiKey },
     options.timeoutMs,
@@ -190,6 +237,25 @@ export async function syncProviderModels(ctx: AppContext, provider: ProviderRow)
     const configured = ctx.repo.getInt('provider_cooldown_ms', 60_000);
     recordProbeFailure(ctx, provider.id, probe, Math.max(0, Number.isFinite(configured) ? configured : 60_000));
     throw new Error(syncFailureMessage(provider.name));
+  }
+
+  if (!probe.catalogLocated) {
+    // AD-16: a 2xx without a model array (`{}`, HTML, `{data:null}`) is a failed sync,
+    // not an empty catalog: keep every row and leave `models_synced_at` untouched.
+    ctx.logger?.warn?.(
+      { providerId: provider.id, status: probe.status, detail: probe.detail },
+      'provider model sync returned an unrecognized catalog',
+    );
+    return {
+      added: 0,
+      updated: 0,
+      removed: 0,
+      total: 0,
+      providerId: provider.id,
+      syncedAt: Date.now(),
+      latencyMs: probe.latencyMs,
+      warning: UNRECOGNIZED_CATALOG_WARNING,
+    };
   }
 
   const syncedAt = Date.now();
@@ -244,5 +310,135 @@ export async function syncProviderModels(ctx: AppContext, provider: ProviderRow)
     providerId: provider.id,
     syncedAt,
     latencyMs: probe.latencyMs,
+  };
+}
+
+/* ------------------------------------------------------ multi-provider sync (AD-17) */
+
+/** Per-provider outcome of `syncAllEnabledProviders`. */
+export interface ProviderSyncOutcome {
+  providerId: string;
+  providerName: string;
+  ok: boolean;
+  /** Set when the upstream answered 2xx without a recognizable model list. */
+  warning: string | null;
+  /** Client-safe failure message; the upstream detail stays in the server log. */
+  error: string | null;
+  added: number;
+  updated: number;
+  removed: number;
+  total: number;
+  latencyMs: number;
+}
+
+export interface SyncAllResult extends SyncResult {
+  /** Additive per-provider report; one entry per enabled provider, in list order. */
+  providers: ProviderSyncOutcome[];
+}
+
+/** Two concurrent upstream round-trips keep a big catalog calm without serializing it. */
+export const SYNC_ALL_CONCURRENCY = 2;
+
+/**
+ * AD-17: `runModelSync`/`maybeSync` used to sync only the first enabled provider, so
+ * multi-provider deployments kept stale catalogs for every other one. Each provider
+ * is synced with the same single-provider path (one transaction each) and a failure
+ * for one provider never aborts the others.
+ */
+export async function syncAllEnabledProviders(
+  ctx: AppContext,
+  options: { concurrency?: number } = {},
+): Promise<SyncAllResult> {
+  const providers = ctx.repo.listProviders().filter((provider) => provider.enabled);
+  const concurrency = Math.max(
+    1,
+    Math.min(options.concurrency ?? SYNC_ALL_CONCURRENCY, providers.length || 1),
+  );
+  const outcomes: ProviderSyncOutcome[] = [];
+  let cursor = 0;
+
+  const worker = async (): Promise<void> => {
+    while (cursor < providers.length) {
+      const index = cursor;
+      cursor += 1;
+      const provider = providers[index]!;
+      try {
+        const result = await syncProviderModels(ctx, provider);
+        outcomes[index] = {
+          providerId: provider.id,
+          providerName: provider.name,
+          ok: result.warning === undefined,
+          warning: result.warning ?? null,
+          error: null,
+          added: result.added,
+          updated: result.updated,
+          removed: result.removed,
+          total: result.total,
+          latencyMs: result.latencyMs,
+        };
+        // Parity with the single-provider sync route: a healthy round-trip refreshes
+        // the provider's health counters, and an unrecognized catalog does not.
+        if (result.warning === undefined) {
+          ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
+          ctx.events.emitProvider({
+            providerId: provider.id,
+            state: 'ok',
+            status: 200,
+            message: null,
+            ts: Date.now(),
+          });
+        }
+      } catch (error) {
+        // The SSRF guard raises an authored HttpError (client-safe); every other
+        // failure is reported with the generic sync message and logged in detail.
+        const message = error instanceof HttpError ? error.message : syncFailureMessage(provider.name);
+        ctx.logger?.warn?.(
+          { providerId: provider.id, detail: error instanceof Error ? error.message : String(error) },
+          'provider model sync failed',
+        );
+        outcomes[index] = {
+          providerId: provider.id,
+          providerName: provider.name,
+          ok: false,
+          warning: null,
+          error: message,
+          added: 0,
+          updated: 0,
+          removed: 0,
+          total: 0,
+          latencyMs: 0,
+        };
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  const succeeded = outcomes.filter((outcome) => outcome.ok);
+  const added = outcomes.reduce((sum, outcome) => sum + outcome.added, 0);
+  const updated = outcomes.reduce((sum, outcome) => sum + outcome.updated, 0);
+  const removed = outcomes.reduce((sum, outcome) => sum + outcome.removed, 0);
+  const total = outcomes.reduce((sum, outcome) => sum + outcome.total, 0);
+  const syncedAt = Date.now();
+
+  // A single enabled provider keeps the existing `models_sync_provider_id` semantics
+  // (written by `syncProviderModels` itself). With several providers no single id is
+  // meaningful, so the stamp is refreshed and the provider attribution cleared.
+  if (providers.length > 1 && succeeded.length > 0) {
+    ctx.repo.transaction(() => {
+      ctx.repo.setSetting(SETTING_MODELS_SYNCED_AT, String(syncedAt));
+      ctx.repo.setSetting(SETTING_MODELS_SYNC_PROVIDER_ID, succeeded.length === 1 ? succeeded[0]!.providerId : '');
+    });
+  }
+
+  return {
+    added,
+    updated,
+    removed,
+    total,
+    providerId: succeeded.length === 1 ? succeeded[0]!.providerId : '',
+    syncedAt,
+    latencyMs: outcomes.reduce((max, outcome) => Math.max(max, outcome.latencyMs), 0),
+    providers: outcomes,
   };
 }

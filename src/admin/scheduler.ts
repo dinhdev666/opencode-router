@@ -1,17 +1,18 @@
 /**
  * Background maintenance for the admin layer.
  *
- * - syncs provider models on the `model_sync_interval_ms` cadence when
- *   `auto_sync_models` is enabled and an enabled provider exists;
+ * - syncs every enabled provider's models on the `model_sync_interval_ms` cadence
+ *   when `auto_sync_models` is enabled (AD-17);
  * - probes providers whose cooldown expired and clears it when they answer again
- *   (FEAT-02), so a rate-limited provider is not skipped until the next sync;
+ *   (FEAT-02), so a rate-limited provider is not skipped until the next sync. A
+ *   cursor rotates over the cooling candidates so a large tail is not starved;
  * - purges expired dashboard sessions every 10 minutes.
  *
  * All timers are `unref()`ed and every callback is wrapped so nothing throws
  * out of an interval. The returned function stops the scheduler cleanly.
  */
 import type { AppContext } from '../core/context.js';
-import { probeAndRecord, syncProviderModels } from './sync.js';
+import { probeAndRecord, syncAllEnabledProviders } from './sync.js';
 
 const MIN_SYNC_INTERVAL_MS = 30_000;
 const TICK_MS = 30_000;
@@ -22,11 +23,66 @@ const COOLDOWN_PROBES_PER_TICK = 3;
 /** A recovery probe only needs to prove the provider answers `GET /models`. */
 const COOLDOWN_PROBE_TIMEOUT_MS = 5_000;
 
+export interface SchedulerStatus {
+  running: boolean;
+  lastSyncAt: number | null;
+  lastSyncError: string | null;
+  /** Milliseconds until the next scheduled sync, or null when it is not scheduled. */
+  nextSyncInMs: number | null;
+  lastRecoveryAt: number | null;
+}
+
+/**
+ * AD-18: `/admin/api/diagnostics` reports what the scheduler last did. The state is
+ * process-wide (one scheduler per process) and reset by every `startScheduler`.
+ */
+let runtime: {
+  running: boolean;
+  startedAt: number;
+  lastSyncAt: number | null;
+  lastSyncError: string | null;
+  lastRecoveryAt: number | null;
+} = { running: false, startedAt: 0, lastSyncAt: null, lastSyncError: null, lastRecoveryAt: null };
+
+/** Test/ops helper: forget the observed scheduler state. */
+export function resetSchedulerStatus(): void {
+  runtime = { running: false, startedAt: 0, lastSyncAt: null, lastSyncError: null, lastRecoveryAt: null };
+}
+
+export function getSchedulerStatus(ctx: AppContext): SchedulerStatus {
+  const configured = ctx.repo.getInt('model_sync_interval_ms', 300_000);
+  const intervalMs = Math.max(MIN_SYNC_INTERVAL_MS, Number.isFinite(configured) ? configured : 300_000);
+  const autoSync = ctx.repo.getBool('auto_sync_models');
+  let nextSyncInMs: number | null = null;
+  if (runtime.running && autoSync) {
+    // Before the first sync the initial delay is the next attempt; afterwards the
+    // regular interval counts from the last successful/attempted sync.
+    const base = runtime.lastSyncAt ?? runtime.startedAt;
+    const nextAt = base + (runtime.lastSyncAt === null ? INITIAL_SYNC_DELAY_MS : intervalMs);
+    nextSyncInMs = Math.max(0, nextAt - Date.now());
+  }
+  return {
+    running: runtime.running,
+    lastSyncAt: runtime.lastSyncAt,
+    lastSyncError: runtime.lastSyncError,
+    nextSyncInMs,
+    lastRecoveryAt: runtime.lastRecoveryAt,
+  };
+}
+
 export function startScheduler(ctx: AppContext): () => void {
   let stopped = false;
   let syncing = false;
   let recovering = false;
   let lastSyncAt = 0;
+  /**
+   * AD-19: round-robin cursor over the cooling candidates. Providers probed in the
+   * current round are remembered by id, so the tail is reached on the next tick and
+   * no provider is probed twice while another has not been tried yet.
+   */
+  let probedThisRound = new Set<string>();
+
+  runtime = { running: true, startedAt: Date.now(), lastSyncAt: null, lastSyncError: null, lastRecoveryAt: null };
 
   const log = (level: 'info' | 'warn', message: string, extra?: Record<string, unknown>): void => {
     try {
@@ -45,23 +101,25 @@ export function startScheduler(ctx: AppContext): () => void {
       const intervalMs = Math.max(MIN_SYNC_INTERVAL_MS, Number.isFinite(configured) ? configured : 300_000);
       const now = Date.now();
       if (now - lastSyncAt < intervalMs) return;
-      const provider = ctx.repo.listProviders().find((candidate) => candidate.enabled);
-      if (!provider) return;
+      if (ctx.repo.listProviders().every((provider) => !provider.enabled)) return;
       syncing = true;
       lastSyncAt = now;
-      const result = await syncProviderModels(ctx, provider);
+      runtime.lastSyncAt = now;
+      // AD-17: sync every enabled provider, not just the first one in the list.
+      const result = await syncAllEnabledProviders(ctx);
+      runtime.lastSyncError = null;
       log('info', 'auto-synced provider models', {
-        providerId: result.providerId,
+        providers: result.providers.length,
+        failed: result.providers.filter((outcome) => !outcome.ok).length,
         added: result.added,
         updated: result.updated,
         removed: result.removed,
         total: result.total,
-        latencyMs: result.latencyMs,
       });
     } catch (error) {
-      log('warn', 'scheduled model sync failed', {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      const message = error instanceof Error ? error.message : String(error);
+      runtime.lastSyncError = message;
+      log('warn', 'scheduled model sync failed', { error: message });
     } finally {
       syncing = false;
     }
@@ -84,27 +142,46 @@ export function startScheduler(ctx: AppContext): () => void {
             provider.status === 'cooldown' &&
             provider.cooldownUntil !== null &&
             provider.cooldownUntil <= now,
-        )
-        .slice(0, COOLDOWN_PROBES_PER_TICK);
-      if (cooled.length === 0) return;
+        );
+      if (cooled.length === 0) {
+        probedThisRound.clear();
+        return;
+      }
+      // Skip candidates already probed in this round; start a new round once every
+      // current candidate has had a turn.
+      const remaining = cooled.filter((provider) => !probedThisRound.has(provider.id));
+      if (remaining.length === 0) {
+        probedThisRound.clear();
+      }
+      const batch = (remaining.length === 0 ? cooled : remaining).slice(0, COOLDOWN_PROBES_PER_TICK);
+      for (const provider of batch) probedThisRound.add(provider.id);
       recovering = true;
-      for (const provider of cooled) {
+      for (const provider of batch) {
         if (stopped) return;
-        const probe = await probeAndRecord(ctx, provider, {
-          cooldownMs: 0,
-          timeoutMs: COOLDOWN_PROBE_TIMEOUT_MS,
-          log: (detail) => log('warn', 'cooldown recovery probe failed', { providerId: provider.id, detail }),
-        });
-        if (probe.ok) {
-          ctx.repo.updateProvider(provider.id, { cooldownUntil: null, status: 'ok' });
-          ctx.events.emitProvider({
-            providerId: provider.id,
-            state: 'ok',
-            status: probe.status,
-            message: null,
-            ts: Date.now(),
+        try {
+          const probe = await probeAndRecord(ctx, provider, {
+            cooldownMs: 0,
+            timeoutMs: COOLDOWN_PROBE_TIMEOUT_MS,
+            log: (detail) => log('warn', 'cooldown recovery probe failed', { providerId: provider.id, detail }),
           });
-          log('info', 'provider recovered from cooldown', { providerId: provider.id, latencyMs: probe.latencyMs });
+          if (probe.ok) {
+            ctx.repo.updateProvider(provider.id, { cooldownUntil: null, status: 'ok' });
+            ctx.events.emitProvider({
+              providerId: provider.id,
+              state: 'ok',
+              status: probe.status,
+              message: null,
+              ts: Date.now(),
+            });
+            runtime.lastRecoveryAt = Date.now();
+            log('info', 'provider recovered from cooldown', { providerId: provider.id, latencyMs: probe.latencyMs });
+          }
+        } catch (error) {
+          // One unroutable row (SSRF guard, driver error) must not abort the sweep.
+          log('warn', 'cooldown recovery probe failed', {
+            providerId: provider.id,
+            detail: error instanceof Error ? error.message : String(error),
+          });
         }
       }
     } catch (error) {
@@ -143,6 +220,7 @@ export function startScheduler(ctx: AppContext): () => void {
   return () => {
     if (stopped) return;
     stopped = true;
+    runtime.running = false;
     clearInterval(syncTimer);
     clearInterval(purgeTimer);
     clearTimeout(initialTimer);

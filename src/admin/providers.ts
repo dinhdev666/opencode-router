@@ -10,6 +10,7 @@ import {
   asBool,
   asInt,
   asString,
+  assertApiKey,
   assertNoControlChars,
   assertPublicProviderUrl,
   audit,
@@ -19,7 +20,14 @@ import {
   maskApiKey,
   requireString,
 } from './util.js';
-import { probeAndRecord, probeProvider, recordProbeSuccess, syncFailureMessage, syncProviderModels } from './sync.js';
+import {
+  SETTING_MODELS_SYNC_PROVIDER_ID,
+  probeAndRecord,
+  probeProvider,
+  recordProbeSuccess,
+  syncFailureMessage,
+  syncProviderModels,
+} from './sync.js';
 
 export interface ProviderView {
   id: string;
@@ -107,6 +115,9 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     assertPublicProviderUrl(baseUrl, ctx.config.providerAllowPrivateHosts);
     const apiKey = asString(body.apiKey);
     if (!apiKey) fail(400, 'invalid_request', 'apiKey is required');
+    // AD-13: reject control/non-ASCII/over-long keys before they reach `fetch`, whose
+    // thrown message would otherwise echo the raw key.
+    assertApiKey(apiKey);
     const enabled = body.enabled === undefined ? true : asBool(body.enabled);
     if (enabled === null) fail(400, 'invalid_request', 'enabled must be true or false');
     const priority = body.priority === undefined ? 100 : priorityFrom(body.priority);
@@ -140,6 +151,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     if (body.apiKey !== undefined) {
       const apiKey = asString(body.apiKey);
       if (!apiKey) fail(400, 'invalid_request', 'apiKey must be a non-empty string');
+      assertApiKey(apiKey);
       patch.apiKey = apiKey;
       changed.push('apiKey');
     }
@@ -170,7 +182,17 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     const id = (request.params as { id: string }).id;
     const current = loadProvider(ctx, id);
     // AD-02: the provider's synced models go with it (no FK constraints exist).
-    const { modelsRemoved } = ctx.repo.deleteProviderWithModels(id);
+    // AD-20: `models_sync_provider_id` must not keep pointing at the deleted provider;
+    // clearing it happens in the same transaction as the delete.
+    const { modelsRemoved } = ctx.repo.transaction(() => {
+      const removed = ctx.repo.deleteProviderWithModels(id);
+      if (ctx.repo.getSetting(SETTING_MODELS_SYNC_PROVIDER_ID) === id) {
+        // The settings table has no delete helper; the empty value reads as `null` in
+        // every admin view (`GET /admin/api/models`, `/settings`, `/bootstrap`).
+        ctx.repo.setSetting(SETTING_MODELS_SYNC_PROVIDER_ID, '');
+      }
+      return removed;
+    });
     audit(ctx, 'provider.delete', id, `${current.name} modelsRemoved=${modelsRemoved}`, request);
     return { ok: true, modelsRemoved };
   });
@@ -182,6 +204,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     const baseUrl = httpBaseUrl(body.baseUrl);
     assertPublicProviderUrl(baseUrl, ctx.config.providerAllowPrivateHosts);
     let apiKey = asString(body.apiKey);
+    if (apiKey) assertApiKey(apiKey);
     if (!apiKey) {
       const id = asString(body.id);
       if (!id) fail(400, 'invalid_request', 'apiKey is required');
@@ -254,19 +277,25 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
       );
       throw new HttpError(502, 'sync_failed', syncFailureMessage(provider.name));
     }
-    ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
-    ctx.events.emitProvider({
-      providerId: provider.id,
-      state: 'ok',
-      status: 200,
-      message: null,
-      ts: Date.now(),
-    });
+    // AD-16: an unrecognized upstream catalog is a warning, not a success — never
+    // record it as a healthy provider round-trip.
+    if (result.warning === undefined) {
+      ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
+      ctx.events.emitProvider({
+        providerId: provider.id,
+        state: 'ok',
+        status: 200,
+        message: null,
+        ts: Date.now(),
+      });
+    }
     audit(
       ctx,
       'provider.sync',
       provider.id,
-      `added=${result.added} updated=${result.updated} removed=${result.removed} total=${result.total}`,
+      result.warning !== undefined
+        ? `warning=${result.warning}`
+        : `added=${result.added} updated=${result.updated} removed=${result.removed} total=${result.total}`,
       request,
     );
     return result;

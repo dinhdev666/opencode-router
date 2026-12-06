@@ -10,13 +10,14 @@ import type { SessionRow } from '../types.js';
 import { formatSseJson } from '../util/sse.js';
 import {
   ADMIN_VERSION,
-  asInt,
   buildHealth,
+  queryInt,
   queryOf,
   sanitizeSettings,
   settingTimestamp,
   activeKeyCount,
 } from './util.js';
+import { buildDiagnostics } from './diagnostics.js';
 import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from './sync.js';
 
 interface WindowConfig {
@@ -88,11 +89,11 @@ export function eventStreamAuthorized(ctx: AppContext, session: SessionRow | nul
 /** Per-client cap on frames buffered while `drain` is pending. */
 const EVENTS_QUEUE_LIMIT = 256;
 
-function cachedOverview(ctx: AppContext, key: string, config: WindowConfig): StatsOverview {
+function cachedOverview(ctx: AppContext, key: string, config: WindowConfig, activeRequests: number): StatsOverview {
   const now = Date.now();
   const cached = statsCache.get(key);
   if (cached && now - cached.at < STATS_CACHE_TTL_MS) return cached.overview;
-  const overview = ctx.repo.statsOverview(config.windowMs, config.bucketMs, getActiveRequests());
+  const overview = ctx.repo.statsOverview(config.windowMs, config.bucketMs, activeRequests);
   statsCache.set(key, { at: now, overview });
   return overview;
 }
@@ -137,22 +138,30 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
       modelCount: models.length,
       keyCount: keys.length,
       syncedAt: settingTimestamp(ctx, SETTING_MODELS_SYNCED_AT),
-      syncProviderId: ctx.repo.getSetting(SETTING_MODELS_SYNC_PROVIDER_ID),
+      syncProviderId: ctx.repo.getSetting(SETTING_MODELS_SYNC_PROVIDER_ID) || null,
       activeRequests: getActiveRequests(),
       settings: sanitizeSettings(ctx.repo.allSettings()).settings,
     };
   });
 
+  // AD-18: single self-check endpoint for operators; session-protected, `limit`-free.
+  scope.get('/diagnostics', async () => buildDiagnostics(ctx));
+
   scope.get('/stats', async (request) => {
     const { key, config } = windowFrom(request);
-    const overview = cachedOverview(ctx, key, config);
+    // AD-14: one snapshot of the live counter feeds both the body and `health`, so a
+    // cached aggregate can never disagree with the live field inside one response.
+    const activeRequests = getActiveRequests();
+    const overview = cachedOverview(ctx, key, config, activeRequests);
     // `overview` already carries requestsLast60s/errorsLast60s from statsOverview.
-    return { ...overview, health: buildHealth(ctx), window: key };
+    return { ...overview, activeRequests, health: buildHealth(ctx, activeRequests), window: key };
   });
 
   scope.get('/activity', async (request) => {
-    const requested = asInt(queryOf(request).limit) ?? 20;
-    const limit = Math.min(Math.max(requested, 1), 100);
+    // AD-22: reject junk/out-of-range limits like `/logs` does (documented 1..500)
+    // instead of silently clamping them.
+    const query = queryOf(request);
+    const limit = query.limit === undefined ? 20 : queryInt(query.limit, 'limit', 1, 500);
     const now = Date.now();
 
     const logItems = ctx.repo.listLogs({ limit }).rows.map((row) => ({

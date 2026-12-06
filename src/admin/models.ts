@@ -21,6 +21,7 @@ import {
 import {
   SETTING_MODELS_SYNC_PROVIDER_ID,
   SETTING_MODELS_SYNCED_AT,
+  syncAllEnabledProviders,
   syncFailureMessage,
   syncProviderModels,
 } from './sync.js';
@@ -38,7 +39,9 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
   scope.get('/models', async () => ({
     models: ctx.repo.listModels(),
     syncedAt: settingTimestamp(ctx, SETTING_MODELS_SYNCED_AT),
-    syncProviderId: ctx.repo.getSetting(SETTING_MODELS_SYNC_PROVIDER_ID),
+    // AD-20: an empty value means "no syncing provider" (a deleted provider is
+    // cleared to ''), which the dashboard must render as null.
+    syncProviderId: ctx.repo.getSetting(SETTING_MODELS_SYNC_PROVIDER_ID) || null,
     providers: ctx.repo.listProviders().map((provider) => ({ id: provider.id, name: provider.name })),
   }));
 
@@ -140,13 +143,23 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
   scope.post('/models/sync', async (request) => {
     const body = jsonBody(request);
     const requestedId = asString(body.providerId);
-    const provider = requestedId
-      ? ctx.repo.getProvider(requestedId)
-      : ctx.repo.listProviders().find((candidate) => candidate.enabled);
-    if (!provider) {
-      if (requestedId) throw new HttpError(404, 'provider_not_found', `Provider "${requestedId}" not found`);
-      fail(400, 'no_provider', 'No provider configured. Add one in the Providers tab first.');
+    if (requestedId === null) {
+      // AD-17: a bare "sync" refreshes every enabled provider, not just the first.
+      if (ctx.repo.listProviders().every((candidate) => !candidate.enabled)) {
+        fail(400, 'no_provider', 'No provider configured. Add one in the Providers tab first.');
+      }
+      const all = await syncAllEnabledProviders(ctx);
+      audit(
+        ctx,
+        'model.sync',
+        null,
+        `providers=${all.providers.length} failed=${all.providers.filter((outcome) => !outcome.ok).length} added=${all.added} updated=${all.updated} removed=${all.removed} total=${all.total}`,
+        request,
+      );
+      return all;
     }
+    const provider = ctx.repo.getProvider(requestedId);
+    if (!provider) throw new HttpError(404, 'provider_not_found', `Provider "${requestedId}" not found`);
     let result;
     try {
       result = await syncProviderModels(ctx, provider);
@@ -160,19 +173,24 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
       );
       throw new HttpError(502, 'sync_failed', syncFailureMessage(provider.name));
     }
-    ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
-    ctx.events.emitProvider({
-      providerId: provider.id,
-      state: 'ok',
-      status: 200,
-      message: null,
-      ts: Date.now(),
-    });
+    // AD-16: an unrecognized upstream catalog is a warning, not a healthy round-trip.
+    if (result.warning === undefined) {
+      ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
+      ctx.events.emitProvider({
+        providerId: provider.id,
+        state: 'ok',
+        status: 200,
+        message: null,
+        ts: Date.now(),
+      });
+    }
     audit(
       ctx,
       'model.sync',
       provider.id,
-      `added=${result.added} updated=${result.updated} removed=${result.removed} total=${result.total}`,
+      result.warning !== undefined
+        ? `warning=${result.warning}`
+        : `added=${result.added} updated=${result.updated} removed=${result.removed} total=${result.total}`,
       request,
     );
     return result;
