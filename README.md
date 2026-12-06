@@ -201,3 +201,4 @@ Agents and automated contributors should read [AGENTS.md](AGENTS.md) first.
 - Gateway keys are stored as SHA-256 hashes; the plaintext is shown exactly once at creation.
 - Provider API keys are never returned through the dashboard API (masked only).
 - Bind to `127.0.0.1` (or place behind a reverse proxy with TLS) when exposing the dashboard.
+
