@@ -6,9 +6,10 @@ import { join } from 'node:path';
 /**
  * Live smoke test against a real provider endpoint (default: the reference provider).
  *
- * Unlike scripts/e2e.ts (deterministic mocks) this hits the network. When the provider
- * answers with a rate-limit/quota error every probe is reported as SKIP instead of FAIL,
- * so the command stays useful after a free-tier quota is exhausted.
+ * Unlike scripts/e2e.ts (deterministic mocks) this hits the network. When the upstream
+ * answers `429` (rate limit/quota) the affected probe is reported as SKIP instead of
+ * FAIL, so the command stays useful after a free-tier quota is exhausted. The decision
+ * comes from the upstream status alone — never from the wording of an error message.
  *
  * Usage: pnpm test:live
  * Env: LIVE_PORT (20194), LIVE_UPSTREAM, LIVE_KEY, LIVE_MODEL, LIVE_VISION_MODEL
@@ -25,7 +26,12 @@ type Outcome = 'PASS' | 'FAIL' | 'SKIP';
 const outcomes: Array<{ name: string; outcome: Outcome; detail: string }> = [];
 let cookie = '';
 let gatewayKey = '';
-let quotaBlocked = false;
+
+/**
+ * Raised when the upstream itself reports a rate limit/quota (`429`). SKIP is derived
+ * from that status, never from the wording of an error message.
+ */
+class UpstreamQuotaError extends Error {}
 
 function report(name: string, outcome: Outcome, detail: string): void {
   outcomes.push({ name, outcome, detail });
@@ -41,11 +47,11 @@ async function check(name: string, fn: () => Promise<string | void>): Promise<vo
     const detail = await fn();
     report(name, 'PASS', detail ?? '');
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (quotaBlocked || /free-limit|rate limit|429|quota/i.test(message)) {
-      report(name, 'SKIP', `upstream quota/rate limit: ${message.slice(0, 200)}`);
+    if (error instanceof UpstreamQuotaError) {
+      report(name, 'SKIP', `upstream quota/rate limit: ${error.message.slice(0, 200)}`);
       return;
     }
+    const message = error instanceof Error ? error.message : String(error);
     report(name, 'FAIL', message.slice(0, 300));
   }
 }
@@ -77,7 +83,12 @@ async function admin(path: string, options: { method?: string; body?: unknown; a
 async function adminJson<T>(path: string, options: { method?: string; body?: unknown } = {}): Promise<T> {
   const response = await admin(path, options);
   const text = await response.text();
-  if (!response.ok) throw new Error(`${path} → ${response.status}: ${text.slice(0, 300)}`);
+  if (!response.ok) {
+    const detail = `${path} → ${response.status}: ${text.slice(0, 300)}`;
+    // Status-driven SKIP: a quota-limited upstream surfaces as 429 through the admin API.
+    if (response.status === 429) throw new UpstreamQuotaError(detail);
+    throw new Error(detail);
+  }
   return text ? (JSON.parse(text) as T) : ({} as T);
 }
 
@@ -121,7 +132,12 @@ async function main(): Promise<void> {
 
     const providerTest = await admin('/providers/test', { body: { baseUrl: UPSTREAM, apiKey: UPSTREAM_KEY } });
     const probe = (await providerTest.json()) as { ok: boolean; models: number; error: string | null; status: number };
-    report('provider reachable', probe.ok ? 'PASS' : 'SKIP', probe.ok ? `${probe.models} models` : `status=${probe.status} ${probe.error}`);
+    // SKIP only for a real rate limit (429); an unreachable/erroring provider is a FAIL.
+    report(
+      'provider reachable',
+      probe.ok ? 'PASS' : probe.status === 429 ? 'SKIP' : 'FAIL',
+      probe.ok ? `${probe.models} models` : `status=${probe.status} ${probe.error}`,
+    );
 
     await adminJson('/providers', {
       body: { id: 'live', name: 'Live Provider', baseUrl: UPSTREAM, apiKey: UPSTREAM_KEY, priority: 1 },
@@ -135,7 +151,12 @@ async function main(): Promise<void> {
       });
     } else {
       await adminJson('/models', { body: { id: MODEL, name: MODEL } });
-      report('sync models', 'SKIP', 'provider unreachable, added manual model row instead');
+      // Same status-driven decision as the probe itself.
+      report(
+        'sync models',
+        probe.status === 429 ? 'SKIP' : 'FAIL',
+        `provider not reachable (status=${probe.status}); added a manual model row instead`,
+      );
     }
 
     const key = await adminJson<{ plaintext: string }>('/keys', { body: { name: 'live' } });
@@ -146,10 +167,7 @@ async function main(): Promise<void> {
         body: { model: MODEL, messages: [{ role: 'user', content: 'Reply with the single word: router' }], max_tokens: 32 },
       });
       const text = await response.text();
-      if (response.status === 429) {
-        quotaBlocked = true;
-        throw new Error(text.slice(0, 200));
-      }
+      if (response.status === 429) throw new UpstreamQuotaError(`upstream status 429: ${text.slice(0, 200)}`);
       assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
       const body = JSON.parse(text) as { choices?: Array<{ message?: { content?: string } }>; usage?: { total_tokens?: number } };
       return `provider=${response.headers.get('x-opencode-router-provider')} tokens=${body.usage?.total_tokens} text="${(body.choices?.[0]?.message?.content ?? '').slice(0, 24)}"`;
@@ -160,10 +178,7 @@ async function main(): Promise<void> {
         body: { model: MODEL, stream: true, max_tokens: 32, messages: [{ role: 'user', content: 'Count 1 to 3.' }] },
       });
       const text = await response.text();
-      if (response.status === 429) {
-        quotaBlocked = true;
-        throw new Error(text.slice(0, 200));
-      }
+      if (response.status === 429) throw new UpstreamQuotaError(`upstream status 429: ${text.slice(0, 200)}`);
       assert(response.ok, `status ${response.status}`);
       assert(text.includes('chat.completion.chunk'), 'no SSE chunks');
       return `${text.split('\n\n').length} frames`;
@@ -172,10 +187,7 @@ async function main(): Promise<void> {
     await check('responses API', async () => {
       const response = await gateway('/v1/responses', { body: { model: MODEL, input: 'Reply with the single word: responses' } });
       const text = await response.text();
-      if (response.status === 429) {
-        quotaBlocked = true;
-        throw new Error(text.slice(0, 200));
-      }
+      if (response.status === 429) throw new UpstreamQuotaError(`upstream status 429: ${text.slice(0, 200)}`);
       assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
       const body = JSON.parse(text) as { object?: string; output_text?: string };
       return `${body.object} "${(body.output_text ?? '').slice(0, 24)}"`;
@@ -186,10 +198,7 @@ async function main(): Promise<void> {
         body: { model: MODEL, max_tokens: 32, messages: [{ role: 'user', content: 'Reply with the single word: messages' }] },
       });
       const text = await response.text();
-      if (response.status === 429) {
-        quotaBlocked = true;
-        throw new Error(text.slice(0, 200));
-      }
+      if (response.status === 429) throw new UpstreamQuotaError(`upstream status 429: ${text.slice(0, 200)}`);
       assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
       const body = JSON.parse(text) as { type?: string; content?: Array<{ text?: string }> };
       return `${body.type ?? 'unknown'} "${(body.content?.[0]?.text ?? '').slice(0, 24)}"`;
@@ -214,10 +223,7 @@ async function main(): Promise<void> {
         },
       });
       const text = await response.text();
-      if (response.status === 429) {
-        quotaBlocked = true;
-        throw new Error(text.slice(0, 200));
-      }
+      if (response.status === 429) throw new UpstreamQuotaError(`upstream status 429: ${text.slice(0, 200)}`);
       assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
       const body = JSON.parse(text) as { choices?: Array<{ message?: { tool_calls?: Array<{ function: { name: string } }> } }> };
       const call = body.choices?.[0]?.message?.tool_calls?.[0];
@@ -244,10 +250,7 @@ async function main(): Promise<void> {
         },
       });
       const text = await response.text();
-      if (response.status === 429) {
-        quotaBlocked = true;
-        throw new Error(text.slice(0, 200));
-      }
+      if (response.status === 429) throw new UpstreamQuotaError(`upstream status 429: ${text.slice(0, 200)}`);
       assert(response.ok, `status ${response.status}: ${text.slice(0, 200)}`);
       const body = JSON.parse(text) as { choices?: Array<{ message?: { content?: string } }> };
       return `"${(body.choices?.[0]?.message?.content ?? '').slice(0, 24)}"`;

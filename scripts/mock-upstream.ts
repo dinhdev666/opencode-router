@@ -55,6 +55,10 @@ interface Control {
   frameDelayMs: number;
   /** Prefix the chat stream with raw bytes: a UTF-8 BOM + a comment line holding a lone 0x80. */
   fidelityFrames: boolean;
+  /** Suppress the chat-stream usage frame even when the client asked for usage. */
+  omitUsage: boolean;
+  /** Inject a top-level `x_opencode` key into the first chat SSE data frame. */
+  chatStreamXOpencode: boolean;
   served: number;
   total: number;
 }
@@ -66,6 +70,8 @@ const control: Control = {
   retryAfterSeconds: null,
   frameDelayMs: 0,
   fidelityFrames: false,
+  omitUsage: false,
+  chatStreamXOpencode: false,
   served: 0,
   total: 0,
 };
@@ -92,6 +98,12 @@ function sseStart(res: ServerResponse): void {
     'cache-control': 'no-cache',
     connection: 'keep-alive',
   });
+}
+
+/** True when the (already normalized) request asked the provider for stream usage. */
+function includeUsageRequested(body: Record<string, unknown>): boolean {
+  const options = body.stream_options as { include_usage?: boolean } | undefined;
+  return options?.include_usage === true;
 }
 
 function sse(res: ServerResponse, event: string | null, data: unknown): void {
@@ -226,6 +238,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
   if (!(await gate(res))) return;
   const model = String(body.model ?? 'mock-model');
   const stream = body.stream === true;
+  const includeUsage = includeUsageRequested(body);
   const reasoning = reasoningRequested(body, 'chat');
   const useTool = wantsTool(body);
 
@@ -256,14 +269,18 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
         model,
         choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
       });
-      sse(res, null, {
-        id: 'chatcmpl-mock',
-        object: 'chat.completion.chunk',
-        created: Date.now(),
-        model,
-        choices: [],
-        usage: { prompt_tokens: 9, completion_tokens: 8, total_tokens: 17 },
-      });
+      // Real providers only report usage when the client asked for it; the e2e suite
+      // asserts the gateway's include_usage injection through this branch.
+      if (includeUsage && !control.omitUsage) {
+        sse(res, null, {
+          id: 'chatcmpl-mock',
+          object: 'chat.completion.chunk',
+          created: Date.now(),
+          model,
+          choices: [],
+          usage: { prompt_tokens: 9, completion_tokens: 8, total_tokens: 17 },
+        });
+      }
       sse(res, null, '[DONE]');
       res.end();
       return;
@@ -291,13 +308,16 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
       res.write(Buffer.from([0xef, 0xbb, 0xbf]));
       res.write(Buffer.from([0x3a, 0x20, 0x80, 0x0a, 0x0a]));
     }
-    sse(res, null, {
+    const firstChunk: Record<string, unknown> = {
       id: 'chatcmpl-mock',
       object: 'chat.completion.chunk',
       created: Date.now(),
       model,
       choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
-    });
+    };
+    // e2e: provider-internal metadata injected into a live SSE frame must be stripped.
+    if (control.chatStreamXOpencode) firstChunk.x_opencode = { session_id: 'ses_mock_stream_should_be_stripped' };
+    sse(res, null, firstChunk);
     if (reasoning) {
       if (control.frameDelayMs > 0) await sleep(control.frameDelayMs);
       sse(res, null, {
@@ -325,20 +345,22 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
       model,
       choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
     });
-    sse(res, null, {
-      id: 'chatcmpl-mock',
-      object: 'chat.completion.chunk',
-      created: Date.now(),
-      model,
-      choices: [],
-      usage: {
-        prompt_tokens: usage.promptTokens,
-        completion_tokens: usage.completionTokens,
-        total_tokens: usage.totalTokens,
-        completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
-        prompt_tokens_details: { cached_tokens: 3 },
-      },
-    });
+    if (includeUsage && !control.omitUsage) {
+      sse(res, null, {
+        id: 'chatcmpl-mock',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model,
+        choices: [],
+        usage: {
+          prompt_tokens: usage.promptTokens,
+          completion_tokens: usage.completionTokens,
+          total_tokens: usage.totalTokens,
+          completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
+          prompt_tokens_details: { cached_tokens: 3 },
+        },
+      });
+    }
     sse(res, null, '[DONE]');
     res.end();
     return;
@@ -547,6 +569,9 @@ async function handleMessages(req: IncomingMessage, res: ServerResponse): Promis
 /* ----------------------------------------------------------------- routing */
 
 const server = createServer(async (req, res) => {
+  // The e2e suite aborts requests (client abort, upstream timeout); writing to a dead
+  // socket must not crash the deterministic upstream.
+  res.on('error', () => undefined);
   try {
     const url = new URL(req.url ?? '/', `http://127.0.0.1:${PORT}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
@@ -566,6 +591,8 @@ const server = createServer(async (req, res) => {
         control.retryAfterSeconds = null;
         control.frameDelayMs = 0;
         control.fidelityFrames = false;
+        control.omitUsage = false;
+        control.chatStreamXOpencode = false;
       }
       if (body.failAfter !== undefined) control.failAfter = body.failAfter;
       if (body.alwaysStatus !== undefined) control.alwaysStatus = body.alwaysStatus;
@@ -573,6 +600,8 @@ const server = createServer(async (req, res) => {
       if (body.retryAfterSeconds !== undefined) control.retryAfterSeconds = body.retryAfterSeconds;
       if (body.frameDelayMs !== undefined) control.frameDelayMs = body.frameDelayMs;
       if (body.fidelityFrames !== undefined) control.fidelityFrames = body.fidelityFrames;
+      if (body.omitUsage !== undefined) control.omitUsage = body.omitUsage;
+      if (body.chatStreamXOpencode !== undefined) control.chatStreamXOpencode = body.chatStreamXOpencode;
       json(res, 200, { ...control, authFailures: authFailures.slice(-5) });
       return;
     }
