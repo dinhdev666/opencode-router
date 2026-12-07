@@ -193,6 +193,24 @@ describe('normalizeBody', () => {
     expect(untouched.changed).toBe(false);
   });
 
+  it('G18: drops stream and does not inject usage for /v1/responses/input_tokens', () => {
+    const out = normalizeBody(
+      'responses',
+      { model: 'm', input: 'hello', stream: true },
+      null,
+      { countTokens: true },
+    );
+    expect('stream' in out.body).toBe(false);
+    expect(out.changed).toBe(true);
+    expect(out.usageInjected).toBe(false);
+    expect('stream_options' in out.body).toBe(false);
+
+    // Without a client `stream` field the raw bytes still take the fast path.
+    const untouched = normalizeBody('responses', { model: 'm', input: 'hello' }, null, { countTokens: true });
+    expect(untouched.changed).toBe(false);
+    expect(untouched.usageInjected).toBe(false);
+  });
+
   it('returns a copy rather than mutating the caller body', () => {
     const body: Json = { model: 'm', stream: true };
     const out = normalizeBody('chat', body, null);

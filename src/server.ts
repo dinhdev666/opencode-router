@@ -145,7 +145,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       .status(200)
       .type('text/html; charset=utf-8')
       .send(
-        `<!doctype html><html><head><meta charset="utf-8"><title>OpenCode Router</title></head><body style="font-family:system-ui;background:#0a0a0a;color:#eee;padding:40px"><h1>OpenCode Router</h1><p>The dashboard has not been built yet. Run <code>pnpm build:web</code> to generate <code>web/dist</code>.</p><p>API endpoints: <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code></p></body></html>`,
+        `<!doctype html><html><head><meta charset="utf-8"><title>OpenCode Router</title></head><body style="font-family:system-ui;background:#0a0a0a;color:#eee;padding:40px"><h1>OpenCode Router</h1><p>The dashboard has not been built yet. Run <code>pnpm build:web</code> to generate <code>web/dist</code>.</p><p>API endpoints: <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/responses/input_tokens</code>, <code>/v1/messages</code>, <code>/v1/messages/count_tokens</code>, <code>/v1/models</code></p></body></html>`,
       );
   };
 

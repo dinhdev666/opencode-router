@@ -74,8 +74,10 @@ export function mergeUsage(base: Usage, patch: Partial<Usage>): Usage {
 /**
  * Extracts usage from any surface payload: the top-level `usage` (chat chunks,
  * Anthropic `message_delta`), `message.usage` (Anthropic `message_start`) and
- * `response.usage` (Responses `response.completed`) are all considered, the
- * top-level one winning.
+ * `response.usage` (every Responses terminal event — `response.completed`,
+ * `response.incomplete` and `response.failed` when it carries usage) are all
+ * considered, the top-level one winning. The event type is deliberately not
+ * inspected, so a new terminal event cannot silently drop its usage.
  */
 export function extractUsageFromJson(payload: unknown): Partial<Usage> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {};

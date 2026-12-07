@@ -1,0 +1,73 @@
+# Docker build context for OpenCode Router.
+#
+# Rule of thumb: never copy a generated or host-specific file into an image — the builder
+# installs dependencies from the lockfile and produces dist/ + web/dist/ itself. A `.env`
+# must not be baked in either: operators pass configuration through `docker run -e` or
+# compose (`docker compose config` renders it), so a stale local copy can never leak keys.
+
+# Dependencies and lockfile state (regenerated inside the image from pnpm-lock.yaml)
+node_modules
+.pnpm-store
+.pnpm-debug.log*
+
+# Build output (the builder stage regenerates both)
+dist
+web/dist
+*.tsbuildinfo
+
+# Runtime state: SQLite database, WAL files and the generated signing secret.
+# These live in the /data volume, never in the context.
+data
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+.secret
+
+# Secrets and environment files: baked-in configuration would survive in image layers.
+.env
+.env.*
+!.env.example
+
+# Logs, coverage and local tooling artifacts
+*.log
+logs
+coverage
+.vitest
+.nyc_output
+test-results
+playwright-report
+tmp
+.tmp
+*.local
+
+# VCS, CI and editor noise (CI must not ship into the image)
+.git
+.gitattributes
+.gitignore
+.github
+.vscode
+.idea
+*.iml
+*.swp
+*.swo
+*~
+
+# OS noise
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+desktop.ini
+
+# Documentation and repository meta: not needed to build or run the image. `docs/` is
+# excluded with it — nothing under `docs/` (including docs/screenshots) is read at runtime,
+# and the Dockerfile copies only the paths the build actually needs anyway.
+*.md
+docs
+LICENSE
+AGENTS.md
+CONTRIBUTING.md
+SECURITY.md

@@ -167,6 +167,7 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI Chat Completions, stream + non-stream, tools, vision, `reasoning_effort` |
 | `POST /v1/responses` | OpenAI Responses API, stream + non-stream |
+| `POST /v1/responses/input_tokens` | pass-through token counter for the Responses surface |
 | `POST /v1/messages` | Anthropic Messages, stream + non-stream |
 | `POST /v1/messages/count_tokens` | pass-through |
 | `GET /v1/models` | OpenAI list built from enabled DB models (see §2.4); the Anthropic list shape when the request carries `anthropic-version` |
@@ -202,9 +203,12 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    header is written), and a buffered request whose upstream answered `text/event-stream` is a **retryable**
    `502 upstream_unexpected_stream`. Both fail over to the next provider instead of handing the client a body
    its SDK cannot parse.
-   For `/v1/messages/count_tokens` a client-supplied `stream` field is removed from the forwarded body (the
-   body is marked normalized, so raw bytes are not used) and the counted `input_tokens` is never recorded as
-   generation usage on the log row (token fields stay `0`) even though the row still exists.
+   For the token-counting pass-throughs (`POST /v1/messages/count_tokens`,
+   `POST /v1/responses/input_tokens`) a client-supplied `stream` field is removed from the forwarded body
+   (the body is marked normalized, so raw bytes are not used) and the counted tokens are never recorded as
+   generation usage on the log row (token fields stay `0`) even though the row still exists; the count is
+   passed through in the caller's surface shape (`{"input_tokens":…}` and
+   `{"object":"response.input_tokens","input_tokens":…}` respectively).
 7. Never follow upstream redirects (`redirect: 'manual'`): any `3xx` is a fatal upstream error
    (`502 upstream_redirect`, single attempt, provider cooled down, the provider key is never replayed).
 8. Retry with the next provider when the attempt fails with a retryable status (`isRetryableStatus`: `408`,
@@ -357,7 +361,10 @@ While forwarding, feed bytes through `SseParser` to extract usage:
 - chat: last chunk `usage` (also add `stream_options.include_usage = true` only when the client did not set
   `stream_options`/`include_usage` at all; an explicit `false` is forwarded unchanged and its usage stays `0`
   on the log row. The gateway never fabricates a usage frame the upstream did not send)
-- responses: `response.completed` → `response.usage`
+- responses: any terminal event that carries usage — `response.completed` (normal), `response.incomplete`
+  (e.g. `max_output_tokens`) and `response.failed` — read from `response.usage`
+  (`input_tokens`/`input_tokens_details.cached_tokens`, `output_tokens`/`output_tokens_details.reasoning_tokens`,
+  `total_tokens`); an event without usage (or with `usage: null`) never clears a value already extracted
 - messages: `message_delta` → `usage` (`input_tokens`/`output_tokens`, `cache_read_input_tokens`)
 Record `ttfb_ms` (time to first byte) on the log row. Handle client aborts without crashing
 (destroy the upstream body, log with `ok=false`, code `client_aborted`, status `499`). An idle gap or the
@@ -390,6 +397,23 @@ one-entry timeline on read. Only failed attempts and failover attempts own a tim
 `log_retention_days` defaults to `3`, and `src/core/retention.ts` sweeps retention once at boot and then
 every local midnight, so a long-running server never keeps history past the configured window (a database
 still holding the legacy `30` default is migrated once at boot, see §2 "Legacy defaults").
+
+### 2.7 Usage accounting (token fields)
+
+`request_logs` stores five independent token columns; none of them is derived from another at read time:
+
+| Column | OpenAI chat / Responses | Anthropic messages |
+| --- | --- | --- |
+| `input_tokens` | `prompt_tokens` / `input_tokens` (cached prompt tokens are a **subset**, never added) | `input_tokens` (excludes both cache reads and cache writes, per Anthropic) |
+| `output_tokens` | `completion_tokens` / `output_tokens` (reasoning tokens are a subset) | `output_tokens` |
+| `reasoning_tokens` | `*_tokens_details.reasoning_tokens` (fallback: top-level `reasoning_tokens`) | absent |
+| `cached_tokens` | `prompt_tokens_details.cached_tokens` / `input_tokens_details.cached_tokens` (cache **reads** only) | `cache_read_input_tokens + cache_creation_input_tokens`: the row has one cache column, so hits and writes are summed and the operator should read it as "cache activity" |
+| `total_tokens` | upstream `total_tokens` when present, else `input_tokens + output_tokens` | derived `input_tokens + output_tokens` (Anthropic sends no total), so cache tokens are **not** included and `messages` totals are conservative |
+
+Cached/reasoning tokens are never added to `input_tokens`/`total_tokens`, so the dashboard's token KPIs cannot
+double count a cache hit; the Logs page shows the cached number as its own field. A token-counting route
+(`/v1/messages/count_tokens`, `/v1/responses/input_tokens`) never writes generation usage: its log row keeps
+all token columns at `0` and still counts as exactly one request.
 
 ## 3. Admin API (`src/admin/**`, prefix `/admin/api`)
 
@@ -788,3 +812,27 @@ and is unaffected.
   class is invisible on Linux. The e2e output is uploaded as a `verify.log` artifact on every run.
 - `pnpm test:live` applies `LIVE_REQUEST_TIMEOUT_MS` (default `60000`) to every request, so a wedged real
   provider cannot hang the smoke check.
+- CI also runs a non-required `Docker image` job: it builds the shipped `Dockerfile` and boots a container
+  against a throw-away volume, asserting `/health` returns `"status":"ok"` and `/dashboard` answers `302` to
+  `/login`, then removes the container, volume and image.
+
+## 6. Container image (`Dockerfile`, `docker-compose.yml`)
+
+- Multi-stage build on `node:22-bookworm-slim` (`builder` installs with `pnpm install --frozen-lockfile` using
+  the pinned `packageManager` version through corepack and runs `pnpm build`; `prod-deps` installs only
+  production dependencies with `--ignore-scripts`; `runtime` copies `dist/`, `web/dist/`, `package.json` and the
+  production `node_modules`).
+- Runtime defaults: `NODE_ENV=production`, `HOST=0.0.0.0`, `PORT=20125`, `DATA_DIR=/data`,
+  `WEB_DIST_DIR=/app/web/dist`; `EXPOSE 20125`; `VOLUME /data`; `CMD ["node","dist/src/index.js"]`.
+- The container runs as uid/gid `1000` (the base image's `node` user) and `/data` is chowned to that user
+  **before** the `VOLUME` declaration, so a fresh named volume is writable without a manual `chown`; the SQLite
+  database and the persisted signing secret live under `DATA_DIR`.
+- `HEALTHCHECK` runs `node -e fetch('http://127.0.0.1:' + PORT + '/health')` every 30 s (5 s timeout, 20 s
+  start period, 3 retries) and requires HTTP 200 with `"status":"ok"`.
+- `docker-compose.yml` defines one service (`router`) with host mapping `20125:20125`, the named volume
+  `router-data` mounted at `/data`, `restart: unless-stopped`, the same healthcheck, and documented optional
+  environment variables (`DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY`, `PUBLIC_URL`,
+  `PROVIDER_ALLOW_PRIVATE_HOSTS`).
+- `.dockerignore` keeps the build context minimal and secret-free: `node_modules`, `dist`, `web/dist`, `data`,
+  `tmp`, `.git`, `.env*` (except `.env.example`), database files, logs, coverage and docs are never sent to the
+  daemon.

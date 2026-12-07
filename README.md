@@ -124,6 +124,46 @@ Runtime settings (rotation strategy, retry budget, provider cooldown, request ti
 automatic model sync — **off by default**, every three hours once enabled — log retention, audit retention, …)
 live in **Dashboard → Settings**.
 
+## Docker
+
+The image is a multi-stage build: the builder installs the full workspace and produces `dist/` + `web/dist/`,
+the runtime layer keeps only production dependencies and runs as the unprivileged `node` user (**uid/gid
+1000**). No build tools, dev dependencies or `.env` file end up in the final image.
+
+```bash
+docker build -t opencode-router:dev .
+
+# SQLite + signing secret persist in the named volume; 20125 is the gateway port
+docker run -d --name opencode-router \
+  -p 20125:20125 \
+  -v opencode-router-data:/data \
+  -e DASHBOARD_PASSWORD='change-me' \
+  opencode-router:dev
+```
+
+Or use the bundled stack: `docker compose up -d --build` (`docker-compose.yml` publishes `20125:20125`, keeps
+`/data` in the `router-data` volume, sets `restart: unless-stopped` and declares the health check). See
+`docker compose config` for the optional `DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY` and `PUBLIC_URL`
+knobs; `docker compose down` keeps the volume, `docker compose down -v` deletes it.
+
+- **Volumes and permissions.** The image creates `/data` owned by uid/gid `1000` before declaring
+  `VOLUME /data`, so a fresh named volume inherits that ownership and the non-root process can bootstrap
+  `opencode-router.db`, its WAL files and `.secret` without any manual `chown`. When bind-mounting a host
+  directory instead, `chown -R 1000:1000 <dir>` first or the process cannot write.
+- **Build context.** `.dockerignore` keeps dependencies, build output, `data/`, `tmp/`, `.git` and every
+  `.env*` file (except the `.env.example` template) out of the context, so the build is fast and no host
+  secret is ever copied into a layer.
+- **Health check.** `GET /health` must answer `200` with `"status":"ok"`; the image `HEALTHCHECK` probes it
+  every 30 s with Node's built-in `fetch` (no `curl` in the slim image), and compose reuses the same rule.
+- **Dashboard password.** The built-in default is **`123456`** and must be changed (*Settings → Security*, or
+  set `DASHBOARD_PASSWORD` before the first boot — it is only read while no password hash exists yet).
+- **Providers on the Docker host** (`http://host.docker.internal:20123/v1`) count as private/loopback hosts, so
+  the SSRF guard has to be disabled explicitly for the container: `-e PROVIDER_ALLOW_PRIVATE_HOSTS=true`
+  (read once at boot). Keep it `false` when providers are public.
+- **Exposure.** `HOST` is `0.0.0.0` inside the container; publish the port on `127.0.0.1` or terminate TLS in a
+  reverse proxy and set `TRUST_PROXY=true` there — the login brute-force guard and `client_ip` logs key on
+  `X-Forwarded-*` only behind a trusted proxy.
+
 ## Using the gateway
 
 ### OpenAI SDK (Python)
