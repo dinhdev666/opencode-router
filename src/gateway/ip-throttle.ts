@@ -73,10 +73,24 @@ export class IpFailureThrottle {
   }
 }
 
-/** Process-wide bucket shared by the gateway pre-auth hook. */
-export const authFailureThrottle = new IpFailureThrottle();
+/**
+ * Process-wide bucket shared by the gateway pre-auth hook. It is held behind accessors
+ * because the unit tests need to rebuild it with a frozen clock: with the real clock a
+ * slow test loop (>1 s per request) would refill the bucket and never observe the 429.
+ */
+let sharedThrottle = new IpFailureThrottle();
 
-/** Test/settings-restore seam for the shared bucket. */
-export function resetAuthFailureThrottle(): void {
-  authFailureThrottle.reset();
+/** The bucket the pre-auth hook must consult. */
+export function currentAuthFailureThrottle(): IpFailureThrottle {
+  return sharedThrottle;
+}
+
+/**
+ * Test/settings-restore seam: drops every bucket, optionally rebuilding the shared
+ * bucket with explicit limits and clock. Production callers pass nothing.
+ */
+export function resetAuthFailureThrottle(
+  overrides: { capacity?: number; refillMs?: number; now?: () => number } = {},
+): void {
+  sharedThrottle = new IpFailureThrottle(overrides.capacity, overrides.refillMs, overrides.now);
 }

@@ -5,7 +5,7 @@ import { uuid } from '../util/crypto.js';
 import { ApiError } from '../util/errors.js';
 import { authenticate } from './auth.js';
 import { sendApiError, surfaceForUrl } from './errors.js';
-import { authFailureThrottle } from './ip-throttle.js';
+import { currentAuthFailureThrottle } from './ip-throttle.js';
 import { emitRequestStart, recordRequestLog } from './logging.js';
 
 /** Per-request state produced by the pre-body authentication hook. */
@@ -86,7 +86,7 @@ function rejectUnauthenticated(
   // flood. Over budget the request answers 429 + Retry-After without a `request_logs`
   // row and without the paired request events, so the flood cannot grow the log or fan
   // out to every dashboard SSE client.
-  const verdict = authFailureThrottle.consume(request.ip);
+  const verdict = currentAuthFailureThrottle().consume(request.ip);
   if (!verdict.allowed) {
     reply.header('retry-after', String(verdict.retryAfterSeconds));
     sendApiError(
