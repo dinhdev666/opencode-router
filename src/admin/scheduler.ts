@@ -2,7 +2,8 @@
  * Background maintenance for the admin layer.
  *
  * - syncs every enabled provider's models on the `model_sync_interval_ms` cadence
- *   when `auto_sync_models` is enabled (AD-17);
+ *   (default three hours) when `auto_sync_models` is enabled — automatic sync is off by
+ *   default, so the scheduler stays idle until the operator turns it on (AD-17);
  * - probes providers whose cooldown expired and clears it when they answer again
  *   (FEAT-02), so a rate-limited provider is not skipped until the next sync. A
  *   cursor rotates over the cooling candidates so a large tail is not starved;
@@ -12,6 +13,10 @@
  * out of an interval. The returned function stops the scheduler cleanly.
  */
 import type { AppContext } from '../core/context.js';
+import { DEFAULT_MODEL_SYNC_INTERVAL_MS } from '../core/seed.js';
+
+/** Settings are stored as strings; this numeric form feeds the getInt fallbacks. */
+const DEFAULT_SYNC_INTERVAL_MS = Number(DEFAULT_MODEL_SYNC_INTERVAL_MS);
 import { probeAndRecord, syncAllEnabledProviders } from './sync.js';
 
 const MIN_SYNC_INTERVAL_MS = 30_000;
@@ -50,8 +55,8 @@ export function resetSchedulerStatus(): void {
 }
 
 export function getSchedulerStatus(ctx: AppContext): SchedulerStatus {
-  const configured = ctx.repo.getInt('model_sync_interval_ms', 300_000);
-  const intervalMs = Math.max(MIN_SYNC_INTERVAL_MS, Number.isFinite(configured) ? configured : 300_000);
+  const configured = ctx.repo.getInt('model_sync_interval_ms', DEFAULT_SYNC_INTERVAL_MS);
+  const intervalMs = Math.max(MIN_SYNC_INTERVAL_MS, Number.isFinite(configured) ? configured : DEFAULT_SYNC_INTERVAL_MS);
   const autoSync = ctx.repo.getBool('auto_sync_models');
   let nextSyncInMs: number | null = null;
   if (runtime.running && autoSync) {
@@ -97,8 +102,8 @@ export function startScheduler(ctx: AppContext): () => void {
     if (stopped || syncing) return;
     try {
       if (!ctx.repo.getBool('auto_sync_models')) return;
-      const configured = ctx.repo.getInt('model_sync_interval_ms', 300_000);
-      const intervalMs = Math.max(MIN_SYNC_INTERVAL_MS, Number.isFinite(configured) ? configured : 300_000);
+      const configured = ctx.repo.getInt('model_sync_interval_ms', DEFAULT_SYNC_INTERVAL_MS);
+      const intervalMs = Math.max(MIN_SYNC_INTERVAL_MS, Number.isFinite(configured) ? configured : DEFAULT_SYNC_INTERVAL_MS);
       const now = Date.now();
       if (now - lastSyncAt < intervalMs) return;
       if (ctx.repo.listProviders().every((provider) => !provider.enabled)) return;

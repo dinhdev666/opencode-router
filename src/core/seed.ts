@@ -3,24 +3,33 @@ import type { AppContext } from './context.js';
 
 /** Minimal-logging default: request logs older than this are purged. */
 export const DEFAULT_LOG_RETENTION_DAYS = '3';
-/** The value older builds seeded; a database still holding it was never tuned by hand. */
-export const LEGACY_DEFAULT_LOG_RETENTION_DAYS = '30';
+/** Automatic catalog sync is opt-in. */
+export const DEFAULT_AUTO_SYNC_MODELS = 'false';
+/** How often the automatic catalog sync runs once enabled: three hours. */
+export const DEFAULT_MODEL_SYNC_INTERVAL_MS = '10800000';
 
 /**
- * Existing installs seeded `log_retention_days` with `30`, and a stored row wins over the
- * new default forever. A value that still equals the old shipped default was almost
- * certainly never chosen by the operator, so it is lowered to the minimal 3-day default
- * once (and audited); any other value is an explicit choice and stays untouched.
+ * Defaults this project used to ship. A stored row wins over `DEFAULT_SETTINGS` forever,
+ * so a database that still holds one of these values was almost certainly never tuned by
+ * the operator: it is moved to the current default once (and audited). Any other stored
+ * value is an explicit choice and stays untouched.
  */
-function migrateLegacyLogRetention(ctx: AppContext): void {
-  if (ctx.repo.getSetting('log_retention_days') !== LEGACY_DEFAULT_LOG_RETENTION_DAYS) return;
-  ctx.repo.setSetting('log_retention_days', DEFAULT_LOG_RETENTION_DAYS);
-  ctx.repo.audit(
-    'system',
-    'settings.log_retention.default',
-    null,
-    `minimal logging default applied (${LEGACY_DEFAULT_LOG_RETENTION_DAYS} -> ${DEFAULT_LOG_RETENTION_DAYS})`,
-  );
+export const LEGACY_DEFAULTS: ReadonlyArray<{ key: string; from: string; to: string }> = [
+  { key: 'log_retention_days', from: '30', to: DEFAULT_LOG_RETENTION_DAYS },
+  { key: 'auto_sync_models', from: 'true', to: DEFAULT_AUTO_SYNC_MODELS },
+  { key: 'model_sync_interval_ms', from: '300000', to: DEFAULT_MODEL_SYNC_INTERVAL_MS },
+];
+
+/** Applies every legacy-default migration that still matches; returns the migrated keys. */
+export function migrateLegacyDefaults(ctx: AppContext): string[] {
+  const migrated: string[] = [];
+  for (const entry of LEGACY_DEFAULTS) {
+    if (ctx.repo.getSetting(entry.key) !== entry.from) continue;
+    ctx.repo.setSetting(entry.key, entry.to);
+    ctx.repo.audit('system', 'settings.default.migrated', entry.key, `${entry.from} -> ${entry.to}`);
+    migrated.push(entry.key);
+  }
+  return migrated;
 }
 
 /**
@@ -39,8 +48,8 @@ export function seedDefaults(ctx: AppContext): void {
     max_retries: '3',
     provider_cooldown_ms: '60000',
     request_timeout_ms: '600000',
-    auto_sync_models: 'true',
-    model_sync_interval_ms: '300000',
+    auto_sync_models: DEFAULT_AUTO_SYNC_MODELS,
+    model_sync_interval_ms: DEFAULT_MODEL_SYNC_INTERVAL_MS,
     // Minimal logging by default: keep three days of request logs (audit rows keep
     // their own default so the security trail is not shortened by log retention).
     log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
@@ -48,7 +57,7 @@ export function seedDefaults(ctx: AppContext): void {
   })) {
     if (repo.getSetting(key) === null) repo.setSetting(key, value);
   }
-  migrateLegacyLogRetention(ctx);
+  migrateLegacyDefaults(ctx);
   repo.purgeExpiredSessions();
 }
 
