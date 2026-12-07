@@ -10,6 +10,7 @@ import {
   HardDriveDownload,
   KeyRound,
   RefreshCw,
+  RotateCcw,
   Save,
   ScrollText,
   ShieldCheck,
@@ -190,6 +191,35 @@ function checkTone(status: DiagnosticStatus): 'ok' | 'warn' | 'err' {
   return status === 'ok' ? 'ok' : status === 'warn' ? 'warn' : 'err';
 }
 
+/**
+ * WEB-7: `PORT` is configurable and the dashboard is commonly reverse-proxied, so the
+ * System card derives the port it is actually served on instead of printing 20125.
+ */
+function currentPortLabel(): string {
+  return window.location.port || (window.location.protocol === 'https:' ? '443' : '80');
+}
+
+/** WEB-21: per-field reset to the client-side mirror of the server defaults. */
+function ResetFieldButton({
+  label,
+  onReset,
+  disabled,
+}: {
+  label: string;
+  onReset: () => void;
+  disabled?: boolean;
+}): ReactNode {
+  return (
+    <IconButton
+      label={`Reset ${label} to default`}
+      size="sm"
+      icon={<RotateCcw className="h-3.5 w-3.5" />}
+      disabled={disabled}
+      onClick={onReset}
+    />
+  );
+}
+
 /** Saves the export as a local file; the blob is revoked once the browser starts the download. */
 function downloadSnapshotFile(text: string, filename: string): void {
   const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
@@ -232,6 +262,8 @@ export function SettingsPage(): ReactNode {
   const [passwordForm, setPasswordForm] = useState({ current: '', next: '', confirm: '' });
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [changingPassword, setChangingPassword] = useState(false);
+  /** WEB-4: in-flight ref so a same-tick double submit cannot send two password changes. */
+  const changingPasswordRef = useRef(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [newSecret, setNewSecret] = useState<string | null>(null);
@@ -247,6 +279,8 @@ export function SettingsPage(): ReactNode {
   const [transferBusy, setTransferBusy] = useState(false);
   const [transferFile, setTransferFile] = useState<{ name: string; size: number; snapshot: SettingsSnapshot } | null>(null);
   const [transferParseError, setTransferParseError] = useState<string | null>(null);
+  /** WEB-14: typed confirmation for the destructive restore. */
+  const [transferConfirm, setTransferConfirm] = useState('');
   const [transferResult, setTransferResult] = useState<SettingsImportResult | null>(null);
   const transferFileRef = useRef<HTMLInputElement>(null);
 
@@ -280,6 +314,12 @@ export function SettingsPage(): ReactNode {
     return Object.keys(draft).filter((key) => draft[key] !== settings[key]);
   }, [draft, settings]);
 
+  // WEB-6: only *changed* keys may block Save. An untouched stored value outside the
+  // client mirror is surfaced as information (and can be reset per field, WEB-21) instead
+  // of locking every other edit.
+  const invalidDirtyKeys = useMemo(() => dirtyKeys.filter((key) => fieldErrors[key]), [dirtyKeys, fieldErrors]);
+  const transferConfirmValid = transferConfirm.trim().toLowerCase() === 'restore';
+
   const rotationOptions = useMemo(() => {
     const current = draft?.rotation_strategy ?? settings.rotation_strategy ?? 'round-robin';
     if (ROTATION_STRATEGIES.some((option) => option.value === current)) return ROTATION_STRATEGIES;
@@ -293,8 +333,11 @@ export function SettingsPage(): ReactNode {
 
   const save = async (): Promise<void> => {
     if (!draft || dirtyKeys.length === 0) return;
-    if (invalidKeys.length > 0) {
-      toast.error('Check the highlighted values', `${invalidKeys.length} setting(s) are outside the accepted range.`);
+    if (invalidDirtyKeys.length > 0) {
+      toast.error(
+        'Check the highlighted values',
+        `${invalidDirtyKeys.length} changed setting(s) are outside the accepted range.`,
+      );
       return;
     }
     const payload: SettingsValues = {};
@@ -322,6 +365,9 @@ export function SettingsPage(): ReactNode {
   };
 
   const changePassword = async (): Promise<void> => {
+    // WEB-4: a second dispatch in the same tick would report "current password is
+    // incorrect" right after a success because the first call already rotated it.
+    if (changingPasswordRef.current) return;
     const { current, next, confirm } = passwordForm;
     if (next.length < 4) {
       setPasswordError('New password must be at least 4 characters.');
@@ -331,6 +377,7 @@ export function SettingsPage(): ReactNode {
       setPasswordError('The confirmation does not match.');
       return;
     }
+    changingPasswordRef.current = true;
     setChangingPassword(true);
     try {
       await api.settings.password(current, next);
@@ -342,6 +389,7 @@ export function SettingsPage(): ReactNode {
     } catch (cause) {
       setPasswordError(extractErrorMessage(cause));
     } finally {
+      changingPasswordRef.current = false;
       setChangingPassword(false);
     }
   };
@@ -449,6 +497,7 @@ export function SettingsPage(): ReactNode {
     setTransferError(null);
     setTransferFile(null);
     setTransferParseError(null);
+    setTransferConfirm('');
     if (action === 'export') setTransferResult(null);
   };
 
@@ -458,6 +507,7 @@ export function SettingsPage(): ReactNode {
     setTransferError(null);
     setTransferFile(null);
     setTransferParseError(null);
+    setTransferConfirm('');
     if (transferFileRef.current) transferFileRef.current.value = '';
   };
 
@@ -510,7 +560,8 @@ export function SettingsPage(): ReactNode {
   };
 
   const importSnapshot = async (): Promise<void> => {
-    if (!transferFile) return;
+    // WEB-14: overwriting the live router needs the typed confirmation, not just a click.
+    if (!transferFile || !transferConfirmValid) return;
     setTransferBusy(true);
     setTransferError(null);
     try {
@@ -561,16 +612,24 @@ export function SettingsPage(): ReactNode {
               icon={<RefreshCw className={`h-4 w-4 ${resource.refreshing ? 'spin' : ''}`} />}
               onClick={reloadSettings}
             />
+            {invalidKeys.length > invalidDirtyKeys.length ? (
+              // WEB-6: untouched stored values outside the client bounds are informational;
+              // they no longer block saving the fields the operator actually changed.
+              <Pill tone="warn">
+                {invalidKeys.length - invalidDirtyKeys.length} stored value
+                {invalidKeys.length - invalidDirtyKeys.length === 1 ? '' : 's'} out of range
+              </Pill>
+            ) : null}
             <Button
               variant="primary"
               icon={<Save className="h-4 w-4" aria-hidden />}
               loading={saving}
-              disabled={dirtyKeys.length === 0 || invalidKeys.length > 0}
-              title={invalidKeys.length > 0 ? 'Fix the highlighted values before saving.' : undefined}
+              disabled={dirtyKeys.length === 0 || invalidDirtyKeys.length > 0}
+              title={invalidDirtyKeys.length > 0 ? 'Fix the highlighted values before saving.' : undefined}
               onClick={() => void save()}
             >
-              {invalidKeys.length > 0
-                ? `${invalidKeys.length} invalid`
+              {invalidDirtyKeys.length > 0
+                ? `${invalidDirtyKeys.length} invalid`
                 : dirtyKeys.length === 0
                   ? 'Saved'
                   : `Save ${dirtyKeys.length} change${dirtyKeys.length === 1 ? '' : 's'}`}
@@ -630,6 +689,13 @@ export function SettingsPage(): ReactNode {
                   htmlFor="set-retries"
                   error={fieldErrors.max_retries}
                   hint={NUMERIC_SPECS.max_retries?.hint}
+                  action={
+                    <ResetFieldButton
+                      label="Max attempts"
+                      disabled={draft.max_retries === DEFAULTS.max_retries}
+                      onReset={() => patch('max_retries', DEFAULTS.max_retries ?? '')}
+                    />
+                  }
                 >
                   <TextInput
                     id="set-retries"
@@ -645,6 +711,13 @@ export function SettingsPage(): ReactNode {
                   htmlFor="set-cooldown"
                   error={fieldErrors.provider_cooldown_ms}
                   hint={NUMERIC_SPECS.provider_cooldown_ms?.hint}
+                  action={
+                    <ResetFieldButton
+                      label="Cooldown after failure"
+                      disabled={draft.provider_cooldown_ms === DEFAULTS.provider_cooldown_ms}
+                      onReset={() => patch('provider_cooldown_ms', DEFAULTS.provider_cooldown_ms ?? '')}
+                    />
+                  }
                 >
                   <TextInput
                     id="set-cooldown"
@@ -660,6 +733,13 @@ export function SettingsPage(): ReactNode {
                   htmlFor="set-timeout"
                   error={fieldErrors.request_timeout_ms}
                   hint={NUMERIC_SPECS.request_timeout_ms?.hint}
+                  action={
+                    <ResetFieldButton
+                      label="Upstream timeout"
+                      disabled={draft.request_timeout_ms === DEFAULTS.request_timeout_ms}
+                      onReset={() => patch('request_timeout_ms', DEFAULTS.request_timeout_ms ?? '')}
+                    />
+                  }
                 >
                   <TextInput
                     id="set-timeout"
@@ -685,6 +765,13 @@ export function SettingsPage(): ReactNode {
                 htmlFor="set-stream-idle"
                 error={fieldErrors.stream_idle_timeout_ms}
                 hint={NUMERIC_SPECS.stream_idle_timeout_ms?.hint}
+                action={
+                  <ResetFieldButton
+                    label="Stream idle timeout"
+                    disabled={draft.stream_idle_timeout_ms === DEFAULTS.stream_idle_timeout_ms}
+                    onReset={() => patch('stream_idle_timeout_ms', DEFAULTS.stream_idle_timeout_ms ?? '')}
+                  />
+                }
               >
                 <TextInput
                   id="set-stream-idle"
@@ -703,6 +790,13 @@ export function SettingsPage(): ReactNode {
                 htmlFor="set-upstream-max-bytes"
                 error={fieldErrors.upstream_response_max_bytes}
                 hint={NUMERIC_SPECS.upstream_response_max_bytes?.hint}
+                action={
+                  <ResetFieldButton
+                    label="Max upstream response size"
+                    disabled={draft.upstream_response_max_bytes === DEFAULTS.upstream_response_max_bytes}
+                    onReset={() => patch('upstream_response_max_bytes', DEFAULTS.upstream_response_max_bytes ?? '')}
+                  />
+                }
               >
                 <TextInput
                   id="set-upstream-max-bytes"
@@ -719,6 +813,13 @@ export function SettingsPage(): ReactNode {
                 htmlFor="set-user-agent"
                 error={fieldErrors.upstream_user_agent}
                 hint="User-Agent the gateway sends upstream. At most 200 characters, no line breaks."
+                action={
+                  <ResetFieldButton
+                    label="Upstream User-Agent"
+                    disabled={draft.upstream_user_agent === DEFAULTS.upstream_user_agent}
+                    onReset={() => patch('upstream_user_agent', DEFAULTS.upstream_user_agent ?? '')}
+                  />
+                }
               >
                 <TextInput
                   id="set-user-agent"
@@ -750,6 +851,13 @@ export function SettingsPage(): ReactNode {
                 htmlFor="set-sync-interval"
                 error={fieldErrors.model_sync_interval_ms}
                 hint={NUMERIC_SPECS.model_sync_interval_ms?.hint}
+                action={
+                  <ResetFieldButton
+                    label="Sync interval"
+                    disabled={draft.model_sync_interval_ms === DEFAULTS.model_sync_interval_ms}
+                    onReset={() => patch('model_sync_interval_ms', DEFAULTS.model_sync_interval_ms ?? '')}
+                  />
+                }
               >
                 <TextInput
                   id="set-sync-interval"
@@ -779,6 +887,13 @@ export function SettingsPage(): ReactNode {
                 htmlFor="set-retention"
                 error={fieldErrors.log_retention_days}
                 hint={NUMERIC_SPECS.log_retention_days?.hint}
+                action={
+                  <ResetFieldButton
+                    label="Retention"
+                    disabled={draft.log_retention_days === DEFAULTS.log_retention_days}
+                    onReset={() => patch('log_retention_days', DEFAULTS.log_retention_days ?? '')}
+                  />
+                }
               >
                 <TextInput
                   id="set-retention"
@@ -794,6 +909,13 @@ export function SettingsPage(): ReactNode {
                 htmlFor="set-audit-retention"
                 error={fieldErrors.audit_retention_days}
                 hint={NUMERIC_SPECS.audit_retention_days?.hint}
+                action={
+                  <ResetFieldButton
+                    label="Audit retention"
+                    disabled={draft.audit_retention_days === DEFAULTS.audit_retention_days}
+                    onReset={() => patch('audit_retention_days', DEFAULTS.audit_retention_days ?? '')}
+                  />
+                }
               >
                 <TextInput
                   id="set-audit-retention"
@@ -990,7 +1112,7 @@ export function SettingsPage(): ReactNode {
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
             <Pill tone="neutral">
-              <Zap className="h-3 w-3" aria-hidden /> port 20125
+              <Zap className="h-3 w-3" aria-hidden /> port {currentPortLabel()}
             </Pill>
             <Pill tone="neutral">
               <ShieldCheck className="h-3 w-3" aria-hidden /> cookie auth
@@ -1273,8 +1395,9 @@ export function SettingsPage(): ReactNode {
                 variant="primary"
                 icon={<Upload className="h-3.5 w-3.5" aria-hidden />}
                 loading={transferBusy}
-                // An unreadable or invalid file blocks the submit instead of sending a 400.
-                disabled={transferFile === null || transferParseError !== null}
+                // WEB-14: an unreadable/invalid file, or a missing typed confirmation,
+                // blocks the submit instead of sending a 400 or overwriting the router.
+                disabled={transferFile === null || transferParseError !== null || !transferConfirmValid}
                 onClick={() => void importSnapshot()}
               >
                 Restore settings
@@ -1343,12 +1466,51 @@ export function SettingsPage(): ReactNode {
                 />
               </Field>
               {transferFile ? (
-                <p className="hint">
-                  Ready to restore {transferFile.name} ({formatBytesLocal(transferFile.size)}) — providers, models,
-                  gateway keys and settings.
-                </p>
+                <>
+                  <div className="panel-flat px-3.5 py-1">
+                    <InfoRow
+                      label="File exported"
+                      value={<span className="num">{formatDateTime(transferFile.snapshot.exportedAt)}</span>}
+                    />
+                    <InfoRow
+                      label="Providers"
+                      value={`${formatNumber(transferFile.snapshot.providers.length)} in file · ${formatNumber(counts.providers ?? 0)} on this router`}
+                    />
+                    <InfoRow
+                      label="Models"
+                      value={`${formatNumber(transferFile.snapshot.models.length)} in file · ${formatNumber(counts.models ?? 0)} on this router`}
+                    />
+                    <InfoRow
+                      label="Gateway keys"
+                      value={`${formatNumber(transferFile.snapshot.apiKeys.length)} in file · ${formatNumber(counts.keys ?? 0)} on this router`}
+                    />
+                    <InfoRow
+                      label="Settings"
+                      value={`${formatNumber(Object.keys(transferFile.snapshot.settings).length)} in file · ${formatNumber(
+                        settingsView ? Object.keys(settingsValues(settingsView)).length : 0,
+                      )} on this router`}
+                    />
+                  </div>
+                  <p className="hint">
+                    Restoring deletes every provider, model and gateway key that is not in {transferFile.name}. This
+                    cannot be undone. Every other dashboard session is signed out; this one stays valid.
+                  </p>
+                  <Field
+                    label="Type restore to confirm"
+                    htmlFor="transfer-confirm"
+                    required
+                    hint="The restore replaces the live router's providers, models, keys and settings."
+                  >
+                    <TextInput
+                      id="transfer-confirm"
+                      value={transferConfirm}
+                      autoComplete="off"
+                      placeholder="restore"
+                      onChange={(event) => setTransferConfirm(event.target.value)}
+                    />
+                  </Field>
+                </>
               ) : null}
-              <p className="hint">Every other dashboard session is signed out by the restore; this one stays valid.</p>
             </div>
           ) : null}
         </div>

@@ -1,7 +1,8 @@
 import { useState, type ReactNode } from 'react';
-import { Outlet } from 'react-router-dom';
+import { Outlet, useLocation } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
+import { ErrorBoundary } from '../ErrorBoundary';
 import { ReadinessProvider } from '../../lib/readiness';
 
 /** Ambient background layers shared by every authenticated page. */
@@ -16,6 +17,7 @@ export function AmbientBackground(): ReactNode {
 
 export function AppShell(): ReactNode {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const location = useLocation();
 
   return (
     <ReadinessProvider>
@@ -34,7 +36,12 @@ export function AppShell(): ReactNode {
             tabIndex={-1}
             className="mx-auto w-full max-w-[1440px] flex-1 px-4 pb-20 pt-5 sm:px-6"
           >
-            <Outlet />
+            {/* WEB-12: a crash inside one page must not blank the shell. The boundary is
+                keyed by location so navigating away remounts it and clears the error;
+                the outer boundary in main.tsx stays as the last resort for the shell. */}
+            <ErrorBoundary key={location.key} layout="section">
+              <Outlet />
+            </ErrorBoundary>
           </main>
           <footer className="mx-auto w-full max-w-[1440px] px-4 pb-8 sm:px-6">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] t-subtle">

@@ -32,6 +32,8 @@ const dialogFocusSource = readSource('lib/useDialogFocus.ts');
 const scrollLockSource = readSource('lib/scroll-lock.ts');
 const mainSource = readSource('main.tsx');
 const keysSource = readSource('pages/Keys.tsx');
+const modelsSource = readSource('pages/Models.tsx');
+const providersSource = readSource('pages/Providers.tsx');
 const overviewSource = readSource('pages/Overview.tsx');
 const logsSource = readSource('pages/Logs.tsx');
 const loginSource = readSource('pages/Login.tsx');
@@ -252,14 +254,19 @@ describe('W5 dialogs keep live regions live', () => {
   });
 });
 
-describe('W6 Logs row keyboard access', () => {
-  it('W6: the row is a focusable button with an Enter/Space handler', () => {
-    const row = /<tr\b[\s\S]*?className="cursor-pointer"[\s\S]*?>/.exec(logsSource)?.[0] ?? '';
-    expect(row).toContain('role="button"');
-    expect(row).toContain('tabIndex={0}');
-    expect(row).toContain('aria-label={`Open details for request ${log.id}`}');
-    expect(row).toContain('onKeyDown=');
-    expect(row).toContain("event.key !== 'Enter' && event.key !== ' '");
+describe('W6 Logs row activation', () => {
+  it('W6/WEB-3: the row is pointer-only and one details button is the keyboard entry point', () => {
+    const row = /<tr\s+key=\{log\.id\}[\s\S]*?className="cursor-pointer"[\s\S]*?>/.exec(logsSource)?.[0] ?? '';
+    expect(row).toContain('onClick={() => setDetailId(log.id)}');
+    expect(row).toContain('className="cursor-pointer"');
+    // WEB-3: a `role="button"` row containing a real button is invalid ARIA and created
+    // a second Tab stop; the keyboard path is the details button alone now.
+    expect(row).not.toContain('role="button"');
+    expect(row).not.toContain('tabIndex={0}');
+    expect(row).not.toContain('onKeyDown=');
+    expect(row).not.toContain('aria-label={`Open details for request ${log.id}`}');
+    // Exactly one real button per row carries the row's accessible name.
+    expect(logsSource.match(/aria-label=\{`Open details for request \$\{log\.id\}`\}/g)?.length ?? 0).toBe(1);
   });
 });
 
@@ -268,6 +275,18 @@ describe('W7 drawer scroll lock', () => {
     expect(scrollLockSource).toContain('export function acquireBodyScrollLock');
     expect(modalSource).toContain('acquireBodyScrollLock');
     expect(drawerSource).toContain('acquireBodyScrollLock');
+  });
+});
+
+describe('W8 ConfirmDialog initial focus', () => {
+  it('W8: a destructive confirmation opens on Cancel, never on the header Close button', () => {
+    expect(modalSource).toContain('initialFocus="cancel"');
+    expect(modalSource).toContain('data-dialog-initial-focus="cancel"');
+    expect(dialogFocusSource).toContain("initialFocus === 'cancel'");
+    expect(dialogFocusSource).toContain("element.dataset.dialogInitialFocus === 'cancel'");
+    // The content rule (first field, then first focusable) stays as the fallback.
+    expect(dialogFocusSource).toContain("if (initialFocus === 'cancel') {");
+    expect(dialogFocusSource).toContain('/^(INPUT|SELECT|TEXTAREA)$/.test(element.tagName)');
   });
 });
 
@@ -340,7 +359,9 @@ describe('W16 settings backup & restore', () => {
   });
 
   it('W16: an unreadable or invalid file blocks the submit instead of sending a 400', () => {
-    expect(settingsSource).toContain('transferFile === null || transferParseError !== null');
+    expect(settingsSource).toContain(
+      'transferFile === null || transferParseError !== null || !transferConfirmValid',
+    );
     expect(settingsSource).toContain('setTransferParseError(parsed.error)');
     expect(settingsSource).toContain('The file is larger than the 8 MiB backup limit.');
   });
@@ -435,5 +456,139 @@ describe('brand assets', () => {
   it('renders the brand mark from the shipped PNG', () => {
     expect(sidebarSource).toContain('src="/apple-touch-icon-v3.png"');
     expect(loginSource).toContain('src="/apple-touch-icon-v3.png"');
+  });
+});
+
+/* --------------------------------- dashboard pages workstream (WEB-1 … WEB-22) */
+
+describe('WEB-1 Models optimistic toggle', () => {
+  it('WEB-1: the optimistic enable state is an override map, not a resource mutation', () => {
+    expect(modelsSource).toContain('const [enabledOverrides, setEnabledOverrides] = useState<Record<string, boolean>>({});');
+    expect(modelsSource).toContain('enabledOverrides[model.id] ?? model.enabled');
+    // A poll/refresh may replace `resource.data` at any time; mutating it used to let the
+    // pre-PATCH row flip the switch back.
+    expect(modelsSource).not.toContain('resource.setData((current) =>');
+  });
+});
+
+describe('WEB-4 mutation re-entry guards', () => {
+  it('WEB-4: every save/create mutator short-circuits on an in-flight ref', () => {
+    expect(modelsSource).toContain('if (savingRef.current) return;');
+    expect(providersSource).toContain('if (savingRef.current) return;');
+    expect(providersSource).toContain('const savingRef = useRef(false);');
+    expect(keysSource).toContain('if (creatingRef.current) return;');
+    expect(keysSource).toContain('const creatingRef = useRef(false);');
+    expect(settingsSource).toContain('if (changingPasswordRef.current) return;');
+    expect(settingsSource).toContain('const changingPasswordRef = useRef(false);');
+  });
+});
+
+describe('WEB-6 Settings save gate', () => {
+  it('WEB-6: only invalid *dirty* keys block Save; untouched ones are informational', () => {
+    expect(settingsSource).toContain(
+      'const invalidDirtyKeys = useMemo(() => dirtyKeys.filter((key) => fieldErrors[key]), [dirtyKeys, fieldErrors]);',
+    );
+    expect(settingsSource).toContain('disabled={dirtyKeys.length === 0 || invalidDirtyKeys.length > 0}');
+    expect(settingsSource).not.toContain('disabled={dirtyKeys.length === 0 || invalidKeys.length > 0}');
+    expect(settingsSource).toContain('stored value');
+    expect(settingsSource).toContain('changed setting(s) are outside the accepted range.');
+  });
+});
+
+describe('WEB-7 served port', () => {
+  it('WEB-7: Settings/System and the sidebar derive the port instead of printing 20125', () => {
+    expect(settingsSource).toContain('port {currentPortLabel()}');
+    expect(settingsSource).not.toContain('port 20125');
+    expect(sidebarSource).not.toContain('Port 20125');
+    expect(sidebarSource).toContain(
+      "window.location.port || (window.location.protocol === 'https:' ? '443' : '80')",
+    );
+  });
+});
+
+describe('WEB-11 new-row badge', () => {
+  it('WEB-11: the badge counts every row newer than the last observation', () => {
+    expect(logsSource).toContain('realtime.feed.filter((row) => row.ts > seenFeedTs.current).length');
+    expect(logsSource).toContain('setPendingNew((count) => count + Math.max(1, added));');
+  });
+});
+
+describe('WEB-13 provider cooldown ticker', () => {
+  it('WEB-13: the per-second clock is owned by a ProviderCooldown child', () => {
+    expect(providersSource).toContain('function ProviderCooldown({ cooldownUntil, fallback }');
+    expect(providersSource).toContain('<ProviderCooldown cooldownUntil={cooldownUntil} fallback={fallback} />');
+  });
+});
+
+describe('WEB-14 restore confirmation', () => {
+  it('WEB-14: the file summary is shown before restoring and a typed phrase is required', () => {
+    expect(settingsSource).toContain('transferFile.snapshot.providers.length');
+    expect(settingsSource).toContain('transferFile.snapshot.models.length');
+    expect(settingsSource).toContain('transferFile.snapshot.apiKeys.length');
+    expect(settingsSource).toContain('formatDateTime(transferFile.snapshot.exportedAt)');
+    expect(settingsSource).toContain("const transferConfirmValid = transferConfirm.trim().toLowerCase() === 'restore';");
+    expect(settingsSource).toContain('!transferConfirmValid');
+    expect(settingsSource).toContain('id="transfer-confirm"');
+    // The password re-prompt stays.
+    expect(settingsSource).toContain('id="transfer-password"');
+  });
+});
+
+describe('WEB-15 Logs time view', () => {
+  it('WEB-15: the absolute/relative toggle is URL-owned and the drawer timestamp is copyable', () => {
+    expect(logsSource).toContain("timeMode === 'absolute' ? formatDateTime(log.ts) : <RelativeTime ts={log.ts} />");
+    expect(logsSource).toContain('ariaLabel="Timestamp display"');
+    expect(logsSource).toContain('<CopyButton value={new Date(log.ts).toISOString()} label="Copy timestamp" />');
+  });
+});
+
+describe('WEB-16 filter reset and chips', () => {
+  it('WEB-16: Clear keeps display preferences and every chip is individually dismissible', () => {
+    expect(logsSource).toContain('updateFilters({ ...DEFAULT_LOG_FILTERS, pageSize, timeMode });');
+    expect(logsSource).toContain('onClick={filter.clear}');
+    expect(logsSource).toContain('aria-label={`Remove filter ${filter.label}`}');
+  });
+});
+
+describe('WEB-19 drill-down links', () => {
+  it('WEB-19: Logs cells and Overview cards link into the filtered Logs query', () => {
+    expect(logsSource).toContain('logsHref({ ...filters, ...patch, page: 1, liveTail: false })');
+    expect(logsSource).toContain('filterHref({ model: log.model })');
+    expect(logsSource).toContain('filterHref({ providerId: log.providerId })');
+    expect(logsSource).toContain('filterHref({ keyId: log.keyId })');
+    expect(overviewSource).toContain('logsHref({ ...DEFAULT_LOG_FILTERS, ...patch, liveTail: false })');
+    expect(overviewSource).toContain('logsLink({ model: model.model })');
+    expect(overviewSource).toContain("logsLink({ ok: 'error'");
+  });
+});
+
+describe('WEB-20 live-tail indication', () => {
+  it('WEB-20: the tab title carries the pending count and only page 1 auto-refreshes', () => {
+    expect(logsSource).toContain('`(${pendingNew} new) Logs · OpenCode Router`');
+    expect(logsSource).toContain('if (liveTail && page === 1) refreshList();');
+    // A hidden tab keeps counting (title indicator) instead of flushing in place.
+    expect(logsSource).toContain('if (page === 1 && !document.hidden) {');
+    expect(logsSource).toContain('if (page === 1) flushNewRows();');
+  });
+});
+
+describe('WEB-21 per-field reset to defaults', () => {
+  it('WEB-21: the mirrored DEFAULTS drive a reset affordance per field', () => {
+    const resets = settingsSource.match(/<ResetFieldButton/g)?.length ?? 0;
+    expect(resets).toBeGreaterThanOrEqual(9);
+    expect(settingsSource).toContain("onReset={() => patch('max_retries', DEFAULTS.max_retries ?? '')}");
+    expect(settingsSource).toContain("onReset={() => patch('log_retention_days', DEFAULTS.log_retention_days ?? '')}");
+    expect(settingsSource).toContain('to default`}');
+  });
+});
+
+describe('WEB-22 Logs sorting and permalink', () => {
+  it('WEB-22: Time/Status/Latency/Tokens are sortable and the request id is a permalink', () => {
+    for (const key of ['ts', 'status', 'latencyMs', 'totalTokens']) {
+      expect(logsSource).toContain(`aria-sort={ariaSortFor('${key}')}`);
+    }
+    expect(logsSource).toContain('function SortHeader(');
+    expect(logsSource).toContain('permalink={filterHref({ search: detail.data.log.id })}');
+    expect(logsSource).toContain('aria-label={`Filter logs by request id ${log.id}`}');
   });
 });

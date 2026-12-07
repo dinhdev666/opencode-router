@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   BookmarkPlus,
   ChevronRight,
   CircleAlert,
@@ -16,7 +19,7 @@ import {
 import { PageHeader, SectionCard } from '../components/ui/Card';
 import { Button, IconButton } from '../components/ui/Button';
 import { HttpStatusPill, Pill, SurfaceBadge } from '../components/ui/Badge';
-import { CopyableId, InfoRow, Pagination, SegmentedControl } from '../components/ui/misc';
+import { CopyableId, CopyButton, InfoRow, Pagination, SegmentedControl } from '../components/ui/misc';
 import { Drawer } from '../components/ui/Drawer';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
 import { Modal } from '../components/ui/Modal';
@@ -25,12 +28,13 @@ import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useRealtimeState } from '../lib/readiness';
 import { api, extractErrorMessage } from '../lib/api';
-import { useDebounced, useDocumentTitle, useInterval, useNow, useResource } from '../lib/hooks';
+import { useDebounced, useDocumentTitle, useDocumentVisible, useInterval, useNow, useResource } from '../lib/hooks';
 import { formatDateTime, formatDuration, formatNumber, formatRelative, formatTokens, surfaceLabel } from '../lib/format';
 import {
   DEFAULT_LOG_FILTERS,
   LOG_RANGE_MS,
   logFiltersToQuery,
+  logsHref,
   parseLogFilters,
   serializeLogFilters,
   type LogFilters,
@@ -38,6 +42,7 @@ import {
   type LogRangeFilter,
   type LogStreamFilter,
   type LogSurfaceFilter,
+  type LogTimeMode,
 } from '../lib/log-filter';
 import { SURFACES, type Attempt, type LogQuery, type RequestLog } from '../lib/types';
 
@@ -52,6 +57,31 @@ const MAX_LOG_SEARCH_LENGTH = 200;
 function withSince(query: LogQuery, range: LogRangeFilter): LogQuery {
   if (range === 'any') return query;
   return { ...query, since: Date.now() - LOG_RANGE_MS[range] };
+}
+
+/* --------------------------------------------------- table sorting (WEB-22) */
+
+type SortKey = 'ts' | 'status' | 'latencyMs' | 'totalTokens';
+type SortDirection = 'asc' | 'desc';
+
+function sortValue(log: RequestLog, key: SortKey): number | null {
+  switch (key) {
+    case 'ts':
+      return log.ts;
+    case 'status':
+      return log.status;
+    case 'latencyMs':
+      return log.latencyMs;
+    case 'totalTokens':
+      return log.totalTokens;
+  }
+}
+
+/** One individually dismissible active-filter chip (WEB-16). */
+interface ActiveFilterChip {
+  id: string;
+  label: string;
+  clear: () => void;
 }
 
 /* --------------------------------------------------------- saved views (C-05) */
@@ -95,9 +125,9 @@ function writeSavedViews(views: SavedView[]): void {
 }
 
 export function LogsPage(): ReactNode {
-  useDocumentTitle('Logs · OpenCode Router');
   const toast = useToast();
   const realtime = useRealtimeState();
+  const visible = useDocumentVisible();
 
   // The query string owns every filter, so a copied URL restores the exact query.
   const [searchParams, setSearchParams] = useSearchParams();
@@ -114,6 +144,7 @@ export function LogsPage(): ReactNode {
     page,
     pageSize,
     liveTail,
+    timeMode,
   } = filters;
   const debouncedSearch = useDebounced(search, 280);
   const [views, setViews] = useState<SavedView[]>(() => readSavedViews());
@@ -127,9 +158,21 @@ export function LogsPage(): ReactNode {
   const [exporting, setExporting] = useState<'json' | 'csv' | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [pendingNew, setPendingNew] = useState(0);
+  const [sort, setSort] = useState<{ key: SortKey; dir: SortDirection }>({ key: 'ts', dir: 'desc' });
   const tailTimer = useRef<number | null>(null);
   const lastTailRefresh = useRef(0);
   const seenFeedKey = useRef('');
+  const seenFeedTs = useRef(0);
+  /** Set while the tab is hidden so returning flushes the counted rows (WEB-20). */
+  const wasHidden = useRef(false);
+
+  // WEB-20: the tab title carries the unread count while the tab is hidden, so an operator
+  // who leaves the live tail running can tell there is something new without switching back.
+  useDocumentTitle(
+    liveTail && !visible && pendingNew > 0
+      ? `(${pendingNew} new) Logs · OpenCode Router`
+      : 'Logs · OpenCode Router',
+  );
 
   /** Patches the URL query string; the next render reads the filters back out of it. */
   const updateFilters = useCallback(
@@ -160,6 +203,7 @@ export function LogsPage(): ReactNode {
   const setPage = (value: number): void => updateFilters({ page: value });
   const setPageSize = (value: number): void => updateFilters({ pageSize: value }, { resetPage: true });
   const setLiveTail = (value: boolean): void => updateFilters({ liveTail: value });
+  const setTimeMode = (value: LogTimeMode): void => updateFilters({ timeMode: value });
 
   // Filter option sources: the log query takes ids, so the selects must offer the
   // configured providers and keys rather than free text.
@@ -202,6 +246,33 @@ export function LogsPage(): ReactNode {
   const providerLabel = providerOptions.find((provider) => provider.id === providerId);
   const keyLabel = keyOptions.find((key) => key.id === keyId);
 
+  // WEB-19: drill-down links reuse the URL serialiser, so a cell link restores the same
+  // filter shape the address bar owns (and resets to page 1).
+  const filterHref = (patch: Partial<LogFilters>): string =>
+    logsHref({ ...filters, ...patch, page: 1, liveTail: false });
+
+  // WEB-22: the server order (ts desc) is kept as-is; any other sort is client-side over
+  // the rows already fetched, which is enough for the 10–100 row page sizes.
+  const sortedLogs = useMemo(() => {
+    if (sort.key === 'ts' && sort.dir === 'desc') return logs;
+    const direction = sort.dir === 'asc' ? 1 : -1;
+    return [...logs].sort((left, right) => {
+      const a = sortValue(left, sort.key);
+      const b = sortValue(right, sort.key);
+      if (a === b) return 0;
+      if (a === null) return 1;
+      if (b === null) return -1;
+      return a < b ? -direction : direction;
+    });
+  }, [logs, sort]);
+
+  const toggleSort = (key: SortKey): void => {
+    setSort((current) => (current.key === key ? { key, dir: current.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: 'desc' }));
+  };
+
+  const ariaSortFor = (key: SortKey): 'ascending' | 'descending' | 'none' =>
+    sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+
   // The server accepts an integer 1..3650 for /logs/prune; validate the same bounds
   // inline so the dialog cannot post a value that comes back as 400.
   const pruneDaysValue = pruneDays.trim() === '' ? Number.NaN : Number(pruneDays);
@@ -215,8 +286,10 @@ export function LogsPage(): ReactNode {
   }, [page, pageCount, resource.data]);
 
   // Poll fallback: no SSE feed exists, so the tail refreshes on the poll interval.
+  // WEB-20: only page 1 auto-refreshes; on a deeper page new rows would shift the window
+  // under the operator, so the "N new" affordance is the way forward instead.
   useInterval(() => {
-    if (liveTail) refreshList();
+    if (liveTail && page === 1) refreshList();
   }, liveTail && realtime.mode === 'poll' ? TAIL_POLL_MS : null);
 
   const flushNewRows = (): void => {
@@ -233,6 +306,7 @@ export function LogsPage(): ReactNode {
   useEffect(() => {
     if (!liveTail || realtime.mode !== 'sse') {
       seenFeedKey.current = '';
+      seenFeedTs.current = 0;
       setPendingNew(0);
       if (tailTimer.current !== null) {
         window.clearTimeout(tailTimer.current);
@@ -240,24 +314,50 @@ export function LogsPage(): ReactNode {
       }
       return;
     }
-    const newest = realtime.feed[0]?.id ?? '';
-    if (!newest || newest === seenFeedKey.current) return;
+    const newest = realtime.feed[0];
+    if (!newest || newest.id === seenFeedKey.current) return;
     // The first observation only sets the baseline: it is not a new request.
     if (seenFeedKey.current === '') {
-      seenFeedKey.current = newest;
+      seenFeedKey.current = newest.id;
+      seenFeedTs.current = newest.ts;
       return;
     }
-    seenFeedKey.current = newest;
-    setPendingNew((count) => count + 1);
+    // WEB-11: a burst can add several rows between two observations, so count every row
+    // newer than the last one we saw instead of incrementing by a single head change.
+    const added = realtime.feed.filter((row) => row.ts > seenFeedTs.current).length;
+    seenFeedKey.current = newest.id;
+    seenFeedTs.current = newest.ts;
+    setPendingNew((count) => count + Math.max(1, added));
     if (tailTimer.current !== null) return;
     const wait = Math.max(0, TAIL_SSE_REFRESH_MS - (Date.now() - lastTailRefresh.current));
     tailTimer.current = window.setTimeout(() => {
       tailTimer.current = null;
       lastTailRefresh.current = Date.now();
-      setPendingNew(0);
-      refreshList();
+      // WEB-20: page > 1 keeps the pending badge instead of refreshing in place, and a
+      // hidden tab keeps counting so the title indicator survives until the operator returns.
+      if (page === 1 && !document.hidden) {
+        setPendingNew(0);
+        refreshList();
+      }
     }, wait);
-  }, [liveTail, realtime.mode, realtime.feed, refreshList]);
+  }, [liveTail, realtime.mode, realtime.feed, refreshList, page]);
+
+  // WEB-20: returning to the tab flushes the rows observed while it was hidden.
+  useEffect(() => {
+    if (!liveTail) {
+      wasHidden.current = false;
+      return;
+    }
+    if (!visible) {
+      wasHidden.current = true;
+      return;
+    }
+    if (!wasHidden.current) return;
+    wasHidden.current = false;
+    if (page === 1) flushNewRows();
+    // `flushNewRows` is stable per render; only the visibility transition should flush.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, liveTail, page]);
 
   useEffect(
     () => () => {
@@ -265,20 +365,42 @@ export function LogsPage(): ReactNode {
     },
     [],
   );
-  const activeFilters = [
-    surface !== 'all' ? surface : null,
-    okFilter !== 'all' ? okFilter : null,
-    streamFilter !== 'all' ? streamFilter : null,
-    range !== 'any' ? range : null,
-    model.trim() ? `model=${model.trim()}` : null,
-    providerId ? `provider=${providerLabel?.name ?? providerId}` : null,
-    keyId ? `key=${keyLabel?.name ?? keyId}` : null,
-    debouncedSearch.trim() ? `search=${debouncedSearch.trim()}` : null,
-  ].filter(Boolean) as string[];
+  // WEB-16: every active filter is an individually dismissible chip; the row still offers
+  // "Clear all", which resets the filters only (display preferences survive).
+  const activeFilters: ActiveFilterChip[] = [];
+  if (surface !== 'all') {
+    activeFilters.push({ id: 'surface', label: `surface=${surfaceLabel(surface)}`, clear: () => setSurface('all') });
+  }
+  if (okFilter !== 'all') {
+    activeFilters.push({ id: 'ok', label: `outcome=${okFilter}`, clear: () => setOkFilter('all') });
+  }
+  if (streamFilter !== 'all') {
+    activeFilters.push({ id: 'stream', label: `transport=${streamFilter}`, clear: () => setStreamFilter('all') });
+  }
+  if (range !== 'any') {
+    activeFilters.push({ id: 'range', label: `range=${range}`, clear: () => setRange('any') });
+  }
+  if (model.trim()) {
+    activeFilters.push({ id: 'model', label: `model=${model.trim()}`, clear: () => setModel('') });
+  }
+  if (providerId) {
+    activeFilters.push({
+      id: 'provider',
+      label: `provider=${providerLabel?.name ?? providerId}`,
+      clear: () => setProviderId(''),
+    });
+  }
+  if (keyId) {
+    activeFilters.push({ id: 'key', label: `key=${keyLabel?.name ?? keyId}`, clear: () => setKeyId('') });
+  }
+  if (debouncedSearch.trim()) {
+    activeFilters.push({ id: 'search', label: `search=${debouncedSearch.trim()}`, clear: () => setSearch('') });
+  }
 
   const resetFilters = (): void => {
     setSelectedView('');
-    updateFilters({ ...DEFAULT_LOG_FILTERS });
+    // WEB-16: page size and the time display mode are preferences, not filters.
+    updateFilters({ ...DEFAULT_LOG_FILTERS, pageSize, timeMode });
   };
 
   const saveView = (): void => {
@@ -587,6 +709,39 @@ export function LogsPage(): ReactNode {
             disabled={selectedView === ''}
             onClick={deleteView}
           />
+          {/* WEB-15: the absolute/relative toggle is a URL-owned display preference. */}
+          <Field label="Time column">
+            <SegmentedControl
+              options={[
+                { value: 'relative', label: 'Relative' },
+                { value: 'absolute', label: 'Absolute' },
+              ]}
+              value={timeMode}
+              onChange={setTimeMode}
+              ariaLabel="Timestamp display"
+            />
+          </Field>
+          {/* WEB-16: one dismissible chip per active filter instead of a single label. */}
+          {activeFilters.length > 0 ? (
+            <div className="flex w-full flex-wrap items-center gap-1.5">
+              {activeFilters.map((filter) => (
+                <button
+                  key={filter.id}
+                  type="button"
+                  className="pill pill-accent num cursor-pointer"
+                  onClick={filter.clear}
+                  aria-label={`Remove filter ${filter.label}`}
+                  title={`Remove filter ${filter.label}`}
+                >
+                  {filter.label}
+                  <X className="h-3 w-3" aria-hidden />
+                </button>
+              ))}
+              <Button size="sm" variant="ghost" onClick={resetFilters}>
+                Clear all filters
+              </Button>
+            </div>
+          ) : null}
           <p className="hint w-full">
             Every filter lives in the URL — copy the address bar to share this exact query. Saved views stay in this
             browser (max {MAX_SAVED_VIEWS}, no server round-trip).
@@ -673,46 +828,56 @@ export function LogsPage(): ReactNode {
               <table className="table">
                 <thead>
                   <tr>
-                    <th>Time</th>
-                    <th>Status</th>
+                    <th aria-sort={ariaSortFor('ts')}>
+                      <SortHeader label="Time" sortKey="ts" sort={sort} onSort={toggleSort} />
+                    </th>
+                    <th aria-sort={ariaSortFor('status')}>
+                      <SortHeader label="Status" sortKey="status" sort={sort} onSort={toggleSort} />
+                    </th>
                     <th>Model</th>
                     <th>Surface</th>
                     <th>Provider</th>
                     <th>Key</th>
-                    <th className="text-right">Latency</th>
-                    <th className="text-right">Tokens</th>
+                    <th className="text-right" aria-sort={ariaSortFor('latencyMs')}>
+                      <SortHeader label="Latency" sortKey="latencyMs" sort={sort} onSort={toggleSort} className="justify-end" />
+                    </th>
+                    <th className="text-right" aria-sort={ariaSortFor('totalTokens')}>
+                      <SortHeader label="Tokens" sortKey="totalTokens" sort={sort} onSort={toggleSort} className="justify-end" />
+                    </th>
                     <th className="text-right">Attempts</th>
                     <th aria-label="Open" />
                   </tr>
                 </thead>
                 <tbody>
-                  {logs.map((log) => (
+                  {sortedLogs.map((log) => (
                     <tr
                       key={log.id}
-                      // W6: the whole row opens the detail drawer, so it must be reachable
-                      // and activatable from the keyboard, not only by pointer.
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`Open details for request ${log.id}`}
+                      // WEB-3: pointer-only row activation. A button role on a <tr> that
+                      // contains a real button is invalid ARIA and created two Tab stops;
+                      // the details button is now the single keyboard/AT entry point.
                       onClick={() => setDetailId(log.id)}
-                      onKeyDown={(event) => {
-                        if (event.key !== 'Enter' && event.key !== ' ') return;
-                        event.preventDefault();
-                        setDetailId(log.id);
-                      }}
                       className="cursor-pointer"
                     >
                       <td className="whitespace-nowrap t-muted num" title={formatDateTime(log.ts)}>
-                        <RelativeTime ts={log.ts} />
+                        {timeMode === 'absolute' ? formatDateTime(log.ts) : <RelativeTime ts={log.ts} />}
                       </td>
                       <td>
                         <HttpStatusPill status={log.status} ok={log.ok} />
                       </td>
                       <td>
                         <div className="flex min-w-0 flex-col">
-                          <span className="mono truncate t-fg" title={log.model ?? undefined}>
-                            {log.model ?? '—'}
-                          </span>
+                          {log.model ? (
+                            <Link
+                              to={filterHref({ model: log.model })}
+                              className="mono truncate t-fg"
+                              title={`Filter logs by ${log.model}`}
+                              onClick={(event) => event.stopPropagation()}
+                            >
+                              {log.model}
+                            </Link>
+                          ) : (
+                            <span className="mono truncate t-fg">—</span>
+                          )}
                           {log.errorCode ? <span className="text-[10.5px]" style={{ color: 'var(--err)' }}>{log.errorCode}</span> : null}
                         </div>
                       </td>
@@ -720,11 +885,33 @@ export function LogsPage(): ReactNode {
                         <SurfaceBadge surface={log.surface} />
                       </td>
                       <td className="t-muted">
-                        <span className="truncate">{log.providerName ?? '—'}</span>
+                        {log.providerId ? (
+                          <Link
+                            to={filterHref({ providerId: log.providerId })}
+                            className="truncate hover:t-fg"
+                            title={`Filter logs by ${log.providerName ?? log.providerId}`}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            {log.providerName ?? log.providerId}
+                          </Link>
+                        ) : (
+                          <span className="truncate">{log.providerName ?? '—'}</span>
+                        )}
                         {log.stream ? <Pill tone="neutral" className="ml-1.5">stream</Pill> : null}
                       </td>
                       <td className="t-muted">
-                        <span className="truncate">{log.keyName ?? '—'}</span>
+                        {log.keyId ? (
+                          <Link
+                            to={filterHref({ keyId: log.keyId })}
+                            className="truncate hover:t-fg"
+                            title={`Filter logs by ${log.keyName ?? log.keyId}`}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            {log.keyName ?? log.keyId}
+                          </Link>
+                        ) : (
+                          <span className="truncate">{log.keyName ?? '—'}</span>
+                        )}
                       </td>
                       <td className="text-right num t-fg">{formatDuration(log.latencyMs)}</td>
                       <td className="text-right num t-muted">{formatTokens(log.totalTokens)}</td>
@@ -775,7 +962,13 @@ export function LogsPage(): ReactNode {
         {detailId === null ? (
           <p className="hint">Select a request row to inspect it.</p>
         ) : detail.data?.log.id === detailId ? (
-          <RequestDetail log={detail.data.log} attempts={detail.data.attempts} />
+          <RequestDetail
+            log={detail.data.log}
+            attempts={detail.data.attempts}
+            // WEB-22: a request id is a permalink into the filtered Logs query.
+            permalink={filterHref({ search: detail.data.log.id })}
+            onPermalinkOpen={() => setDetailId(null)}
+          />
         ) : detail.error ? (
           <ErrorNote message={detail.error.message} onRetry={detail.refresh} />
         ) : (
@@ -937,7 +1130,17 @@ function AttemptTimeline({ attempts }: { attempts: Attempt[] }): ReactNode {
   );
 }
 
-function RequestDetail({ log, attempts }: { log: RequestLog; attempts: Attempt[] }): ReactNode {
+function RequestDetail({
+  log,
+  attempts,
+  permalink,
+  onPermalinkOpen,
+}: {
+  log: RequestLog;
+  attempts: Attempt[];
+  permalink: string;
+  onPermalinkOpen: () => void;
+}): ReactNode {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center gap-2">
@@ -967,11 +1170,35 @@ function RequestDetail({ log, attempts }: { log: RequestLog; attempts: Attempt[]
       <section>
         <h3 className="mb-1 text-[11px] font-semibold uppercase tracking-[0.12em] t-subtle">Request</h3>
         <div className="panel-flat divide-y px-3.5 py-1" style={{ borderColor: 'var(--border)' }}>
-          <InfoRow label="Request id" value={<CopyableId value={log.id} truncateAt={22} />} />
+          <InfoRow
+            label="Request id"
+            value={
+              <span className="inline-flex items-center gap-1.5">
+                <CopyableId value={log.id} truncateAt={22} />
+                <Link
+                  to={permalink}
+                  className="btn btn-ghost btn-sm"
+                  title="Filter logs by this request id"
+                  aria-label={`Filter logs by request id ${log.id}`}
+                  onClick={onPermalinkOpen}
+                >
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden />
+                </Link>
+              </span>
+            }
+          />
           <InfoRow label="Model" value={log.model ?? '—'} mono />
           <InfoRow label="Provider" value={log.providerName ?? log.providerId ?? '—'} />
           <InfoRow label="API key" value={log.keyName ?? '—'} />
-          <InfoRow label="Timestamp" value={formatDateTime(log.ts)} />
+          <InfoRow
+            label="Timestamp"
+            value={
+              <span className="inline-flex items-center gap-1.5">
+                <span className="num">{formatDateTime(log.ts)}</span>
+                <CopyButton value={new Date(log.ts).toISOString()} label="Copy timestamp" />
+              </span>
+            }
+          />
           <InfoRow label="Client IP" value={log.clientIp ?? '—'} mono />
           <InfoRow label="User agent" value={log.userAgent ? <span title={log.userAgent}>{log.userAgent.slice(0, 42)}{log.userAgent.length > 42 ? '…' : ''}</span> : '—'} />
         </div>
@@ -1004,4 +1231,43 @@ function RequestDetail({ log, attempts }: { log: RequestLog; attempts: Attempt[]
 function RelativeTime({ ts, intervalMs = 30_000 }: { ts: number | null | undefined; intervalMs?: number }): ReactNode {
   const now = useNow(intervalMs);
   return <>{formatRelative(ts, now)}</>;
+}
+
+/**
+ * WEB-22: sort affordance inside a `<th aria-sort>`. The button carries the click target
+ * so the column stays keyboard operable while the header keeps its table semantics.
+ */
+function SortHeader({
+  label,
+  sortKey,
+  sort,
+  onSort,
+  className = '',
+}: {
+  label: string;
+  sortKey: SortKey;
+  sort: { key: SortKey; dir: SortDirection };
+  onSort: (key: SortKey) => void;
+  className?: string;
+}): ReactNode {
+  const active = sort.key === sortKey;
+  return (
+    <button
+      type="button"
+      className={`inline-flex items-center gap-1 ${className}`}
+      title={`Sort by ${label.toLowerCase()}`}
+      onClick={() => onSort(sortKey)}
+    >
+      {label}
+      {active ? (
+        sort.dir === 'asc' ? (
+          <ArrowUp className="h-3 w-3" aria-hidden />
+        ) : (
+          <ArrowDown className="h-3 w-3" aria-hidden />
+        )
+      ) : (
+        <ArrowUpDown className="h-3 w-3 opacity-40" aria-hidden />
+      )}
+    </button>
+  );
 }

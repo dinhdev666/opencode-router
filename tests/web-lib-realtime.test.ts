@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   LIVE_FRESHNESS_MS,
@@ -6,9 +8,15 @@ import {
   RETRY_MAX_MS,
   createPollFlightGuard,
   createPollOrderGuard,
+  createRetryBackoff,
   isLiveAt,
   nextRetryDelay,
 } from '../web/src/lib/realtime-policy.js';
+
+const realtimeSource = readFileSync(
+  fileURLToPath(new URL('../web/src/lib/realtime.ts', import.meta.url)),
+  'utf8',
+).replace(/\r\n/g, '\n');
 
 describe('C-11 fallback poll ordering', () => {
   it('C-11: an out-of-order response never overwrites the newer value', () => {
@@ -73,6 +81,39 @@ describe('C-11/C-20 reconnect backoff with jitter', () => {
     expect(nextRetryDelay(0, () => -5)).toBe(RETRY_BASE_MS);
     expect(nextRetryDelay(-3, () => 0)).toBe(RETRY_BASE_MS);
     expect(nextRetryDelay(Number.NaN, () => 0)).toBe(RETRY_BASE_MS);
+  });
+});
+
+describe('WEB-17 fallback-poll reconnect reset', () => {
+  it('WEB-17: a successful fallback poll re-arms the first, cheapest retry', () => {
+    const backoff = createRetryBackoff();
+    expect(backoff.attempts()).toBe(0);
+    expect(backoff.next(() => 0)).toBe(RETRY_BASE_MS);
+    expect(backoff.next(() => 0)).toBe(RETRY_BASE_MS * 2);
+    expect(backoff.attempts()).toBe(2);
+
+    backoff.reset();
+
+    expect(backoff.attempts()).toBe(0);
+    expect(backoff.next(() => 0)).toBe(RETRY_BASE_MS);
+  });
+
+  it('WEB-17: without a success the schedule still escalates and caps', () => {
+    const backoff = createRetryBackoff();
+    const delays = [0, 1, 2, 3, 4].map(() => backoff.next(() => 0));
+    expect(delays).toEqual([RETRY_BASE_MS, RETRY_BASE_MS * 2, RETRY_MAX_MS, RETRY_MAX_MS, RETRY_MAX_MS]);
+  });
+
+  it('WEB-17: the hook resets the schedule on open and after a successful poll', () => {
+    expect(realtimeSource).toContain('const retry = createRetryBackoff();');
+    expect(realtimeSource.match(/retry\.reset\(\);/g)?.length ?? 0).toBe(2);
+    // One reset is the SSE `open` handler, the other must follow a published fallback poll.
+    const published = realtimeSource.indexOf('publish({ activeRequests: data.activeRequests');
+    const resetAfterPoll = realtimeSource.indexOf('retry.reset();', published);
+    expect(published).toBeGreaterThanOrEqual(0);
+    expect(resetAfterPoll).toBeGreaterThan(published);
+    // The counter moved into the policy object; the raw attempt must not come back.
+    expect(realtimeSource).not.toContain('retryAttempt');
   });
 });
 

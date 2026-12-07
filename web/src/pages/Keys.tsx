@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { KeyRound, Pencil, Plus, RefreshCw, RotateCcw, Search, ShieldOff, Trash2, TriangleAlert } from 'lucide-react';
 import { PageHeader, SectionCard } from '../components/ui/Card';
 import { Button, IconButton } from '../components/ui/Button';
@@ -42,6 +42,8 @@ export function KeysPage(): ReactNode {
   // W11: the confirm dialog has its own in-flight flag. Reusing `busyId` (also set by the
   // enable/disable toggle) could open it already busy, blocking Escape and the close button.
   const [confirmBusy, setConfirmBusy] = useState(false);
+  /** WEB-4: in-flight ref so a same-tick double submit cannot create two keys. */
+  const creatingRef = useRef(false);
 
   const keys = resource.data?.keys ?? [];
   const filtered = useMemo(() => {
@@ -61,11 +63,14 @@ export function KeysPage(): ReactNode {
   const activeCount = keys.filter((key) => key.enabled && !key.revokedAt).length;
 
   const create = async (): Promise<void> => {
+    // WEB-4: guard against two dispatches in the same render tick (double click / Enter).
+    if (creatingRef.current) return;
     const name = newName.trim();
     if (!name) {
       setNameError('Give the key a name so you can identify it later.');
       return;
     }
+    creatingRef.current = true;
     setCreating(true);
     try {
       const created = await api.keys.create(name);
@@ -78,6 +83,7 @@ export function KeysPage(): ReactNode {
     } catch (cause) {
       toast.error('Could not create key', extractErrorMessage(cause));
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   };

@@ -32,3 +32,14 @@ export function isResourceStale(
   if (!hasData || loadedDeps === null) return false;
   return !sameDeps(loadedDeps, currentDeps);
 }
+
+/**
+ * WEB-2: the exposed `loading` flag. Consumers key their skeleton on `loading`, so a
+ * resource that is loading *and* has no payload to render must report it — including the
+ * re-enable/retry paths, where a background refresh (`refreshing`) runs with `data`
+ * still `null`. Before this, such a resource rendered an empty/"not found" state for the
+ * whole request.
+ */
+export function isResourceLoading(loading: boolean, refreshing: boolean, hasData: boolean): boolean {
+  return loading || (refreshing && !hasData);
+}
