@@ -54,10 +54,10 @@ pnpm smoke                 # boot dist/src/index.js on a free port: /health, /da
 pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check; fails (not SKIP) without Chrome
 ```
 
-`pnpm verify` runs each stage with a budget (mirroring CI's `timeout-minutes`) and forwards
-`SIGINT`/`SIGTERM` to the running child, so Ctrl-C cannot leave an e2e server on the fixed
-ports. The `lint:commits` stage prints an explicit SKIP (exit 0) when the checkout has no
-`origin/main` ref and fails on any real violation.
+`pnpm verify` spawns each stage as its own process-group leader and forwards `SIGINT`/`SIGTERM` to the whole
+group (escalating to `SIGKILL` after a grace period) while waiting for it to exit, so Ctrl-C cannot leave an
+e2e server or a mock upstream on the fixed ports. The `lint:commits` stage prints an explicit SKIP (exit 0)
+when the checkout has no `origin/main` ref and fails on any real violation.
 
 Negative self-tests (they build throw-away fixtures and must reject every bad case; CI runs
 them in the `Lint & test` job):

@@ -193,6 +193,178 @@ export function requireString(value: unknown, field: string): string {
   return parsed;
 }
 
+/* ------------------------------------------------- shared field validators (A9) */
+
+/**
+ * A9: the create/PATCH routes and the settings import must agree on every field cap,
+ * or a self-consistent instance can export a snapshot it cannot import (and an import
+ * could install provider state the admin routes refuse). One constant per field, used
+ * by both paths.
+ */
+export const MAX_PROVIDER_ID_CHARS = 64;
+export const MAX_PROVIDER_NAME_CHARS = 120;
+export const MAX_PROVIDER_PRIORITY = 10_000;
+export const MAX_PROVIDER_BASE_URL_CHARS = 2_000;
+export const MAX_MODEL_ID_CHARS = 200;
+export const MAX_MODEL_NAME_CHARS = 200;
+export const MAX_KEY_NAME_CHARS = 120;
+
+export function assertMaxChars(value: string, field: string, max: number): void {
+  if (value.length > max) {
+    fail(400, 'invalid_request', `${field} must be at most ${max} characters`);
+  }
+}
+
+/** Shared by `POST/PATCH /providers` and the snapshot import. */
+export function providerIdFrom(value: unknown, field = 'id'): string {
+  const id = requireString(value, field);
+  assertNoControlChars(id, field);
+  assertMaxChars(id, field, MAX_PROVIDER_ID_CHARS);
+  return id;
+}
+
+/** Shared by `POST/PATCH /providers` and the snapshot import. */
+export function providerNameFrom(value: unknown, field = 'name'): string {
+  const name = requireString(value, field);
+  assertNoControlChars(name, field);
+  assertMaxChars(name, field, MAX_PROVIDER_NAME_CHARS);
+  return name;
+}
+
+/**
+ * Shared by `POST/PATCH /providers` and the snapshot import: a whole number in
+ * `0..MAX_PROVIDER_PRIORITY`. Fractions are refused on both paths (the import always
+ * refused them; the route used to truncate them).
+ */
+export function priorityFrom(value: unknown, field = 'priority'): number {
+  const parsed = asStrictInt(value);
+  if (parsed === null) fail(400, 'invalid_request', `${field} must be an integer`);
+  if (parsed < 0 || parsed > MAX_PROVIDER_PRIORITY) {
+    fail(400, 'invalid_request', `${field} must be between 0 and ${MAX_PROVIDER_PRIORITY}`);
+  }
+  return parsed;
+}
+
+/** Shared by `POST/PATCH /models` and the snapshot import. */
+export function modelIdFrom(value: unknown, field = 'id'): string {
+  const id = requireString(value, field);
+  assertNoControlChars(id, field);
+  assertMaxChars(id, field, MAX_MODEL_ID_CHARS);
+  return id;
+}
+
+/** Shared by `POST/PATCH /models` and the snapshot import. */
+export function modelNameFrom(value: unknown, field = 'name'): string {
+  const name = requireString(value, field);
+  assertNoControlChars(name, field);
+  assertMaxChars(name, field, MAX_MODEL_NAME_CHARS);
+  return name;
+}
+
+/** Shared by `POST/PATCH /keys` and the snapshot import. */
+export function keyNameFrom(value: unknown, field = 'name'): string {
+  const name = requireString(value, field);
+  assertNoControlChars(name, field);
+  assertMaxChars(name, field, MAX_KEY_NAME_CHARS);
+  return name;
+}
+
+/* ------------------------------------------------- C3 per-key request limits */
+
+/** C3: requests per minute a single gateway key may issue; `0` means unlimited. */
+export const MAX_KEY_RATE_LIMIT_RPM = 100_000;
+/** C3: most model ids one key's allowlist may carry (the column is JSON in one row). */
+export const MAX_KEY_ALLOWED_MODELS = 200;
+/** C3: longest single model id accepted in an allowlist. */
+export const MAX_KEY_ALLOWED_MODEL_CHARS = 200;
+
+/**
+ * Parses an optional request budget. `undefined` means "the field was omitted"; an explicit
+ * `null` is accepted only where a caller treats it as "no value" (the import, which may
+ * carry a field an older build never wrote). Shared by `POST/PATCH /keys` and the import.
+ */
+function parseKeyRateLimit(value: unknown, field: string, allowNull: boolean): number | undefined {
+  if (value === undefined || (allowNull && value === null)) return undefined;
+  const parsed = asStrictInt(value);
+  if (parsed === null) fail(400, 'invalid_request', `${field} must be an integer`);
+  if (parsed < 0 || parsed > MAX_KEY_RATE_LIMIT_RPM) {
+    fail(400, 'invalid_request', `${field} must be between 0 and ${MAX_KEY_RATE_LIMIT_RPM}`);
+  }
+  return parsed;
+}
+
+/**
+ * C3: `PATCH /keys/:id` budget field. Omitted keeps the stored value; any present value
+ * must be a whole number in `0..MAX_KEY_RATE_LIMIT_RPM` (`0` = unlimited).
+ */
+export function keyRateLimitFrom(value: unknown, field = 'rateLimitRpm'): number | undefined {
+  return parseKeyRateLimit(value, field, false);
+}
+
+/** C3: `POST /keys` budget field. Omitted means the default (`0` = unlimited). */
+export function keyRateLimitCreateFrom(value: unknown, field = 'rateLimitRpm'): number {
+  return parseKeyRateLimit(value, field, false) ?? 0;
+}
+
+/** C3: snapshot-import budget field; absent/`null` falls back to the default. */
+export function keyRateLimitImportFrom(value: unknown, field = 'rateLimitRpm', fallback = 0): number {
+  return parseKeyRateLimit(value, field, true) ?? fallback;
+}
+
+/**
+ * C3: a key's exact-model allowlist. Omitted (or `null` when `allowNull`) means "no value";
+ * an empty array clears the allowlist (every model allowed). Every entry must be a
+ * non-empty string of at most `MAX_KEY_ALLOWED_MODEL_CHARS` characters without control
+ * characters, and at most `MAX_KEY_ALLOWED_MODELS` entries are accepted. Duplicates are
+ * collapsed, keeping the first occurrence, so a re-submitted list is stable. Errors name
+ * the entry **position** only — a rejected id is never echoed.
+ */
+function parseKeyAllowedModels(
+  value: unknown,
+  field: string,
+  allowNull: boolean,
+): string[] | undefined {
+  if (value === undefined || (allowNull && value === null)) return undefined;
+  if (!Array.isArray(value)) fail(400, 'invalid_request', `${field} must be an array`);
+  if (value.length > MAX_KEY_ALLOWED_MODELS) {
+    fail(400, 'invalid_request', `${field} must contain at most ${MAX_KEY_ALLOWED_MODELS} model ids`);
+  }
+  const seen = new Set<string>();
+  const models: string[] = [];
+  value.forEach((entry, index) => {
+    const at = `${field}[${index}]`;
+    if (typeof entry !== 'string') fail(400, 'invalid_request', `${at} must be a string`);
+    // Whitespace-only ids are rejected rather than trimmed: the contract is an *exact*
+    // model id, so a value that only looks like one must not be silently normalized.
+    if (entry.trim().length === 0) fail(400, 'invalid_request', `${at} must not be empty`);
+    assertNoControlChars(entry, at);
+    assertMaxChars(entry, at, MAX_KEY_ALLOWED_MODEL_CHARS);
+    if (seen.has(entry)) return;
+    seen.add(entry);
+    models.push(entry);
+  });
+  return models;
+}
+
+/** C3: `PATCH /keys/:id` allowlist. Omitted keeps the stored list. */
+export function keyAllowedModelsFrom(value: unknown, field = 'allowedModels'): string[] | undefined {
+  return parseKeyAllowedModels(value, field, false);
+}
+
+/** C3: `POST /keys` allowlist. Omitted means the empty list (every model allowed). */
+export function keyAllowedModelsCreateFrom(value: unknown, field = 'allowedModels'): string[] {
+  return parseKeyAllowedModels(value, field, false) ?? [];
+}
+
+/** C3: snapshot-import allowlist; absent/`null` falls back to the stored default. */
+export function keyAllowedModelsImportFrom(
+  value: unknown,
+  field = 'allowedModels',
+  fallback: string[] = [],
+): string[] {
+  return parseKeyAllowedModels(value, field, true) ?? fallback;
+}
+
 /**
  * Route-level `bodyLimit` for credential endpoints. The global limit (128 MB by
  * default) exists for media payloads; unauthenticated login must not accept them.
@@ -417,6 +589,8 @@ export function assertApiKey(value: string, field = 'apiKey'): void {
 export function httpBaseUrl(value: unknown): string {
   const url = requireString(value, 'baseUrl');
   assertNoControlChars(url, 'baseUrl');
+  // A9: the same cap the snapshot import applies, so a saved URL always re-imports.
+  assertMaxChars(url, 'baseUrl', MAX_PROVIDER_BASE_URL_CHARS);
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -604,13 +778,20 @@ export function settingTimestamp(ctx: AppContext, key: string): number | null {
 /** AD-23: maximum accepted `/logs?search=` length (the query is a full table scan). */
 export const MAX_LOG_SEARCH_LENGTH = 200;
 
+/**
+ * Every `request_logs.surface` value the admin API accepts as a filter. Kept next to the
+ * parser (not only in the type) so an added gateway surface cannot be filtered out of the
+ * dashboard by accident: the `Surface` union and this list change together.
+ */
+export const SURFACE_VALUES: readonly Surface[] = ['chat', 'responses', 'messages', 'embeddings'];
+
 export function parseLogQuery(request: FastifyRequest): LogQuery {
   const query = queryOf(request);
   const surfaceRaw = asString(query.surface);
   let surface: Surface | null = null;
   if (surfaceRaw) {
-    if (surfaceRaw === 'chat' || surfaceRaw === 'responses' || surfaceRaw === 'messages') surface = surfaceRaw;
-    else fail(400, 'invalid_request', 'surface must be one of chat, responses, messages');
+    if ((SURFACE_VALUES as readonly string[]).includes(surfaceRaw)) surface = surfaceRaw as Surface;
+    else fail(400, 'invalid_request', `surface must be one of ${SURFACE_VALUES.join(', ')}`);
   }
   const limit = query.limit === undefined ? 50 : queryInt(query.limit, 'limit', 1, 500);
   const offset = query.offset === undefined ? 0 : queryInt(query.offset, 'offset', 0, 1_000_000);

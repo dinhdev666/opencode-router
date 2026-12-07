@@ -6,7 +6,7 @@ import { openDatabase, type DbHandle } from '../src/db/index.js';
 import { Repo } from '../src/db/repos.js';
 import type { ProviderRow } from '../src/types.js';
 
-/** Config fixture shared by every unit test: no env, no proxy trust, no private hosts. */
+/** Config fixture shared by every unit test: no env, no proxy trust, no private hosts, no CORS. */
 export function testConfig(dir: string): AppConfig {
   return {
     host: '127.0.0.1',
@@ -22,6 +22,10 @@ export function testConfig(dir: string): AppConfig {
     publicUrl: null,
     trustProxy: false,
     providerAllowPrivateHosts: false,
+    // CORS is opt-in: the default fixture must behave exactly like a pre-CORS deployment.
+    gatewayCorsOrigins: [],
+    // C4: metrics are opt-in too; a fixture without a token must answer 404 on /metrics.
+    metricsToken: null,
   };
 }
 

@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { formatCompact } from '../../lib/format';
+import { describeBar, summariseBars } from '../../lib/chart-summary';
 
 export interface BarDatum {
   label: string;
@@ -15,7 +16,11 @@ const toneColor = {
   err: 'var(--err)',
 } as const;
 
-/** Vertical bar chart with hover highlight and value tooltips. */
+/**
+ * Vertical bar chart with hover highlight and value tooltips. A17: every bar is also a
+ * focusable labelled point and the chart carries a label/value summary, so the data is
+ * reachable with a keyboard or screen reader instead of only on hover.
+ */
 export function Bars({
   data,
   height = 150,
@@ -31,6 +36,7 @@ export function Bars({
 }): ReactNode {
   const [active, setActive] = useState<number | null>(null);
   const max = Math.max(1, ...data.map((datum) => datum.value));
+  const summary = summariseBars(data, formatValue);
 
   if (data.length === 0) {
     return <div className={`flex items-center justify-center text-[12.5px] t-subtle ${className}`} style={{ height }}>{emptyHint}</div>;
@@ -38,17 +44,22 @@ export function Bars({
 
   return (
     <div className={className}>
-      <div className="flex items-end gap-1.5" style={{ height }}>
+      <div className="flex items-end gap-1.5" style={{ height }} role="group" aria-label={`Bar chart — ${summary}`}>
         {data.map((datum, index) => {
           const ratio = datum.value / max;
           const isActive = active === index;
           return (
             <div
               key={`${datum.label}-${index}`}
-              className="group relative flex h-full min-w-0 flex-1 flex-col justify-end"
+              className="group relative flex h-full min-w-0 flex-1 flex-col justify-end rounded-sm"
+              role="img"
+              tabIndex={0}
+              aria-label={describeBar(datum, formatValue)}
+              title={datum.hint ?? describeBar(datum, formatValue)}
               onMouseEnter={() => setActive(index)}
               onMouseLeave={() => setActive(null)}
-              title={datum.hint}
+              onFocus={() => setActive(index)}
+              onBlur={() => setActive(null)}
             >
               {isActive ? (
                 <span className="chart-tip left-1/2 top-0 -translate-x-1/2 -translate-y-1/2">
@@ -67,7 +78,7 @@ export function Bars({
           );
         })}
       </div>
-      <div className="mt-2 flex gap-1.5">
+      <div className="mt-2 flex gap-1.5" aria-hidden>
         {data.map((datum, index) => (
           <span
             key={`${datum.label}-label-${index}`}

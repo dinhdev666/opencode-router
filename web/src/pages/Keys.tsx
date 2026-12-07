@@ -6,19 +6,65 @@ import { EnabledPill, Pill } from '../components/ui/Badge';
 import { CopyButton, CopyableId, Pagination } from '../components/ui/misc';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
 import { ConfirmDialog, Modal } from '../components/ui/Modal';
-import { Field, TextInput } from '../components/ui/Input';
+import { Field, TextArea, TextInput } from '../components/ui/Input';
 import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useResource, useNow } from '../lib/hooks';
 import { formatNumber, formatRelative } from '../lib/format';
-import type { ApiKey } from '../lib/types';
+import type { ApiKey, ApiKeyLimitsInput } from '../lib/types';
+
+/** C3: the server caps, mirrored so the form can fail fast with the same wording. */
+const MAX_RATE_LIMIT_RPM = 100_000;
+const MAX_ALLOWED_MODELS = 200;
+const MAX_ALLOWED_MODEL_CHARS = 200;
 
 type PendingAction =
   | { kind: 'revoke'; key: ApiKey }
   | { kind: 'rotate'; key: ApiKey }
   | { kind: 'delete'; key: ApiKey }
   | null;
+
+/** Splits the allowlist textarea into exact model ids (one per line, blank lines dropped). */
+function modelsFromText(value: string): string[] {
+  return value
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+/** Renders the allowlist textarea for a key's stored list. */
+function modelsToText(models: readonly string[] | undefined): string {
+  return (models ?? []).join('\n');
+}
+
+/**
+ * C3: validates the request budget + allowlist shared by the create and edit forms and
+ * builds the API payload. Returns the payload, or the human-readable error to show.
+ */
+function limitsFromFields(
+  rateLimit: string,
+  modelsText: string,
+): { limits: Required<ApiKeyLimitsInput> } | { error: string } {
+  const raw = rateLimit.trim();
+  let rateLimitRpm = 0;
+  if (raw !== '') {
+    if (!/^\d+$/.test(raw)) return { error: 'Requests per minute must be a whole number (0 = unlimited).' };
+    rateLimitRpm = Number(raw);
+    if (rateLimitRpm > MAX_RATE_LIMIT_RPM) {
+      return { error: `Requests per minute must be between 0 and ${MAX_RATE_LIMIT_RPM}.` };
+    }
+  }
+  const allowedModels = modelsFromText(modelsText);
+  if (allowedModels.length > MAX_ALLOWED_MODELS) {
+    return { error: `List at most ${MAX_ALLOWED_MODELS} model ids.` };
+  }
+  const tooLong = allowedModels.find((model) => model.length > MAX_ALLOWED_MODEL_CHARS);
+  if (tooLong !== undefined) {
+    return { error: `Every model id must be at most ${MAX_ALLOWED_MODEL_CHARS} characters.` };
+  }
+  return { limits: { rateLimitRpm, allowedModels } };
+}
 
 export function KeysPage(): ReactNode {
   useDocumentTitle('API Keys · OpenCode Router');
@@ -31,11 +77,15 @@ export function KeysPage(): ReactNode {
   const [pageSize, setPageSize] = useState(10);
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
+  const [newRateLimit, setNewRateLimit] = useState('');
+  const [newModels, setNewModels] = useState('');
   const [nameError, setNameError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [freshKey, setFreshKey] = useState<{ plaintext: string; key: ApiKey; rotated: boolean } | null>(null);
   const [editing, setEditing] = useState<ApiKey | null>(null);
   const [editName, setEditName] = useState('');
+  const [editRateLimit, setEditRateLimit] = useState('');
+  const [editModels, setEditModels] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
   const [pending, setPending] = useState<PendingAction>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -70,13 +120,20 @@ export function KeysPage(): ReactNode {
       setNameError('Give the key a name so you can identify it later.');
       return;
     }
+    const parsed = limitsFromFields(newRateLimit, newModels);
+    if ('error' in parsed) {
+      setNameError(parsed.error);
+      return;
+    }
     creatingRef.current = true;
     setCreating(true);
     try {
-      const created = await api.keys.create(name);
+      const created = await api.keys.create(name, parsed.limits);
       setFreshKey({ plaintext: created.plaintext, key: created.key, rotated: false });
       setCreateOpen(false);
       setNewName('');
+      setNewRateLimit('');
+      setNewModels('');
       setNameError(null);
       resource.refresh();
       toast.success('API key created', 'Copy the plaintext key now — it is shown only once.');
@@ -86,6 +143,23 @@ export function KeysPage(): ReactNode {
       creatingRef.current = false;
       setCreating(false);
     }
+  };
+
+  const openCreate = (): void => {
+    setNewName('');
+    setNewRateLimit('');
+    setNewModels('');
+    setNameError(null);
+    setCreateOpen(true);
+  };
+
+  const openEdit = (key: ApiKey): void => {
+    setEditing(key);
+    setEditName(key.name);
+    // `0` and an empty list are the "unlimited / all models" sentinels; leave the inputs
+    // blank for them so the form reads as "no restriction" instead of "0 requests".
+    setEditRateLimit(key.rateLimitRpm > 0 ? String(key.rateLimitRpm) : '');
+    setEditModels(modelsToText(key.allowedModels));
   };
 
   const toggleEnabled = async (key: ApiKey): Promise<void> => {
@@ -108,14 +182,19 @@ export function KeysPage(): ReactNode {
       toast.error('Name required', 'Enter a name for this key.');
       return;
     }
+    const parsed = limitsFromFields(editRateLimit, editModels);
+    if ('error' in parsed) {
+      toast.error('Invalid limits', parsed.error);
+      return;
+    }
     setSavingEdit(true);
     try {
-      await api.keys.update(editing.id, { name });
+      await api.keys.update(editing.id, { name, ...parsed.limits });
       setEditing(null);
       resource.refresh();
-      toast.success('Key renamed', name);
+      toast.success('Key updated', name);
     } catch (cause) {
-      toast.error('Rename failed', extractErrorMessage(cause));
+      toast.error('Update failed', extractErrorMessage(cause));
     } finally {
       setSavingEdit(false);
     }
@@ -162,7 +241,7 @@ export function KeysPage(): ReactNode {
               icon={<RefreshCw className={`h-4 w-4 ${resource.refreshing ? 'spin' : ''}`} />}
               onClick={resource.refresh}
             />
-            <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden />} onClick={() => setCreateOpen(true)}>
+            <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden />} onClick={openCreate}>
               Create key
             </Button>
           </>
@@ -226,7 +305,7 @@ export function KeysPage(): ReactNode {
             }
             action={
               keys.length === 0 ? (
-                <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden />} onClick={() => setCreateOpen(true)}>
+                <Button variant="primary" icon={<Plus className="h-4 w-4" aria-hidden />} onClick={openCreate}>
                   Create key
                 </Button>
               ) : null
@@ -241,6 +320,8 @@ export function KeysPage(): ReactNode {
                     <th>Name</th>
                     <th>Key</th>
                     <th>Status</th>
+                    <th>Rate limit</th>
+                    <th>Models</th>
                     <th className="text-right">Requests</th>
                     <th>Last used</th>
                     <th>Created</th>
@@ -273,6 +354,23 @@ export function KeysPage(): ReactNode {
                             <EnabledPill enabled={key.enabled} onLabel="Active" offLabel="Disabled" />
                           )}
                         </td>
+                        {/* C3: the per-key request budget; 0 means unlimited. */}
+                        <td className="num t-fg">
+                          {key.rateLimitRpm > 0 ? `${formatNumber(key.rateLimitRpm)}/min` : <span className="t-subtle">Unlimited</span>}
+                        </td>
+                        {/* C3: an empty allowlist means every model. */}
+                        <td className="t-muted">
+                          {key.allowedModels.length === 0 ? (
+                            <span className="t-subtle">All models</span>
+                          ) : (
+                            <span
+                              className="block max-w-[18rem] truncate"
+                              title={key.allowedModels.join('\n')}
+                            >
+                              {key.allowedModels.join(', ')}
+                            </span>
+                          )}
+                        </td>
                         <td className="text-right num t-fg">{formatNumber(key.requestCount)}</td>
                         <td className="t-muted">{key.lastUsedAt ? formatRelative(key.lastUsedAt, now) : 'never'}</td>
                         <td className="t-muted">{formatRelative(key.createdAt, now)}</td>
@@ -287,14 +385,11 @@ export function KeysPage(): ReactNode {
                               onClick={() => void toggleEnabled(key)}
                             />
                             <IconButton
-                              label="Rename key"
+                              label="Edit key"
                               size="sm"
                               icon={<Pencil className="h-3.5 w-3.5" />}
                               disabled={confirmBusy}
-                              onClick={() => {
-                                setEditing(key);
-                                setEditName(key.name);
-                              }}
+                              onClick={() => openEdit(key)}
                             />
                             {!revoked ? (
                               <IconButton
@@ -351,7 +446,7 @@ export function KeysPage(): ReactNode {
         onClose={() => setCreateOpen(false)}
         title="Create gateway key"
         description="The plaintext key is returned once by the admin API."
-        size="sm"
+        size="md"
         busy={creating}
         footer={
           <>
@@ -364,25 +459,63 @@ export function KeysPage(): ReactNode {
           </>
         }
       >
-        <Field
-          label="Key name"
-          htmlFor="key-name"
-          required
-          error={nameError}
-          hint="Used in logs and the last-used column, e.g. “production-app”."
-        >
-          <TextInput
-            id="key-name"
-            value={newName}
-            autoFocus
-            placeholder="production-app"
-            invalid={Boolean(nameError)}
-            onChange={(event) => {
-              setNewName(event.target.value);
-              setNameError(null);
-            }}
-          />
-        </Field>
+        <div className="space-y-4">
+          <Field
+            label="Key name"
+            htmlFor="key-name"
+            required
+            error={nameError}
+            hint="Used in logs and the last-used column, e.g. “production-app”."
+          >
+            <TextInput
+              id="key-name"
+              value={newName}
+              autoFocus
+              placeholder="production-app"
+              invalid={Boolean(nameError)}
+              onChange={(event) => {
+                setNewName(event.target.value);
+                setNameError(null);
+              }}
+            />
+          </Field>
+          <Field
+            label="Request limit"
+            htmlFor="key-rate-limit"
+            hint="Requests per minute for this key. Leave empty for unlimited."
+          >
+            <TextInput
+              id="key-rate-limit"
+              inputMode="numeric"
+              mono
+              value={newRateLimit}
+              placeholder="0"
+              invalid={Boolean(nameError)}
+              onChange={(event) => {
+                setNewRateLimit(event.target.value);
+                setNameError(null);
+              }}
+            />
+          </Field>
+          <Field
+            label="Model allowlist"
+            htmlFor="key-models"
+            hint="One exact model id per line. Leave empty to allow every model."
+          >
+            <TextArea
+              id="key-models"
+              rows={4}
+              mono
+              value={newModels}
+              placeholder={'opencode/flint-40b-free\nopencode/hy4-flash-free'}
+              invalid={Boolean(nameError)}
+              onChange={(event) => {
+                setNewModels(event.target.value);
+                setNameError(null);
+              }}
+            />
+          </Field>
+        </div>
       </Modal>
 
       <Modal
@@ -426,8 +559,8 @@ export function KeysPage(): ReactNode {
       <Modal
         open={editing !== null}
         onClose={() => setEditing(null)}
-        title="Rename key"
-        size="sm"
+        title="Edit key"
+        size="md"
         busy={savingEdit}
         footer={
           <>
@@ -440,14 +573,44 @@ export function KeysPage(): ReactNode {
           </>
         }
       >
-        <Field label="Key name" htmlFor="key-rename" required>
-          <TextInput
-            id="key-rename"
-            value={editName}
-            autoFocus
-            onChange={(event) => setEditName(event.target.value)}
-          />
-        </Field>
+        <div className="space-y-4">
+          <Field label="Key name" htmlFor="key-rename" required>
+            <TextInput
+              id="key-rename"
+              value={editName}
+              autoFocus
+              onChange={(event) => setEditName(event.target.value)}
+            />
+          </Field>
+          <Field
+            label="Request limit"
+            htmlFor="key-edit-rate-limit"
+            hint="Requests per minute for this key. Leave empty for unlimited."
+          >
+            <TextInput
+              id="key-edit-rate-limit"
+              inputMode="numeric"
+              mono
+              value={editRateLimit}
+              placeholder="0"
+              onChange={(event) => setEditRateLimit(event.target.value)}
+            />
+          </Field>
+          <Field
+            label="Model allowlist"
+            htmlFor="key-edit-models"
+            hint="One exact model id per line. Leave empty to allow every model."
+          >
+            <TextArea
+              id="key-edit-models"
+              rows={4}
+              mono
+              value={editModels}
+              placeholder={'opencode/flint-40b-free\nopencode/hy4-flash-free'}
+              onChange={(event) => setEditModels(event.target.value)}
+            />
+          </Field>
+        </div>
       </Modal>
 
       <ConfirmDialog

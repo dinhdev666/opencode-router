@@ -11,6 +11,7 @@ import {
 // Explicit `.js` extension: the Node-side unit tests (tsconfig.test.json, NodeNext) import
 // this module directly, unlike the bundler-resolved dashboard build.
 import { isResourceLoading, isResourceStale } from './resource-state.js';
+import { copyWithFallback, type CopyEnvironment } from './clipboard.js';
 
 /* --------------------------------------------------------------- resources */
 
@@ -108,7 +109,14 @@ export function useResource<T>(
   }, [enabled, nonce, ...deps]);
 
   useEffect(() => {
-    if (!enabled || !pollMs || pollMs <= 0) return;
+    if (!enabled) {
+      // A19: a resource switched off while the tab was hidden must not carry the stale
+      // "was hidden" flag into its next enabled state — that fired an extra refresh on
+      // top of the re-enable fetch.
+      wasHidden.current = false;
+      return;
+    }
+    if (!pollMs || pollMs <= 0) return;
     // Background tabs stop polling; the first visible tick refreshes immediately so the
     // operator never reads a stale snapshot when they return to the tab.
     if (!visible) {
@@ -299,8 +307,48 @@ export function useDebounced<T>(value: T, delayMs = 300): T {
 
 /* --------------------------------------------------------------- clipboard */
 
-export function useCopy(resetMs = 1600): { copied: boolean; copy: (value: string) => void } {
+export interface CopyState {
+  copied: boolean;
+  /** True after a copy attempt that neither the Clipboard API nor the legacy path completed. */
+  failed: boolean;
+  /** Resolves `true` only when the text actually reached the clipboard. Never rejects. */
+  copy: (value: string) => Promise<boolean>;
+}
+
+/**
+ * A16: the legacy fallback must run inside the click gesture, and its result is the copy
+ * result. `document.execCommand` is deprecated but remains the only synchronous path when
+ * `navigator.clipboard` is missing or refuses (Safari, non-secure context, unfocused tab).
+ */
+function legacyCopy(text: string): boolean {
+  if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false;
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.top = '0';
+  area.style.opacity = '0';
+  document.body.append(area);
+  area.select();
+  area.setSelectionRange(0, area.value.length);
+  try {
+    return document.execCommand('copy') === true;
+  } finally {
+    area.remove();
+  }
+}
+
+function copyEnvironment(): CopyEnvironment {
+  const clipboard = typeof navigator === 'undefined' ? null : navigator.clipboard;
+  return {
+    clipboard: clipboard && typeof clipboard.writeText === 'function' ? clipboard : null,
+    legacyCopy,
+  };
+}
+
+export function useCopy(resetMs = 1600): CopyState {
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
   const timer = useRef<number | null>(null);
 
   useEffect(
@@ -311,38 +359,21 @@ export function useCopy(resetMs = 1600): { copied: boolean; copy: (value: string
   );
 
   const copy = useCallback(
-    (value: string) => {
-      const write = async (): Promise<void> => {
-        try {
-          if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(value);
-            return;
-          }
-        } catch {
-          /* fall through to the legacy path */
-        }
-        const area = document.createElement('textarea');
-        area.value = value;
-        area.style.position = 'fixed';
-        area.style.opacity = '0';
-        document.body.append(area);
-        area.select();
-        try {
-          document.execCommand('copy');
-        } finally {
-          area.remove();
-        }
-      };
-      void write().then(() => {
-        setCopied(true);
-        if (timer.current !== null) window.clearTimeout(timer.current);
-        timer.current = window.setTimeout(() => setCopied(false), resetMs);
-      });
+    async (value: string): Promise<boolean> => {
+      const ok = await copyWithFallback(value, copyEnvironment());
+      setCopied(ok);
+      setFailed(!ok);
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => {
+        setCopied(false);
+        setFailed(false);
+      }, resetMs);
+      return ok;
     },
     [resetMs],
   );
 
-  return { copied, copy };
+  return { copied, failed, copy };
 }
 
 /* ------------------------------------------------------------- misc helpers */

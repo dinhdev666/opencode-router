@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { formatCountdown, formatDuration, formatUptime } from '../web/src/lib/format.js';
+import { formatCountdown, formatDuration, formatUptime, surfaceLabel } from '../web/src/lib/format.js';
 import { pageSizeOptions } from '../web/src/lib/pagination.js';
 import { isResourceLoading } from '../web/src/lib/resource-state.js';
 
@@ -15,6 +15,16 @@ function readSource(relativePath: string): string {
 
 const miscSource = readSource('../web/src/components/ui/misc.tsx');
 const hooksSource = readSource('../web/src/lib/hooks.ts');
+
+describe('C2 surface labels', () => {
+  it('C2: every gateway surface has a friendly label, unknown values fall back to title case', () => {
+    expect(surfaceLabel('chat')).toBe('Chat');
+    expect(surfaceLabel('responses')).toBe('Responses');
+    expect(surfaceLabel('messages')).toBe('Messages');
+    expect(surfaceLabel('embeddings')).toBe('Embeddings');
+    expect(surfaceLabel('something_new')).toBe('Something New');
+  });
+});
 
 describe('WEB-10 formatDuration rounding', () => {
   it('WEB-10: a sub-second value that rounds up never prints 1000ms', () => {

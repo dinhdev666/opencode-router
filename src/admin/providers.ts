@@ -8,17 +8,17 @@ import type { ProviderRow } from '../types.js';
 import {
   HttpError,
   asBool,
-  asInt,
   asString,
   assertApiKey,
-  assertNoControlChars,
   assertPublicProviderUrl,
   audit,
   fail,
   httpBaseUrl,
   jsonBody,
   maskApiKey,
-  requireString,
+  priorityFrom,
+  providerIdFrom,
+  providerNameFrom,
 } from './util.js';
 import {
   SETTING_MODELS_SYNC_PROVIDER_ID,
@@ -78,13 +78,6 @@ function originOf(baseUrl: string): string | null {
   }
 }
 
-function priorityFrom(value: unknown): number {
-  const parsed = asInt(value);
-  if (parsed === null) fail(400, 'invalid_request', 'priority must be an integer');
-  if (parsed < 0 || parsed > 10_000) fail(400, 'invalid_request', 'priority must be between 0 and 10000');
-  return parsed;
-}
-
 function loadProvider(ctx: AppContext, id: string): ProviderRow {
   const provider = ctx.repo.getProvider(id);
   if (!provider) throw new HttpError(404, 'provider_not_found', `Provider "${id}" not found`);
@@ -109,8 +102,9 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
 
   scope.post('/providers', async (request) => {
     const body = jsonBody(request);
-    const name = requireString(body.name, 'name');
-    assertNoControlChars(name, 'name');
+    // A9: the same validators the snapshot import runs, so every route-accepted row
+    // is guaranteed to re-import (and no import path is more permissive).
+    const name = providerNameFrom(body.name);
     const baseUrl = httpBaseUrl(body.baseUrl);
     assertPublicProviderUrl(baseUrl, ctx.config.providerAllowPrivateHosts);
     const apiKey = asString(body.apiKey);
@@ -121,8 +115,9 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     const enabled = body.enabled === undefined ? true : asBool(body.enabled);
     if (enabled === null) fail(400, 'invalid_request', 'enabled must be true or false');
     const priority = body.priority === undefined ? 100 : priorityFrom(body.priority);
-    const id = asString(body.id) ?? undefined;
-    if (id) assertNoControlChars(id, 'id');
+    // Optional: an absent/blank id keeps the repository-generated uuid.
+    const rawId = asString(body.id);
+    const id = rawId === null ? undefined : providerIdFrom(rawId);
     if (id && ctx.repo.getProvider(id)) {
       throw new HttpError(409, 'provider_exists', `Provider "${id}" already exists`);
     }
@@ -139,8 +134,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     const changed: string[] = [];
 
     if (body.name !== undefined) {
-      patch.name = requireString(body.name, 'name');
-      assertNoControlChars(patch.name, 'name');
+      patch.name = providerNameFrom(body.name);
       changed.push('name');
     }
     if (body.baseUrl !== undefined) {

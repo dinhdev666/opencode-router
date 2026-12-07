@@ -4,13 +4,21 @@ import type { ProviderEvent } from '../core/events.js';
 import type { ApiKeyRow, Json, ProviderRow, Surface, Usage } from '../types.js';
 import { ApiError, isRetryableStatus, scrubSecrets, upstreamErrorFrom } from '../util/errors.js';
 import { SseParser } from '../util/sse.js';
-import { upstreamFetch, type UpstreamResponse } from '../util/upstream.js';
+import {
+  upstreamFetch,
+  ERROR_BODY_MAX_BYTES,
+  readCappedBody,
+  readTruncatedText,
+  type UpstreamResponse,
+} from '../util/upstream.js';
+import { corsResponseHeaders } from './cors.js';
 import { forwardHeaders } from './forward-headers.js';
 import { sendApiError } from './errors.js';
 import { emitProvider, newAttempt, recordRequestLog } from './logging.js';
 import { normalizeBody } from './normalize.js';
 import { gatewayState } from './preauth.js';
 import { orderProviders, parseRotationStrategy } from './rotation.js';
+import { securityHeaders } from './security-headers.js';
 import { emptyUsage, extractUsageFromFrame, extractUsageFromJson, mergeUsage } from './usage.js';
 
 export interface ProxyRoute {
@@ -18,6 +26,14 @@ export interface ProxyRoute {
   surface: Surface;
   upstreamPath: string;
   countTokens?: boolean;
+  /**
+   * C2: a surface with no streaming mode at all (`/v1/embeddings`). The request is always
+   * handled by the buffered path, so an upstream `text/event-stream` answer is the
+   * documented retryable `502 upstream_unexpected_stream` instead of being forwarded to a
+   * client that never asked for SSE. The client body is still forwarded unchanged (a
+   * stray `stream` field is the client's own input, not the gateway's to rewrite).
+   */
+  buffered?: boolean;
 }
 
 /** Hard cap on one unterminated SSE frame (GW-05); prevents unbounded buffering. */
@@ -55,6 +71,9 @@ const PROXY_ROUTES: ProxyRoute[] = [
     countTokens: true,
   },
   { url: '/v1/messages', surface: 'messages', upstreamPath: '/messages' },
+  // C2: OpenAI Embeddings. Buffered-only (see `ProxyRoute.buffered`); usage is read from
+  // `prompt_tokens`/`total_tokens`, so the row's `output_tokens` stays 0.
+  { url: '/v1/embeddings', surface: 'embeddings', upstreamPath: '/embeddings', buffered: true },
   {
     url: '/v1/messages/count_tokens',
     surface: 'messages',
@@ -419,9 +438,14 @@ export function unsupportedParameterName(status: number, body: string): string |
   return COMPAT_STRIP_PARAMS.find((param) => haystack.includes(param)) ?? null;
 }
 
-async function readResponseText(response: Response): Promise<string> {
+/**
+ * A3: reads an upstream error body through a byte cap. Only ~500 characters are ever
+ * surfaced, so a broken/hostile provider cannot make the router buffer megabytes per
+ * failed attempt; the prefix is enough for `upstreamErrorFrom` to map the envelope.
+ */
+async function readResponseText(response: Response, maxBytes: number): Promise<string> {
   try {
-    return await response.text();
+    return await readTruncatedText(response, maxBytes);
   } catch {
     return '';
   }
@@ -443,6 +467,8 @@ interface AttemptOptions {
   body: Json;
   /** Streaming chat needs an SSE accept header when the client did not send one. */
   stream: boolean;
+  /** A3: byte ceiling for reading an upstream error body (min of setting / built-in cap). */
+  errorBodyMaxBytes: number;
 }
 
 async function runAttempt(
@@ -480,8 +506,9 @@ async function runAttempt(
     }
 
     // The error body is fully read here, so the upstream timeout/abort wiring is
-    // released before the failover decision (FIX-04 keeps no stray timers).
-    const text = await readResponseText(upstream.response);
+    // released before the failover decision (FIX-04 keeps no stray timers). A3: the
+    // read is byte-capped because only the leading characters are ever surfaced.
+    const text = await readResponseText(upstream.response, options.errorBodyMaxBytes);
     disposeUpstream(upstream);
     const mapped =
       upstream.status >= 300 && upstream.status < 400
@@ -800,6 +827,12 @@ interface StreamContext {
   guard: RequestGuard;
   /** Idle gap allowed between upstream chunks before the stream is aborted. */
   idleMs: number;
+  /**
+   * C1: the CORS response headers for this request (empty unless the caller sent an
+   * allowlisted `Origin`). A hijacked head bypasses the `onSend` hook, so it must carry
+   * them itself.
+   */
+  cors: Record<string, string>;
 }
 
 async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
@@ -848,7 +881,11 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
         'cache-control': 'no-cache',
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
+        // A7: a hijacked reply bypasses the global `onSend` hook, so the router-owned
+        // head must carry the same static security headers as every other response.
+        ...securityHeaders(),
         ...routerHeaders(provider, requestId, attempts),
+        ...input.cors,
       }),
     );
     // Hijack only after `writeHead` accepted every header value, so a throwing write can
@@ -860,33 +897,26 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   };
 
   const body = upstream.response.body;
-  if (!body) {
-    try {
-      writeHead();
-      reply.raw.end();
-    } catch (error) {
-      disposeUpstream(upstream);
-      return surfaceFailure({
-        status: preBodyWriteFailureStatus(upstream.status),
-        retryable: false,
-        providerFailure: false,
-        errorCode: 'response_write_failed',
-        errorMessage: error instanceof Error ? error.message : String(error),
-      });
+  if (!body || upstream.status === 204) {
+    // A6: a bodyless status (204) can never produce a frame, so it must not be booked
+    // as a provider success (SPEC §2.1 step 9 requires the first frame to be forwarded).
+    // Nothing was written yet, so the documented retryable `upstream_not_streaming`
+    // failure can still fail over to the next provider.
+    if (body) {
+      try {
+        await body.cancel();
+      } catch {
+        /* body already gone */
+      }
     }
     disposeUpstream(upstream);
-    return {
-      status: upstream.status,
-      ok: true,
-      aborted: false,
-      timedOut: false,
-      retryable: false,
-      providerFailure: false,
-      ttfbMs: null,
-      usage,
-      errorCode: null,
-      errorMessage: null,
-    };
+    return surfaceFailure({
+      status: 502,
+      retryable: true,
+      providerFailure: true,
+      errorCode: 'upstream_not_streaming',
+      errorMessage: `Upstream provider "${provider.name}" answered HTTP ${upstream.status} without a streaming body.`,
+    });
   }
 
   const reader = body.getReader();
@@ -1198,10 +1228,12 @@ async function jsonSurface(
   requestId: string,
   provider: ProviderRow,
   upstream: UpstreamResponse,
+  guard: RequestGuard,
   attempts: number,
   ttfbMs: number,
   maxBytes: number,
   extractUsage: boolean,
+  cors: Record<string, string>,
 ): Promise<SurfaceOutcome> {
   // G1 inverse: a provider that streams when the client asked for JSON would be
   // buffered whole and re-served as one JSON body containing raw SSE text. Nothing was
@@ -1224,19 +1256,35 @@ async function jsonSurface(
   }
   let buffer: Buffer;
   try {
-    // A-06: refuse an upstream that already declares an oversized body before it is
-    // buffered at all; the cap is opt-in (`0` = unlimited).
-    const declared = Number(upstream.headers.get('content-length'));
-    if (maxBytes > 0 && Number.isFinite(declared) && declared > maxBytes) {
-      try {
-        await upstream.response.body?.cancel();
-      } catch {
-        /* body already gone */
-      }
+    // A2: a non-zero cap streams the body through a byte counter (and the declared
+    // `content-length` fast path inside the reader), so a chunked oversized body is
+    // aborted as soon as the cap is crossed instead of after being fully buffered.
+    buffer =
+      maxBytes > 0
+        ? await readCappedBody(upstream.response, maxBytes)
+        : Buffer.from(await upstream.response.arrayBuffer());
+  } catch (error) {
+    // A1: a client disconnect is the client's fault, not a provider fault. Without this
+    // check the guard's abort surfaces as `upstream_body_failed` and cools a healthy
+    // provider down; the streaming path already classifies it as `client_aborted`/499.
+    if (guard.aborted || upstream.abortReason === 'client aborted') {
+      return {
+        status: 499,
+        ok: false,
+        aborted: true,
+        timedOut: false,
+        retryable: false,
+        providerFailure: false,
+        ttfbMs,
+        usage: emptyUsage(),
+        errorCode: 'client_aborted',
+        errorMessage: 'Client aborted the request.',
+      };
+    }
+    // A2: the capped reader aborts the upstream and signals the documented outcome.
+    if (error instanceof ApiError && error.code === 'upstream_response_too_large') {
       return tooLargeOutcome(ttfbMs, maxBytes);
     }
-    buffer = Buffer.from(await upstream.response.arrayBuffer());
-  } catch (error) {
     // Nothing has been written to the client yet, so the caller can still return
     // an error response; a timeout must not surface as the upstream's 2xx status.
     const timedOut = isTimeoutReason(upstream.abortReason);
@@ -1272,7 +1320,11 @@ async function jsonSurface(
   const headers = forwardedResponseHeaders(upstream.headers, {
     'content-type': upstream.headers.get('content-type') ?? 'application/json',
     'content-length': String(body.byteLength),
+    // A7: hijacked replies skip the global `onSend` hook, so the router-owned head
+    // carries the same static security headers as every other response.
+    ...securityHeaders(),
     ...routerHeaders(provider, requestId, attempts),
+    ...cors,
   });
   try {
     // Write the head first: if a header value is rejected, nothing was sent and the
@@ -1439,7 +1491,9 @@ async function handleProxyRequest(
         param: 'stream',
       });
     }
-    stream = route.countTokens === true ? false : body.stream === true;
+    // A token counter and the buffered-only embeddings surface are never negotiated as
+    // streaming, whatever the client body says.
+    stream = route.countTokens === true || route.buffered === true ? false : body.stream === true;
 
     const allowUnknown = ctx.repo.getBool('model_allow_unknown');
     const providers = ctx.repo.listProviders().filter((candidate) => candidate.enabled);
@@ -1464,6 +1518,17 @@ async function handleProxyRequest(
         'not_found_error',
         `Model "${modelId}" is not available. Add or enable it in the dashboard (Models tab), or set model_allow_unknown=true.`,
         { code: 'model_not_found', param: 'model' },
+      );
+    }
+    // C3: a key with an allowlist may only call the exact model ids it lists. The registry
+    // check above still wins, so an unknown model stays a 404; this rejection happens
+    // before any provider is selected and therefore burns no attempt and no cooldown.
+    const allowedModels = state.key?.allowedModels ?? [];
+    if (allowedModels.length > 0 && !allowedModels.includes(modelId)) {
+      throw new ApiError(
+        'permission_error',
+        `This API key is not allowed to use model "${modelId}".`,
+        { status: 403, code: 'model_not_allowed', param: 'model' },
       );
     }
 
@@ -1491,9 +1556,18 @@ async function handleProxyRequest(
     const upstreamResponseMaxBytes = parseUpstreamResponseMaxBytes(
       ctx.repo.getSetting('upstream_response_max_bytes'),
     );
+    // A3: an upstream *error* body only needs its leading characters (the mapped message
+    // is clamped to 500), so it is read through the same cap bounded by a small ceiling.
+    const upstreamErrorBodyMaxBytes =
+      upstreamResponseMaxBytes > 0
+        ? Math.min(upstreamResponseMaxBytes, ERROR_BODY_MAX_BYTES)
+        : ERROR_BODY_MAX_BYTES;
     const strategy = parseRotationStrategy(ctx.repo.getSetting('rotation_strategy'));
     const requestHeaders = forwardHeaders(request.headers, { acceptJson: !stream || route.countTokens === true });
 
+    // C1: computed once, then handed to both hijacked write paths (the `onSend` hook
+    // cannot reach a head the router writes itself).
+    const corsHeaders = corsResponseHeaders(ctx.config.gatewayCorsOrigins, request.headers);
     guard = createRequestGuard(request, reply);
     // G3: the sync-maintained owner (`models.provider_id`) is NOT applied up front. A
     // shared synced catalog would be pinned to the syncing provider, so rotation stays
@@ -1560,6 +1634,7 @@ async function handleProxyRequest(
         rawBody: upstreamBody === null ? rawBody : null,
         body: normalizedBody,
         stream,
+        errorBodyMaxBytes: upstreamErrorBodyMaxBytes,
       });
 
       // Upstream compatibility retry. `prompt_cache_key` only routes prompt caching, so a
@@ -1601,6 +1676,7 @@ async function handleProxyRequest(
           rawBody: null,
           body: compatBody,
           stream,
+          errorBodyMaxBytes: upstreamErrorBodyMaxBytes,
         });
       }
 
@@ -1633,6 +1709,7 @@ async function handleProxyRequest(
               requestStartedAt: startedAt,
               guard,
               idleMs: streamIdleMs,
+              cors: corsHeaders,
             })
           : await jsonSurface(
               reply,
@@ -1640,11 +1717,13 @@ async function handleProxyRequest(
               requestId,
               fresh,
               attempt.response,
+              guard,
               attempts,
               attempt.latencyMs,
               upstreamResponseMaxBytes,
               // G18: `/messages/count_tokens` returns a token count, not a generation.
               route.countTokens !== true,
+              corsHeaders,
             );
         usage = outcome.usage;
         ttfbMs = outcome.ttfbMs;

@@ -131,7 +131,9 @@ pull request that passes the required checks.
    ```
    The enforcement scripts have negative self-tests (`pnpm self-test:docs`,
    `pnpm self-test:commits`, or the `--self-test` flags); they must exit 0 and must exit
-   non-zero when a fixture is deliberately broken. `--self-test-invert <case>` deliberately
+   non-zero when a fixture is deliberately broken. Each one also enforces a fixture floor (docs 19, env 7,
+   commits 11 cases) and that every expected case name registered and ran, so an emptied or truncated fixture
+   list fails instead of reporting success vacuously. `--self-test-invert <case>` deliberately
    flips one case and must fail — that proves the self-test can still detect a regression.
    CI runs them in `Lint & test`, and `pnpm verify` runs them too so a broken checker fails locally.
 4. Push the branch and open a PR:

@@ -162,6 +162,18 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
 
     const connect = (): void => {
       if (disposed) return;
+      // A19: a reconnect must not orphan a still-open stream. Today `connect()` is only
+      // re-entered after the error handler closed it, but any future retry path that calls
+      // it while a stream is live would leak the old connection and its listeners.
+      if (source) {
+        const previous = source;
+        source = null;
+        try {
+          previous.close();
+        } catch {
+          /* already closed */
+        }
+      }
       setMode((current) => (current === 'sse' ? current : 'connecting'));
       let stream: EventSource;
       try {

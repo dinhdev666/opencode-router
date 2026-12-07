@@ -45,6 +45,13 @@ import {
   type LogTimeMode,
 } from '../lib/log-filter';
 import { SURFACES, type Attempt, type LogQuery, type RequestLog } from '../lib/types';
+import {
+  ariaSortFor as logAriaSort,
+  sortLogs,
+  toggleSort as toggleLogSort,
+  type LogSort,
+  type LogSortKey,
+} from '../lib/log-sort';
 
 /** Poll-fallback tail cadence; matches the realtime poll interval. */
 const TAIL_POLL_MS = 5_000;
@@ -60,22 +67,6 @@ function withSince(query: LogQuery, range: LogRangeFilter): LogQuery {
 }
 
 /* --------------------------------------------------- table sorting (WEB-22) */
-
-type SortKey = 'ts' | 'status' | 'latencyMs' | 'totalTokens';
-type SortDirection = 'asc' | 'desc';
-
-function sortValue(log: RequestLog, key: SortKey): number | null {
-  switch (key) {
-    case 'ts':
-      return log.ts;
-    case 'status':
-      return log.status;
-    case 'latencyMs':
-      return log.latencyMs;
-    case 'totalTokens':
-      return log.totalTokens;
-  }
-}
 
 /** One individually dismissible active-filter chip (WEB-16). */
 interface ActiveFilterChip {
@@ -158,7 +149,7 @@ export function LogsPage(): ReactNode {
   const [exporting, setExporting] = useState<'json' | 'csv' | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [pendingNew, setPendingNew] = useState(0);
-  const [sort, setSort] = useState<{ key: SortKey; dir: SortDirection }>({ key: 'ts', dir: 'desc' });
+  const [sort, setSort] = useState<LogSort>({ key: 'ts', dir: 'desc' });
   const tailTimer = useRef<number | null>(null);
   const lastTailRefresh = useRef(0);
   const seenFeedKey = useRef('');
@@ -253,25 +244,13 @@ export function LogsPage(): ReactNode {
 
   // WEB-22: the server order (ts desc) is kept as-is; any other sort is client-side over
   // the rows already fetched, which is enough for the 10–100 row page sizes.
-  const sortedLogs = useMemo(() => {
-    if (sort.key === 'ts' && sort.dir === 'desc') return logs;
-    const direction = sort.dir === 'asc' ? 1 : -1;
-    return [...logs].sort((left, right) => {
-      const a = sortValue(left, sort.key);
-      const b = sortValue(right, sort.key);
-      if (a === b) return 0;
-      if (a === null) return 1;
-      if (b === null) return -1;
-      return a < b ? -direction : direction;
-    });
-  }, [logs, sort]);
+  const sortedLogs = useMemo(() => sortLogs(logs, sort), [logs, sort]);
 
-  const toggleSort = (key: SortKey): void => {
-    setSort((current) => (current.key === key ? { key, dir: current.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: 'desc' }));
+  const toggleSort = (key: LogSortKey): void => {
+    setSort((current) => toggleLogSort(current, key));
   };
 
-  const ariaSortFor = (key: SortKey): 'ascending' | 'descending' | 'none' =>
-    sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+  const ariaSortFor = (key: LogSortKey): 'ascending' | 'descending' | 'none' => logAriaSort(sort, key);
 
   // The server accepts an integer 1..3650 for /logs/prune; validate the same bounds
   // inline so the dialog cannot post a value that comes back as 400.
@@ -812,7 +791,7 @@ export function LogsPage(): ReactNode {
             description={
               activeFilters.length > 0
                 ? 'Widen the filters or clear them to see the full request history.'
-                : 'Traffic to /v1/chat/completions, /v1/responses and /v1/messages is recorded here.'
+                : 'Traffic to /v1/chat/completions, /v1/responses, /v1/messages and /v1/embeddings is recorded here.'
             }
             action={
               activeFilters.length > 0 ? (
@@ -1245,9 +1224,9 @@ function SortHeader({
   className = '',
 }: {
   label: string;
-  sortKey: SortKey;
-  sort: { key: SortKey; dir: SortDirection };
-  onSort: (key: SortKey) => void;
+  sortKey: LogSortKey;
+  sort: LogSort;
+  onSort: (key: LogSortKey) => void;
   className?: string;
 }): ReactNode {
   const active = sort.key === sortKey;

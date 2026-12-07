@@ -1,7 +1,14 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiError } from '../src/util/errors.js';
-import { joinUrl, readJsonBody, redactUrl, upstreamFetch } from '../src/util/upstream.js';
+import {
+  joinUrl,
+  readCappedBody,
+  readJsonBody,
+  readTruncatedText,
+  redactUrl,
+  upstreamFetch,
+} from '../src/util/upstream.js';
 
 interface TestServer {
   base: string;
@@ -437,6 +444,79 @@ describe('readJsonBody size cap (A4)', () => {
   });
 });
 
+describe('capped body reads (A2/A3)', () => {
+  it('A2: readCappedBody aborts a chunked body as soon as the cap is crossed', async () => {
+    let written = 0;
+    let closed = false;
+    const server = await listen((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.on('close', () => {
+        closed = true;
+      });
+      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      const pump = (): void => {
+        if (res.destroyed || res.writableEnded) return;
+        res.write(chunk);
+        written += chunk.length;
+        setTimeout(pump, 1);
+      };
+      pump();
+    });
+    const upstream = await upstreamFetch({ baseUrl: server.base, apiKey: 'k', path: '/x', body: {} });
+    const error = await readCappedBody(upstream.response, 1_024).catch((caught: unknown) => caught);
+    upstream.dispose();
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe('upstream_response_too_large');
+    const deadline = Date.now() + 3_000;
+    while (!closed && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(closed).toBe(true);
+    // The whole body would be many MiB; the cap must cancel the upstream long before.
+    expect(written).toBeLessThan(2 * 1024 * 1024);
+  });
+
+  it('A2: keeps the accepted body byte-identical and the declared-length fast path', async () => {
+    const payload = Buffer.from('{"id":"x","pad":"' + 'y'.repeat(500) + '"}');
+    const server = await listen((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(payload.length) });
+      res.end(payload);
+    });
+    const upstream = await upstreamFetch({ baseUrl: server.base, apiKey: 'k', path: '/x', body: {} });
+    await expect(readCappedBody(upstream.response, 1_024)).resolves.toEqual(payload);
+    upstream.dispose();
+
+    const declaredServer = await listen((_req, res) => {
+      // A declared body larger than the cap must be refused before it is read.
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '9999' });
+      res.end('{"id":"x"}');
+    });
+    const declared = await upstreamFetch({ baseUrl: declaredServer.base, apiKey: 'k', path: '/x', body: {} });
+    const error = await readCappedBody(declared.response, 1_024).catch((caught: unknown) => caught);
+    declared.dispose();
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe('upstream_response_too_large');
+  });
+
+  it('A3: readTruncatedText returns a bounded prefix instead of the whole error body', async () => {
+    let written = 0;
+    const server = await listen((_req, res) => {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      const chunk = Buffer.alloc(64 * 1024, 0x62);
+      const pump = (): void => {
+        if (res.destroyed || res.writableEnded) return;
+        res.write(chunk);
+        written += chunk.length;
+        setTimeout(pump, 1);
+      };
+      pump();
+    });
+    const upstream = await upstreamFetch({ baseUrl: server.base, apiKey: 'k', path: '/x', body: {} });
+    const text = await readTruncatedText(upstream.response, 4_096);
+    upstream.dispose();
+    expect(text).toHaveLength(4_096);
+    expect(written).toBeLessThan(2 * 1024 * 1024);
+  });
+});
+
 describe('redactUrl (GW-12)', () => {
   it('drops userinfo and query string', () => {
     expect(redactUrl('https://user:pass@host.example/v1/chat/completions?key=secret')).toBe(
@@ -464,5 +544,18 @@ describe('redactUrl (GW-12)', () => {
     expect(message).not.toContain('user:pass');
     expect(message).not.toContain('secret');
     expect(message).toContain('127.0.0.1:1');
+  });
+
+  it('A5: clamps a connection error composed from a multi-KB provider URL', async () => {
+    const error = await upstreamFetch({
+      baseUrl: `http://127.0.0.1:1/${'p'.repeat(8_000)}`,
+      apiKey: 'k',
+      path: '/chat/completions',
+      body: {},
+      timeoutMs: 1_000,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    // SPEC §2.6 promises the 500-char clamp for every message; this producer used to bypass it.
+    expect((error as ApiError).message.length).toBeLessThanOrEqual(500);
   });
 });

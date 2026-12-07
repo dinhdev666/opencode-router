@@ -6,6 +6,12 @@ import {
   assertPublicProviderUrl,
   csvEscape,
   httpBaseUrl,
+  keyAllowedModelsCreateFrom,
+  keyAllowedModelsFrom,
+  keyAllowedModelsImportFrom,
+  keyRateLimitCreateFrom,
+  keyRateLimitFrom,
+  keyRateLimitImportFrom,
   maskApiKey,
   queryInt,
   queryTimestamp,
@@ -197,6 +203,69 @@ describe('assertNoControlChars', () => {
     expect(() => assertNoControlChars('openrouter/1.0 (linux)', 'upstream_user_agent')).not.toThrow();
     for (const value of ['a\r', 'a\n', 'a\r\nb', 'a\u0000b', 'a\u007fb']) {
       expect(() => assertNoControlChars(value, 'name'), JSON.stringify(value)).toThrow(HttpError);
+    }
+  });
+});
+describe('C3: per-key rate limit validator', () => {
+  it('accepts the documented 0..100000 range and canonicalizes numeric strings', () => {
+    expect(keyRateLimitCreateFrom(undefined)).toBe(0);
+    for (const value of [0, 1, 100_000, '60']) {
+      expect(keyRateLimitCreateFrom(value), String(value)).toBe(Number(value));
+    }
+    expect(keyRateLimitFrom(42)).toBe(42);
+    expect(keyRateLimitFrom(undefined)).toBeUndefined();
+    // The import path treats an absent/null field as "not in this snapshot".
+    expect(keyRateLimitImportFrom(undefined)).toBe(0);
+    expect(keyRateLimitImportFrom(null)).toBe(0);
+    expect(keyRateLimitImportFrom(null, 'rateLimitRpm', 7)).toBe(7);
+  });
+
+  it('rejects out-of-range, fractional and non-numeric values without echoing them', () => {
+    for (const value of [100_001, -1, 1.5, 'lots', true, {}, Number.POSITIVE_INFINITY]) {
+      for (const parse of [keyRateLimitCreateFrom, keyRateLimitFrom]) {
+        expect(() => parse(value), String(value)).toThrow(HttpError);
+      }
+    }
+    // Routes do not accept an explicit null: it is not an integer.
+    expect(() => keyRateLimitFrom(null)).toThrow(HttpError);
+    expect(() => keyRateLimitCreateFrom(null)).toThrow(HttpError);
+    try {
+      keyRateLimitFrom(100_001);
+    } catch (error) {
+      expect((error as HttpError).code).toBe('invalid_request');
+      expect((error as HttpError).message).not.toContain('100001');
+    }
+  });
+});
+
+describe('C3: per-key allowlist validator', () => {
+  it('collapses duplicates, keeps order and treats omitted as the default', () => {
+    expect(keyAllowedModelsCreateFrom(undefined)).toEqual([]);
+    expect(keyAllowedModelsFrom(undefined)).toBeUndefined();
+    expect(keyAllowedModelsImportFrom(undefined)).toEqual([]);
+    expect(keyAllowedModelsImportFrom(null, 'allowedModels', ['kept/model'])).toEqual(['kept/model']);
+    expect(keyAllowedModelsFrom(['a/model', 'b/model', 'a/model'])).toEqual(['a/model', 'b/model']);
+    expect(keyAllowedModelsFrom([])).toEqual([]);
+    expect(keyAllowedModelsFrom(['m'.repeat(200)])).toEqual(['m'.repeat(200)]);
+  });
+
+  it('accepts exactly 200 entries and rejects 201', () => {
+    const many = Array.from({ length: 200 }, (_, index) => `model/${index}`);
+    expect(keyAllowedModelsFrom(many)).toHaveLength(200);
+    expect(() => keyAllowedModelsFrom([...many, 'model/extra'])).toThrow(HttpError);
+  });
+
+  it('rejects malformed entries with an invalid_request error that names only the index', () => {
+    const cases: unknown[] = ['model/a', ['model/a', 7], [''], ['   '], ['model/a\u0000b'], ['m'.repeat(201)]];
+    for (const value of cases) {
+      expect(() => keyAllowedModelsFrom(value), JSON.stringify(value)).toThrow(HttpError);
+      try {
+        keyAllowedModelsFrom(value);
+      } catch (error) {
+        expect((error as HttpError).code).toBe('invalid_request');
+        // Position-only messages: a rejected id is never reflected back.
+        expect((error as HttpError).message).not.toContain('model/a');
+      }
     }
   });
 });

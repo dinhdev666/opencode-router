@@ -9,8 +9,9 @@ import {
   type ReactNode,
 } from 'react';
 import { CircleCheck, CircleX, Info, TriangleAlert, X } from 'lucide-react';
+import { TOAST_LIFETIME, nextToasts, type ToastTone } from '../../lib/toast-policy';
 
-export type ToastTone = 'success' | 'error' | 'info' | 'warning';
+export type { ToastTone };
 
 interface ToastItem {
   id: number;
@@ -27,14 +28,16 @@ interface ToastApi {
   warning: (title: string, message?: string) => void;
 }
 
-const ToastContext = createContext<ToastApi | null>(null);
+interface TimerEntry {
+  timer: number | null;
+  /** Wall-clock deadline of the pending auto-dismiss while it is running. */
+  expiresAt: number;
+  /** Time left when the toast was paused (used to resume without restarting the delay). */
+  remainingMs: number;
+  lifetimeMs: number;
+}
 
-const LIFETIME: Record<ToastTone, number> = {
-  success: 4200,
-  info: 4200,
-  warning: 6000,
-  error: 8000,
-};
+const ToastContext = createContext<ToastApi | null>(null);
 
 const ICONS: Record<ToastTone, ReactNode> = {
   success: <CircleCheck className="h-4 w-4" style={{ color: 'var(--ok)' }} aria-hidden />,
@@ -46,30 +49,75 @@ const ICONS: Record<ToastTone, ReactNode> = {
 export function ToastProvider({ children }: { children: ReactNode }): ReactNode {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const nextId = useRef(1);
-  const timers = useRef(new Map<number, number>());
+  const timers = useRef(new Map<number, TimerEntry>());
 
-  const dismiss = useCallback((id: number) => {
-    setToasts((current) => current.filter((toast) => toast.id !== id));
-    const timer = timers.current.get(id);
-    if (timer !== undefined) {
-      window.clearTimeout(timer);
-      timers.current.delete(id);
-    }
+  const clearTimer = useCallback((id: number): void => {
+    const entry = timers.current.get(id);
+    if (entry?.timer != null) window.clearTimeout(entry.timer);
+    timers.current.delete(id);
+  }, []);
+
+  const dismiss = useCallback(
+    (id: number) => {
+      setToasts((current) => current.filter((toast) => toast.id !== id));
+      clearTimer(id);
+    },
+    [clearTimer],
+  );
+
+  // `scheduleDismiss` must not close over a stale `dismiss`; the ref keeps it current.
+  const dismissRef = useRef(dismiss);
+  dismissRef.current = dismiss;
+
+  const scheduleDismiss = useCallback((id: number, tone: ToastTone): void => {
+    const lifetimeMs = TOAST_LIFETIME[tone];
+    const timer = window.setTimeout(() => dismissRef.current(id), lifetimeMs);
+    timers.current.set(id, { timer, expiresAt: Date.now() + lifetimeMs, remainingMs: lifetimeMs, lifetimeMs });
+  }, []);
+
+  /** Pausing keeps the remaining delay so the operator can read a long error message. */
+  const pause = useCallback((id: number): void => {
+    const entry = timers.current.get(id);
+    if (!entry || entry.timer === null) return;
+    window.clearTimeout(entry.timer);
+    entry.timer = null;
+    entry.remainingMs = Math.max(0, entry.expiresAt - Date.now());
+  }, []);
+
+  const resume = useCallback((id: number): void => {
+    const entry = timers.current.get(id);
+    if (!entry || entry.timer !== null) return;
+    const remaining = entry.remainingMs > 0 ? entry.remainingMs : entry.lifetimeMs;
+    entry.expiresAt = Date.now() + remaining;
+    entry.timer = window.setTimeout(() => dismissRef.current(id), remaining);
   }, []);
 
   const push = useCallback(
     (tone: ToastTone, title: string, message?: string) => {
       const id = nextId.current++;
-      setToasts((current) => [...current, { id, tone, title, message }].slice(-4));
-      const timer = window.setTimeout(() => dismiss(id), LIFETIME[tone]);
-      timers.current.set(id, timer);
+      setToasts((current) => nextToasts(current, { id, tone, title, message }).visible);
+      scheduleDismiss(id, tone);
     },
-    [dismiss],
+    [scheduleDismiss],
   );
+
+  // A19: an evicted toast (or one dismissed by its own timer) owns no rendered element, so
+  // its timer map entry must not linger until the 8 s error lifetime expires.
+  useEffect(() => {
+    const present = new Set(toasts.map((toast) => toast.id));
+    for (const id of [...timers.current.keys()]) {
+      if (present.has(id)) continue;
+      const entry = timers.current.get(id);
+      if (entry?.timer != null) window.clearTimeout(entry.timer);
+      timers.current.delete(id);
+    }
+  }, [toasts]);
 
   useEffect(
     () => () => {
-      for (const timer of timers.current.values()) window.clearTimeout(timer);
+      for (const entry of timers.current.values()) {
+        if (entry.timer !== null) window.clearTimeout(entry.timer);
+      }
       timers.current.clear();
     },
     [],
@@ -91,7 +139,18 @@ export function ToastProvider({ children }: { children: ReactNode }): ReactNode 
       {children}
       <div className="toast-stack" role="region" aria-live="polite" aria-label="Notifications">
         {toasts.map((toast) => (
-          <div key={toast.id} className="toast" role="status">
+          <div
+            key={toast.id}
+            className="toast"
+            role="status"
+            onMouseEnter={() => pause(toast.id)}
+            onMouseLeave={() => resume(toast.id)}
+            onFocus={() => pause(toast.id)}
+            onBlur={(event) => {
+              // Moving focus between the toast body and its dismiss button is not a leave.
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) resume(toast.id);
+            }}
+          >
             <span className="mt-0.5 flex-none">{ICONS[toast.tone]}</span>
             <div className="min-w-0 flex-1">
               <p className="text-[12.5px] font-medium leading-snug t-fg">{toast.title}</p>

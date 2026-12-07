@@ -1,57 +1,23 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { AppContext } from './core/context.js';
-import { ApiError } from './util/errors.js';
+import type { Surface } from './types.js';
+import { ApiError, unknownEndpointMessage } from './util/errors.js';
+import { safeEqual } from './util/crypto.js';
+import { METRICS_CONTENT_TYPE, renderPrometheusMetrics } from './admin/metrics.js';
 import { registerGatewayRoutes } from './gateway/index.js';
+import { rememberInlineScriptHashes, securityHeaders } from './gateway/security-headers.js';
 import { registerAdminRoutes } from './admin/index.js';
 import { resolveSession } from './admin/session.js';
 
-function surfaceForUrl(url: string): 'chat' | 'responses' | 'messages' {
+function surfaceForUrl(url: string): Surface {
   if (url.startsWith('/v1/messages')) return 'messages';
   if (url.startsWith('/v1/responses')) return 'responses';
+  if (url.startsWith('/v1/embeddings')) return 'embeddings';
   return 'chat';
-}
-
-/**
- * A17: hashes of the inline scripts in the served dashboard shell. Vite's build emits
- * none, but `web/index.html` ships a pre-paint theme bootstrap inline, so a CSP without
- * its hash would silently drop the stored theme. The hash is recomputed whenever the
- * shell file changes on disk (`readShell`), never per response body.
- */
-const inlineScriptHashes = new Set<string>();
-const INLINE_SCRIPT = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
-
-function rememberInlineScriptHashes(html: string): void {
-  inlineScriptHashes.clear();
-  for (const match of html.matchAll(INLINE_SCRIPT)) {
-    const body = match[1] ?? '';
-    if (body.trim().length === 0) continue;
-    inlineScriptHashes.add(`'sha256-${createHash('sha256').update(body, 'utf8').digest('base64')}'`);
-  }
-}
-
-/**
- * A17: one policy for the whole app. `default-src 'self'` blocks third-party script and
- * style origins; the inline theme script is authorised by its hash; the data: allowance
- * covers the CSS noise texture in `web/src/styles.css`.
- */
-function contentSecurityPolicy(): string {
-  return [
-    "default-src 'self'",
-    `script-src ${["'self'", ...inlineScriptHashes].join(' ')}`,
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
-    "font-src 'self'",
-    "connect-src 'self'",
-    "frame-ancestors 'none'",
-    "base-uri 'self'",
-    "form-action 'self'",
-    "object-src 'none'",
-  ].join('; ');
 }
 
 export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
@@ -71,15 +37,12 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
 
   await app.register(fastifyCookie);
 
-  // A17: the dashboard holds every provider credential and can download a full backup,
-  // so every response carries the header policy. `cache-control: no-store` is scoped to
-  // `/admin/api/*` (session-scoped data); the SSE stream writes its own headers through
-  // `raw.writeHead` and is not routed through this hook.
+  // A17 + A7: the same header policy is used by this hook and by the router-owned
+  // `writeHead` calls of hijacked `/v1/*` replies (see `gateway/security-headers.ts`),
+  // so a proxied/streamed response carries the identical static headers.
+  // `cache-control: no-store` is scoped to `/admin/api/*` (session-scoped data).
   app.addHook('onSend', async (request, reply, payload) => {
-    reply.header('x-content-type-options', 'nosniff');
-    reply.header('x-frame-options', 'DENY');
-    reply.header('referrer-policy', 'same-origin');
-    reply.header('content-security-policy', contentSecurityPolicy());
+    for (const [name, value] of Object.entries(securityHeaders())) reply.header(name, value);
     if (request.url.startsWith('/admin/api/')) reply.header('cache-control', 'no-store');
     return payload;
   });
@@ -111,6 +74,29 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     models: ctx.repo.countEnabledModels(),
     apiKeys: ctx.repo.hasActiveApiKey(),
   }));
+
+  // C4: Prometheus scrape endpoint. Opt-in through `METRICS_TOKEN`; without a token the
+  // route answers 404 (not 401) so an unconfigured deployment does not advertise it, and
+  // the token is compared in constant time. Nothing here touches the gateway log.
+  app.get('/metrics', async (request, reply) => {
+    const expected = ctx.config.metricsToken;
+    if (expected === null) {
+      await reply.status(404).send({ error: { message: 'Not found', code: 'not_found' } });
+      return;
+    }
+    const header = request.headers.authorization;
+    const bearer = typeof header === 'string' ? /^bearer\s+(.+)$/i.exec(header.trim())?.[1]?.trim() : undefined;
+    const rawToken = request.headers['x-metrics-token'];
+    const provided = bearer ?? (typeof rawToken === 'string' ? rawToken.trim() : undefined);
+    if (provided === undefined || provided.length === 0 || !safeEqual(provided, expected)) {
+      reply.header('www-authenticate', 'Bearer realm="opencode-router-metrics"');
+      await reply
+        .status(401)
+        .send({ error: { message: 'Invalid or missing metrics token.', code: 'unauthorized' } });
+      return;
+    }
+    await reply.header('cache-control', 'no-store').type(METRICS_CONTENT_TYPE).send(renderPrometheusMetrics(ctx));
+  });
 
   await registerGatewayRoutes(app, ctx);
   await registerAdminRoutes(app, ctx);
@@ -145,7 +131,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       .status(200)
       .type('text/html; charset=utf-8')
       .send(
-        `<!doctype html><html><head><meta charset="utf-8"><title>OpenCode Router</title></head><body style="font-family:system-ui;background:#0a0a0a;color:#eee;padding:40px"><h1>OpenCode Router</h1><p>The dashboard has not been built yet. Run <code>pnpm build:web</code> to generate <code>web/dist</code>.</p><p>API endpoints: <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/responses/input_tokens</code>, <code>/v1/messages</code>, <code>/v1/messages/count_tokens</code>, <code>/v1/models</code></p></body></html>`,
+        `<!doctype html><html><head><meta charset="utf-8"><title>OpenCode Router</title></head><body style="font-family:system-ui;background:#0a0a0a;color:#eee;padding:40px"><h1>OpenCode Router</h1><p>The dashboard has not been built yet. Run <code>pnpm build:web</code> to generate <code>web/dist</code>.</p><p>API endpoints: <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/responses/input_tokens</code>, <code>/v1/messages</code>, <code>/v1/messages/count_tokens</code>, <code>/v1/embeddings</code>, <code>/v1/models</code></p></body></html>`,
       );
   };
 
@@ -185,7 +171,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
 
   app.setNotFoundHandler(async (request, reply) => {
     if (request.url.startsWith('/v1/')) {
-      const error = new ApiError('not_found_error', `Unknown endpoint: ${request.method} ${request.url}`, {
+      const error = new ApiError('not_found_error', unknownEndpointMessage(request.method, request.url), {
         code: 'unknown_endpoint',
       });
       await reply.status(404).send(error.toJSON(surfaceForUrl(request.url)));
