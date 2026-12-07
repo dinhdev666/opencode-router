@@ -45,6 +45,8 @@ import { SURFACES, type Attempt, type LogQuery, type RequestLog } from '../lib/t
 const TAIL_POLL_MS = 5_000;
 /** SSE tail refreshes are coalesced to at most one per second. */
 const TAIL_SSE_REFRESH_MS = 1_000;
+/** Mirrors `MAX_LOG_SEARCH_LENGTH` in src/admin/util.ts: the server rejects longer searches. */
+const MAX_LOG_SEARCH_LENGTH = 200;
 
 /** Resolves a relative range at request time so "15m" keeps sliding with the clock. */
 function withSince(query: LogQuery, range: LogRangeFilter): LogQuery {
@@ -187,8 +189,11 @@ export function LogsPage(): ReactNode {
     { enabled: detailId !== null },
   );
 
-  const logs = resource.data?.logs ?? [];
-  const total = resource.data?.total ?? 0;
+  // W3: a filter change keeps the previous payload in place until the new one lands.
+  // Those rows no longer match the filters, so they are treated as absent until the
+  // response for the current query arrives.
+  const logs = resource.stale ? [] : resource.data?.logs ?? [];
+  const total = resource.stale ? 0 : resource.data?.total ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(page, pageCount);
   const refreshList = resource.refresh;
@@ -408,7 +413,11 @@ export function LogsPage(): ReactNode {
         bodyClassName={filtersOpen ? 'p-4' : 'hidden p-4 lg:block'}
       >
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-          <Field label="Search" htmlFor="log-search" hint="Model, provider, key, error message">
+          <Field
+            label="Search"
+            htmlFor="log-search"
+            hint={`Model, provider, key or error message · up to ${MAX_LOG_SEARCH_LENGTH} characters`}
+          >
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2" style={{ color: 'var(--fg-subtle)' }} aria-hidden />
               <TextInput
@@ -416,6 +425,9 @@ export function LogsPage(): ReactNode {
                 className="!pl-8"
                 placeholder="flint-40b"
                 value={search}
+                // W9: the server rejects searches over 200 characters; the input must not
+                // let a paste turn into a red error note.
+                maxLength={MAX_LOG_SEARCH_LENGTH}
                 onChange={(event) => setSearch(event.target.value)}
               />
             </div>
@@ -636,7 +648,7 @@ export function LogsPage(): ReactNode {
           </div>
         }
       >
-        {resource.loading ? (
+        {resource.loading || resource.stale ? (
           <SkeletonTable rows={8} cols={7} />
         ) : logs.length === 0 ? (
           <EmptyState
@@ -675,7 +687,21 @@ export function LogsPage(): ReactNode {
                 </thead>
                 <tbody>
                   {logs.map((log) => (
-                    <tr key={log.id} onClick={() => setDetailId(log.id)} className="cursor-pointer">
+                    <tr
+                      key={log.id}
+                      // W6: the whole row opens the detail drawer, so it must be reachable
+                      // and activatable from the keyboard, not only by pointer.
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Open details for request ${log.id}`}
+                      onClick={() => setDetailId(log.id)}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return;
+                        event.preventDefault();
+                        setDetailId(log.id);
+                      }}
+                      className="cursor-pointer"
+                    >
                       <td className="whitespace-nowrap t-muted num" title={formatDateTime(log.ts)}>
                         <RelativeTime ts={log.ts} />
                       </td>

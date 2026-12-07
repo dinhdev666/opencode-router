@@ -1,7 +1,8 @@
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { IconButton } from './Button';
 import { useDialogFocus } from '../../lib/useDialogFocus';
+import { acquireBodyScrollLock } from '../../lib/scroll-lock';
 
 export interface DrawerProps {
   open: boolean;
@@ -14,6 +15,12 @@ export interface DrawerProps {
 
 export function Drawer({ open, onClose, title, subtitle, children, footer }: DrawerProps): ReactNode {
   const panelRef = useDialogFocus<HTMLElement>({ open, onClose });
+
+  // Same ref-counted lock as Modal: the page behind the overlay must not scroll under it.
+  useEffect(() => {
+    if (!open) return;
+    return acquireBodyScrollLock();
+  }, [open]);
 
   if (!open) return null;
 

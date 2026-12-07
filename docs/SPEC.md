@@ -31,12 +31,16 @@ incActiveRequests(); decActiveRequests(); getActiveRequests();
 
 `Repo` methods (all already implemented): `getSetting/setSetting/getBool/getInt/allSettings`,
 `listProviders/getProvider/createProvider/updateProvider/deleteProvider/deleteProviderWithModels/recordProviderSuccess/recordProviderFailure`,
-`listModels/getModel/upsertModel/updateModel/deleteModel/deleteAllModels/enabledModelIds/hasEnabledModel/setModelsEnabled/deleteModels/deleteModelsByProvider`,
+`listModels/getModel/upsertModel/updateModel/deleteModel/deleteAllModels/enabledModelIds/hasEnabledModel/countEnabledModels/setModelsEnabled/deleteModels/deleteModelsByProvider`,
 `listApiKeys/hasActiveApiKey/countActiveApiKeys/createApiKey/getApiKey/findApiKeyByPlaintext/updateApiKey/rotateApiKey/deleteApiKey/touchApiKey`,
 `insertLog/insertAttempt/listAttempts/getLog/listLogs/deleteLogsBefore/clearLogs/statsOverview`,
 `createSession/getSession/touchSession/deleteSession/deleteAllSessions/deleteOtherSessions/purgeExpiredSessions/listSessions`,
 `audit/listAudit/deleteAuditBefore/tableCounts/transaction`.
 `upsertModel(input, known?)` accepts the already-loaded row (provider sync is not N+1);
+`countEnabledModels()` answers the dashboard's count questions with one `COUNT(*)` (the gateway hot path uses
+`hasEnabledModel()` instead of materializing ids). `getInt(key, fallback)` accepts only a strict integer
+(`/^-?\d+$/` after trimming) and returns the fallback for anything else, so a legacy/corrupt row such as
+`'5abc'` can never silently control a timeout.
 `transaction(fn)` runs `fn` inside one SQLite transaction and is re-entrant (nested calls join it).
 `deleteLogsBefore(ts)` and `clearLogs()` delete `request_logs` and `request_attempts` inside one transaction
 and return the `request_logs` row count. `statsOverview` computes p50/p95 from one ordered pass over the
@@ -137,7 +141,9 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
 1. `onRequest` hook: authenticate the key (§ Auth) and emit `request:start`; a rejection here writes one
    `request_logs` row and never reads the body.
 2. Parse JSON body (invalid JSON → `400 invalid_request_error`).
-3. `model` required → else `400` code `model_required`.
+3. `model` required → else `400` code `model_required`. A present `stream` field must be a boolean → else
+   `400` code `invalid_stream` (the body is forwarded verbatim, so a truthy `"true"`/`1` would make the
+   upstream stream while the gateway buffered the response as JSON and reported zero usage).
 4. Model must exist and be enabled in DB unless `model_allow_unknown=true` → else `404` `model_not_found`
    with message listing how to add it.
 5. Normalize reasoning effort (§2.3) and, for chat streaming, ensure usage is reported; keep the raw client
@@ -259,10 +265,14 @@ Forward SSE frames as they arrive (flush per frame, `Content-Type: text/event-st
 a frame is decoded only to detect `x_opencode` / parse usage and re-encoded only when it is actually
 rewritten, so invalid UTF-8 and a leading BOM reach the client unchanged. Every blank-line frame boundary is
 recognized (`\n\n`, `\r\n\r\n`, `\r\n\n`, `\n\r\n`, `\r\r`), and a frame with several `data:` lines is decoded as
-one payload so a multi-line `x_opencode` object is stripped too. `request_timeout_ms` is a real
+one payload so a multi-line `x_opencode` object is stripped too — including frames whose lines end in a bare
+`CR`. `request_timeout_ms` is a real
 total deadline that covers the streamed body; `stream_idle_timeout_ms` (default `120000`, min `1000`) is the
-idle gap between reads/`drain` waits, so a stalled upstream cannot hang the request. An unterminated SSE
-frame is capped at 1 MiB: on breach the upstream is aborted, the log row gets `upstream_frame_too_large`
+idle gap between reads from the upstream, so a stalled upstream cannot hang the request: while the gateway
+waits for a slow client to `drain`, the idle timer is suspended so a healthy upstream is never aborted as a
+`504 upstream_timeout`. A client that stops reading long enough for the drain wait to expire ends the request
+with `ok=false`, code `client_stalled` and status `499` (distinct from `client_aborted`, where the socket
+actually closed). An unterminated SSE frame is capped at 1 MiB: on breach the upstream is aborted, the log row gets `upstream_frame_too_large`
 with status `502`.
 While forwarding, feed bytes through `SseParser` to extract usage:
 - chat: last chunk `usage` (also add `stream_options.include_usage = true` when the client did not set it;
@@ -320,7 +330,8 @@ gateway error type is recorded as `api_error`.
 - `POST /admin/api/logout` clears the cookie + deletes the session row.
 - `GET /admin/api/session` → `{authenticated, expiresAt?, version:'1.0.0', uptimeMs, startedAt}` (never 401).
 - `HttpError` messages are returned to the client as-is, including `5xx`; only unexpected errors are masked
-  as `500 internal_error` (with driver/stack detail kept server-side).
+  as `500 internal_error` (with driver/stack detail kept server-side). A Fastify validation error is answered
+  as `400 {error:{message:'Invalid request',code:'invalid_request'}}` so route/schema text is never echoed.
 
 ### Endpoints (all JSON; errors use `{error:{message,code}}`)
 **Bootstrap / stats**
@@ -335,6 +346,9 @@ gateway error type is recorded as `api_error`.
   per-client backpressure (bounded queue + `drain` resume; the stream is ended after repeated stalls).
   The session row is re-validated on every heartbeat and the stream is closed when the session disappears or
   expires; at most 32 concurrent streams are allowed, above that the endpoint answers `503 too_many_streams`.
+  A heartbeat that throws (e.g. a database error inside the count query) is logged, never rethrown, and closes
+  only that stream after three consecutive failures — an exception escaping a timer callback would kill the
+  process.
   `GET /admin/api/stats` is served from a short (~2s) TTL cache.
 - `GET /admin/api/activity?limit=20` → merged recent log rows + provider state changes. `limit` is validated
   like the logs route (`1..500`; a non-integer or out-of-range value is `400 invalid_request`).
@@ -443,11 +457,17 @@ gateway error type is recorded as `api_error`.
   `ROUTER_SECRET` is set, because the environment value would win on the next restart. Otherwise generate a
   new secret, persist it to `<dataDir>/.secret` **before** swapping the in-memory `ctx.db.secret`, then
   invalidate all dashboard sessions and return the new secret so the operator can store it (response carries
-  `cache-control: no-store`). Gateway key hashes are sha256 of the plaintext, so existing keys keep working.
+  `cache-control: no-store`). The file is written `0600` and re-`chmod`ed to `0600` afterwards, because the
+  `mode` option only applies when the file is created. Gateway key hashes are sha256 of the plaintext, so
+  existing keys keep working.
 - `GET /admin/api/audit?limit=100` → `{items:[...]}` (`limit` range `1..500`, validated like the logs route).
 - Audit every mutating admin action with `repo.audit(actor, action, target, detail)`: the actor is
-  `session:<id>` on session-protected routes (or `dashboard` on public routes) and the client IP is recorded
-  in the detail. Audit rows are pruned by `audit_retention_days`, not by `log_retention_days`.
+  `session:<id>` on session-protected routes, the created session's id on `POST /admin/api/login` (a public
+  route, so it is passed explicitly rather than falling back to `dashboard`), and `dashboard` on any other
+  request-less call; the client IP is recorded in the detail. Audit rows are pruned by `audit_retention_days`,
+  not by `log_retention_days`.
+- `touchSession` throttling: `sessions.last_seen_at` is refreshed at most once per session per 30s, so the
+  dashboard's polling cannot turn every authenticated GET into a SQLite writer.
 
 ### Scheduler (`src/admin/scheduler.ts`)
 `startScheduler(ctx)` returns a stop function. It:
@@ -518,6 +538,22 @@ server-side session gate first.
 - Everything must degrade gracefully when the gateway has no provider/key/model yet: prominent
   "Setup needed" banners linking to the right tab.
 
+### Dashboard hardening (accessibility and state)
+- An `ErrorBoundary` wraps the shell: a render failure shows a `role="alert"` panel with Reload and a link to
+  Overview instead of a blank page.
+- Every overlay (`Modal`, `Drawer`) traps focus, holds one ref-counted body-scroll lock and must never set
+  `inert` on a live region (the toast stack stays announceable and dismissable while a dialog is open).
+- A modal is dismissed by a target-guarded click on the covering layer, Escape (unless `busy`) or the close
+  button; a modal showing a one-time secret (a freshly created/rotated gateway key) is opened `busy`, so the
+  only way out is the explicit "I copied it" action.
+- Data tables are keyboard-operable (Logs rows are `role="button"` with Enter/Space), charts and KPI dots
+  expose non-hover semantics, the shell offers a "Skip to content" link, and the Logs search field carries
+  `maxLength=200`, mirroring the server limit.
+- A resource payload is never rendered under a different key: switching the Overview window or a Logs filter
+  shows the loading/empty state while the new payload is in flight (`useResource().stale`).
+- Settings exposes every server-side numeric setting, including `upstream_response_max_bytes`
+  (`0` = unlimited, otherwise `1024`…`1073741824`).
+
 ## 5. Verification requirements
 - `pnpm typecheck` clean (server, dashboard, `tests/**` + `scripts/**` via `tsconfig.test.json`),
   `pnpm build` produces `dist/` and `web/dist/`.
@@ -532,16 +568,25 @@ server-side session gate first.
   injected SSE frame), byte-for-byte fidelity, client abort, round-robin (counters reset), 429/503/dead
   failover, non-retryable 400 single-attempt, timeout 504, retry-after, single-log-row assertions with a
   settle window, revoked/disabled keys, cookie attributes, brute-force 429, admin endpoints and the built
-  dashboard shell.
+  dashboard shell. Every HTTP call goes through a helper that applies `E2E_REQUEST_TIMEOUT_MS`
+  (default `30000`) so a wedged server fails with the phase and URL instead of stalling until the CI
+  timeout; the two long-lived SSE feeds opt out of the deadline.
 - Tooling checks: `pnpm check:docs` diffs every env var read anywhere under `src/**`, the registered routes
-  and the `DEFAULT_SETTINGS` keys against this file and `docs/API.md`, compares `.env.example` with the
-  config vars in both directions and checks the documented env defaults against the code defaults
-  (exits 1 on drift). `pnpm check:docs --self-test` and `node scripts/check-commit-messages.mjs --self-test`
+  (method included: a documented `GET` never matches a registered `POST`, and only registration receivers
+  such as `app`/`scope` count as route registrations) and the `DEFAULT_SETTINGS` keys *and literal values*
+  against this file and `docs/API.md`, compares `.env.example` with the config vars in both directions and
+  checks the documented env defaults against the code defaults — including that every var with a comparable
+  code default still has a documented default row (exits 1 on drift).
+  `pnpm check:docs --self-test`, `pnpm exec tsx scripts/check-env-example.ts --self-test` and
+  `node scripts/check-commit-messages.mjs --self-test`
   prove the gates still reject deliberately broken fixtures, and **negative results are a failure**: if a
   checker stops reporting a real problem, the self-test fails rather than passing.
   `node scripts/check-commit-messages.mjs <base> <head> [<pr-title>]` lints Conventional Commits, supports
   `--single <sha>` for a one-commit range and fails on an explicitly supplied but empty range;
   `pnpm exec tsx scripts/screenshots.ts --strict` runs the headless-Chrome UI check and fails instead of
   skipping when Chrome is missing (`CHROME_PATH` overrides the binary).
-- `pnpm verify` runs `typecheck`, `test`, `check:docs`, `build` and `test:e2e` in order, stopping at the
-  first failure (`--fast` skips `build` and `test:e2e`); it is the single local gate that mirrors CI.
+- `pnpm verify` runs `typecheck`, `test`, `check:docs`, `self-test:docs`, `self-test:commits`, `build` and
+  `test:e2e` in order, stopping at the first failure (`--fast` skips `build` and `test:e2e`); it is the single
+  local gate that mirrors CI, including the checkers' negative self-tests. CI additionally runs a
+  `windows-latest` leg (`Windows checks`) with the frozen install, `typecheck`, `test`, `check:docs` and
+  `check:env-example`, because the pnpm-shim and line-ending failure class is invisible on Linux.

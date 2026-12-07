@@ -4,14 +4,16 @@
  * Derives the machine-checkable contract from the source of truth:
  * - environment variables read anywhere under `src/**` (direct `process.env.X` reads
  *   plus the `envBool('X')`/`envInt('X')` helper form);
- * - Fastify routes registered under `src/**` (`/v1/*` plus the `/admin/api` scope);
- * - `DEFAULT_SETTINGS` keys from `src/db/repos.ts`.
+ * - Fastify routes registered under `src/**` (`/v1/*` plus the `/admin/api` scope),
+ *   including the HTTP method a doc span declares (`GET` documented where the code
+ *   registers `POST` is drift, not a match);
+ * - `DEFAULT_SETTINGS` keys *and values* from `src/db/repos.ts`.
  *
  * ...and diffs them against `docs/SPEC.md` + `docs/API.md`. Both directions are
- * checked: something the code exposes but the docs never mention, and a path the docs
- * promise that no route implements. `.env.example` is compared with the config env
- * vars, and the defaults documented in `docs/SPEC.md` are compared with the code
- * defaults (see `check-env-example.ts`).
+ * checked: something the code exposes but the docs never mention, and an endpoint the
+ * docs promise that no route implements. `.env.example` is compared with the config env
+ * vars, and the defaults documented in `docs/SPEC.md` (env table and setting list) are
+ * compared with the code defaults (see `check-env-example.ts`).
  *
  * The checker is intentionally strict: it exits 1 on any drift so CI fails while the
  * docs are out of date. Fixes belong in the docs, never in this file.
@@ -42,6 +44,31 @@ const ROUTE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'ALL', '
 const ENV_EXAMPLE_RUNTIME_KEYS = new Set(['NODE_ENV']);
 /** `docs/SPEC.md` must document at least this many env defaults or the table parser broke. */
 const MIN_DOCUMENTED_DEFAULTS = 4;
+/**
+ * `docs/SPEC.md` must document at least this many setting defaults or the
+ * "Settings keys with defaults" list was renamed/reflowed and the comparison went blind.
+ * The fixture tree documents exactly one key, the real tree twelve.
+ */
+const MIN_DOCUMENTED_SETTINGS = 1;
+/**
+ * Receivers that register a Fastify route. A `.get('/x')` on anything else (`cache`,
+ * `map`, …) is a method call, not an endpoint — treating it as one would invent routes.
+ */
+const REGISTRATION_RECEIVERS = 'app|scope|server|fastify|instance|router|api|this';
+/** One `receivers.<method>(` call, used to decide whether a file may declare routes. */
+const REGISTRATION_CALL = new RegExp(
+  `(?:${REGISTRATION_RECEIVERS})\\.(?:get|post|put|patch|delete|all|head|options|route)\\s*\\(`,
+);
+/** `receivers.<method>('path'` — the call shape that names a route path directly. */
+const REGISTRATION_PATH = new RegExp(
+  `(?:${REGISTRATION_RECEIVERS})\\.(get|post|put|patch|delete|all|head|options)\\(\\s*(['"\`])((?:\\\\.|(?!\\2).)*)\\2`,
+  'g',
+);
+/** `receivers.route({ … })` — the options-object form whose object holds `url`/`method`. */
+const REGISTRATION_OPTIONS_ROUTE = new RegExp(
+  `(?:${REGISTRATION_RECEIVERS})\\.route\\(\\s*\\{([\\s\\S]*?)\\}\\s*\\)`,
+  'g',
+);
 
 export interface RouteEntry {
   method: string;
@@ -98,17 +125,35 @@ export function collectEnvVars(root = ROOT): string[] {
   return [...collectEnvVarUsage(root).keys()];
 }
 
-/** Keys of the `DEFAULT_SETTINGS` record in `src/db/repos.ts`. */
-export function collectSettingKeys(root = ROOT): string[] {
+/** The source block of the `DEFAULT_SETTINGS` record in `src/db/repos.ts`. */
+function readDefaultSettingsBlock(root: string): string {
   const text = readFileSync(join(root, REPO_FILE), 'utf8');
   const start = text.indexOf('export const DEFAULT_SETTINGS');
   if (start < 0) throw new Error(`DEFAULT_SETTINGS not found in ${REPO_FILE}`);
   const end = text.indexOf('\n};', start);
   if (end < 0) throw new Error(`DEFAULT_SETTINGS block is not terminated in ${REPO_FILE}`);
-  const block = text.slice(start, end);
+  return text.slice(start, end);
+}
+
+/** Keys of the `DEFAULT_SETTINGS` record in `src/db/repos.ts`. */
+export function collectSettingKeys(root = ROOT): string[] {
   const keys = new Set<string>();
-  for (const match of block.matchAll(/^\s{2}([a-z][a-z0-9_]*):/gm)) keys.add(match[1]!);
+  for (const match of readDefaultSettingsBlock(root).matchAll(/^\s{2}([a-z][a-z0-9_]*):/gm)) keys.add(match[1]!);
   return [...keys].sort();
+}
+
+/**
+ * The literal `name → value` pairs of `DEFAULT_SETTINGS`. Only quoted literals are
+ * returned: an unquoted/computed value has no comparable documented form, so the
+ * value check simply skips that key (the name check still applies).
+ */
+export function collectSettingDefaults(root = ROOT): Map<string, string> {
+  const defaults = new Map<string, string>();
+  for (const line of readDefaultSettingsBlock(root).split('\n')) {
+    const match = /^\s{2}([a-z][a-z0-9_]*):\s*(['"`])((?:\\.|(?!\2).)*)\2,?\s*$/.exec(line);
+    if (match) defaults.set(match[1]!, match[3]!);
+  }
+  return new Map([...defaults.entries()].sort(([left], [right]) => left.localeCompare(right)));
 }
 
 /**
@@ -176,7 +221,12 @@ export function collectConfigDefaults(root = ROOT): Map<string, string | boolean
 }
 
 /**
- * Every `app/scope.<method>('path')` registration plus the passthrough route table.
+ * Every registered route. Only calls on a registration receiver (`app`, `scope`, …) are
+ * collected: `cache.get('/v1/ghost')` is an ordinary method call and must not "implement"
+ * a documented endpoint that nothing serves. The passthrough route table (`url: '…'`
+ * objects in `src/gateway/proxy.ts`) is scanned as a fallback, but only inside files that
+ * also contain a real registration, so an unrelated `url:` literal cannot invent a route.
+ *
  * Paths are collected exactly as written: the `/admin/api` prefix comes from the
  * encapsulated scope in `src/admin/index.ts`, so it is applied at match time by
  * `routeCandidates()` rather than concatenated here.
@@ -195,13 +245,13 @@ export function collectRoutes(root = ROOT): RouteEntry[] {
     const text = readFileSync(file, 'utf8');
     // Quote style is not part of the contract: single, double and backtick registrations
     // are all legal Fastify code.
-    for (const match of text.matchAll(/\.(get|post|put|patch|delete|all|head|options)\(\s*(['"`])((?:\\.|(?!\2).)*)\2/g)) {
+    for (const match of text.matchAll(REGISTRATION_PATH)) {
       add(match[1]!.toUpperCase(), match[3]!, rel);
     }
     // `app.route({ method: 'PATCH', url: '/thing' })`: the path is not the first
     // argument, so the method must be read from the options object instead of being
     // guessed. The shorthand `scope.route('/path', opts)` form is already covered above.
-    const optionsRoutes = [...text.matchAll(/\.route\(\s*\{([\s\S]*?)\}\s*\)/g)];
+    const optionsRoutes = [...text.matchAll(REGISTRATION_OPTIONS_ROUTE)];
     for (const match of optionsRoutes) {
       const options = match[1] ?? '';
       const url = /url:\s*(['"`])((?:\\.|(?!\1).)*)\1/.exec(options);
@@ -212,11 +262,18 @@ export function collectRoutes(root = ROOT): RouteEntry[] {
     }
     // The passthrough route table registers with `{ url: '…', surface }` objects; those
     // are plain object literals, so they map to POST (the gateway's only method).
+    if (!REGISTRATION_CALL.test(text)) continue;
     for (const match of text.matchAll(/url:\s*(['"`])((?:\\.|(?!\1).)*)\1/g)) {
       const at = match.index ?? 0;
       if (optionsRoutes.some((route) => at >= (route.index ?? 0) && at < (route.index ?? 0) + route[0].length)) continue;
       add('POST', match[2]!, rel);
     }
+  }
+
+  if (entries.size === 0) {
+    // A scanner that finds nothing at all is broken, not a clean tree: fail loudly
+    // instead of reporting zero drift for an empty route set.
+    throw new Error('no route registrations found under src/**; the route scanner is broken');
   }
 
   return [...entries.values()].sort((left, right) => left.path.localeCompare(right.path));
@@ -234,18 +291,43 @@ export function routeCandidates(route: RouteEntry): string[] {
   return [...candidates];
 }
 
-/**
- * True when the docs name this registered route. `pathMatches` is tried against every
- * candidate form in both directions (documented param route vs registered family).
- */
-export function routeIsDocumented(route: RouteEntry, documentedSet: Set<string>): boolean {
-  return routeCandidates(route).some((candidate) => pathMatches(candidate, documentedSet));
+/** One endpoint the docs promise; `method` is `null` for a method-less path span. */
+export interface DocumentedEndpoint {
+  method: string | null;
+  path: string;
 }
 
-/** True when a documented path names a route that actually exists. */
-export function documentedPathIsImplemented(documentedPath: string, routeSet: Set<string>): boolean {
-  const normalized = normalizePath(documentedPath);
-  return pathMatches(normalized, routeSet) || pathMatches(normalized.replace(ADMIN_PREFIX, ''), routeSet);
+/**
+ * True when a documented method may name a registered route. A method-less span
+ * documents the path for every method, and `ALL`/wildcard entries (`ALL /v1/*`) stand
+ * for any method, so both keep matching freely.
+ */
+export function methodMatches(documentMethod: string | null, routeMethod: string): boolean {
+  if (documentMethod === null || documentMethod === 'ALL' || routeMethod === 'ALL') return true;
+  return documentMethod === routeMethod;
+}
+
+/**
+ * True when the docs name this registered route with a matching method. `pathMatches` is
+ * tried against every candidate form (documented param route vs registered family).
+ */
+export function routeIsDocumented(route: RouteEntry, documented: DocumentedEndpoint[]): boolean {
+  const candidates = routeCandidates(route);
+  return documented.some(
+    (endpoint) =>
+      methodMatches(endpoint.method, route.method) &&
+      candidates.some((candidate) => pathMatches(candidate, new Set([normalizePath(endpoint.path)]))),
+  );
+}
+
+/** True when a documented endpoint names a route that actually exists with that method. */
+export function documentedEndpointIsImplemented(endpoint: DocumentedEndpoint, routes: RouteEntry[]): boolean {
+  const normalized = normalizePath(endpoint.path);
+  return routes.some(
+    (route) =>
+      methodMatches(endpoint.method, route.method) &&
+      routeCandidates(route).some((candidate) => pathMatches(normalized, new Set([candidate]))),
+  );
 }
 
 /* ---------------------------------------------------------------- doc extraction */
@@ -263,27 +345,36 @@ export function normalizePath(raw: string): string {
 }
 
 /**
- * Extracts endpoint-looking paths from markdown code spans. Method-prefixed spans
- * (`GET /admin/api/stats`) keep only the path; wildcard/placeholder spans are skipped.
+ * Extracts endpoint-looking spans from markdown code spans. A method-prefixed span
+ * (`GET /admin/api/stats`) keeps both its method and its path, so a doc promising `GET`
+ * while the code registers `POST` is drift instead of a silent match; wildcard/placeholder
+ * spans without a method are skipped.
  */
-export function collectDocumentedPaths(docs: string[]): string[] {
-  const paths = new Set<string>();
+export function collectDocumentedEndpoints(docs: string[]): DocumentedEndpoint[] {
+  const endpoints = new Map<string, DocumentedEndpoint>();
   for (const doc of docs) {
     for (const match of doc.matchAll(/`([^`\n]+)`/g)) {
       let token = match[1]!.trim();
       // Spans such as `POST /admin/api/models/bulk {action:'enable'}` keep only the path.
       const methodPrefixed = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ALL)\s+(\S+)/.exec(token);
       const declaredEndpoint = methodPrefixed !== null;
+      const method = methodPrefixed ? methodPrefixed[1]! : null;
       if (methodPrefixed) token = methodPrefixed[2]!;
       // A wildcard/elided path is a family, not an endpoint — unless the docs declare it
       // with an HTTP method (`ALL /v1/*`), which names a real registered route.
       if ((token.includes('*') || token.includes('…') || token.includes('...')) && !declaredEndpoint) continue;
       if (!token.startsWith('/') || /\s/.test(token)) continue;
       if (AREA_PATHS.has(token)) continue;
-      paths.add(token);
+      const key = `${method ?? ''} ${token}`;
+      if (!endpoints.has(key)) endpoints.set(key, { method, path: token });
     }
   }
-  return [...paths].sort();
+  return [...endpoints.values()].sort((left, right) => left.path.localeCompare(right.path) || (left.method ?? '').localeCompare(right.method ?? ''));
+}
+
+/** The distinct documented paths, method-agnostic (used for reporting and counting). */
+export function collectDocumentedPaths(docs: string[]): string[] {
+  return [...new Set(collectDocumentedEndpoints(docs).map((endpoint) => endpoint.path))].sort();
 }
 
 /** True when `path` or its documented-param/base variant is present in `candidates`. */
@@ -298,7 +389,9 @@ export function pathMatches(path: string, candidates: Set<string>): boolean {
 /**
  * Reads the "documented default" column of the `docs/SPEC.md` env table. Only plain
  * literals are returned: `unset` and placeholder paths such as `<DATA_DIR>/.secret`
- * describe a runtime behaviour, not a comparable default.
+ * describe a runtime behaviour, not a comparable default. A real literal path default
+ * (`./data`) *is* comparable, which is why only angle-bracket placeholders are skipped:
+ * dropping every value containing `/` would let a deleted `DATA_DIR` row pass unnoticed.
  */
 export function collectDocumentedDefaults(docText: string): Map<string, string> {
   const defaults = new Map<string, string>();
@@ -311,10 +404,25 @@ export function collectDocumentedDefaults(docText: string): Map<string, string> 
     const value = /^`([^`]+)`$/.exec(cells[2] ?? '');
     if (!value) continue;
     const literal = value[1]!.trim();
-    if (literal.length === 0 || /^<.*>$/.test(literal) || literal.includes('/')) continue;
+    if (literal.length === 0 || /[<>]/.test(literal)) continue;
     defaults.set(name[1]!, literal);
   }
   return new Map([...defaults.entries()].sort(([left], [right]) => left.localeCompare(right)));
+}
+
+/**
+ * The documented setting defaults (`Settings keys with defaults: \`max_retries\` (\`3\`), …`).
+ * A key listed without a value (the machine-generated password hash) has no comparable
+ * default and is covered by the name check instead, so it is simply absent here.
+ */
+export function collectDocumentedSettings(docText: string): Map<string, string> {
+  const settings = new Map<string, string>();
+  const list = /Settings keys with defaults:([\s\S]*?)\n\s*\n/.exec(docText);
+  if (!list) return settings;
+  for (const match of list[1]!.matchAll(/`([a-z][a-z0-9_]*)`\s*\(\s*`([^`]+)`\s*\)/g)) {
+    settings.set(match[1]!, match[2]!);
+  }
+  return new Map([...settings.entries()].sort(([left], [right]) => left.localeCompare(right)));
 }
 
 /* ------------------------------------------------------------------------ report */
@@ -340,25 +448,46 @@ export function runCheck(root = ROOT): CheckResult {
   for (const key of settingKeys) {
     if (!mentions(docText, key)) findings.push({ group: 'settings', message: `${key} is a DEFAULT_SETTINGS key but not documented` });
   }
+  // The documented defaults are compared by value too: a documented `3` next to code
+  // `5` used to pass because only the key name was checked.
+  const settingDefaults = collectSettingDefaults(root);
+  const documentedSettings = collectDocumentedSettings(docText);
+  if (documentedSettings.size < MIN_DOCUMENTED_SETTINGS) {
+    findings.push({
+      group: 'settings',
+      message: `only ${documentedSettings.size} setting default(s) could be parsed from docs/SPEC.md (expected at least ${MIN_DOCUMENTED_SETTINGS}); the "Settings keys with defaults" list may have been renamed or reflowed`,
+    });
+  }
+  for (const [name, documentedValue] of documentedSettings) {
+    if (!settingKeys.includes(name)) {
+      findings.push({ group: 'settings', message: `docs/SPEC.md documents a default for "${name}" but it is not a DEFAULT_SETTINGS key` });
+      continue;
+    }
+    const codeValue = settingDefaults.get(name);
+    if (codeValue !== undefined && codeValue !== documentedValue) {
+      findings.push({
+        group: 'settings',
+        message: `${name} is documented with default "${documentedValue}" but the code default is "${codeValue}"`,
+      });
+    }
+  }
 
   const routes = collectRoutes(root);
-  const documented = collectDocumentedPaths(docs);
-  const documentedSet = new Set(documented.map(normalizePath));
-  const routeSet = new Set(routes.flatMap((route) => routeCandidates(route)));
+  const documented = collectDocumentedEndpoints(docs);
 
   for (const route of routes) {
-    if (!routeIsDocumented(route, documentedSet)) {
+    if (!routeIsDocumented(route, documented)) {
       findings.push({
         group: 'routes',
         message: `${route.method} ${route.path} (${route.file}) is registered but not documented`,
       });
     }
   }
-  for (const path of documented) {
-    const normalized = normalizePath(path);
+  for (const endpoint of documented) {
+    const normalized = normalizePath(endpoint.path);
     if (!normalized.startsWith('/v1/') && !normalized.startsWith(`${ADMIN_PREFIX}/`)) continue;
-    if (!documentedPathIsImplemented(path, routeSet)) {
-      findings.push({ group: 'routes', message: `${path} is documented but no route implements it` });
+    if (!documentedEndpointIsImplemented(endpoint, routes)) {
+      findings.push({ group: 'routes', message: `${endpoint.path} is documented but no route implements it` });
     }
   }
 
@@ -376,6 +505,7 @@ export function runCheck(root = ROOT): CheckResult {
     checked: {
       envVars: envUsage.size,
       settingsKeys: settingKeys.length,
+      documentedSettings: documentedSettings.size,
       routes: routes.length,
       documentedPaths: documented.length,
       envExampleKeys: envExample.keys.size,
@@ -514,6 +644,58 @@ export function createDocCheckFixtures(): DocCheckFixture[] {
       expectClean: false,
       mutate: (root) => replace(root, 'docs/SPEC.md', '`FIXTURE_PORT` | `1234`', '`FIXTURE_PORT` | `4321`'),
     },
+    {
+      name: 'documented default row removed from the env table',
+      expectClean: false,
+      mutate: (root) => replace(root, 'docs/SPEC.md', '| `FIXTURE_RETRIES` | `3` | Fixture retry budget |\n', ''),
+    },
+    {
+      name: 'documented env table removed entirely',
+      expectClean: false,
+      mutate: (root) => {
+        const file = join(root, 'docs/SPEC.md');
+        const kept = readFileSync(file, 'utf8')
+          .split('\n')
+          .filter((line) => !line.startsWith('|'))
+          .join('\n');
+        writeFileSync(file, kept, 'utf8');
+      },
+    },
+    {
+      name: 'documented method contradicts the registration',
+      expectClean: false,
+      mutate: (root) => replace(root, 'src/admin/routes.ts', 'scope.get("/fixture/get");', 'scope.post("/fixture/get");'),
+    },
+    {
+      name: 'method-less documented path still matches the registration',
+      expectClean: true,
+      mutate: (root) => replace(root, 'docs/SPEC.md', 'Routes: `GET /fixture/get`.', 'Routes: `/fixture/get`.'),
+    },
+    {
+      name: 'non-registration receiver does not create a route',
+      expectClean: true,
+      mutate: (root) =>
+        writeFileSync(
+          join(root, 'src/cache.ts'),
+          'const cache = new Map<string, string>();\nexport const ghost = cache.get("/v1/ghost");\n',
+          'utf8',
+        ),
+    },
+    {
+      name: 'url literal without a registration does not create a route',
+      expectClean: true,
+      mutate: (root) => writeFileSync(join(root, 'src/client.ts'), 'export const call = { url: "/v1/not-a-route" };\n', 'utf8'),
+    },
+    {
+      name: 'documented setting default contradicts the code',
+      expectClean: false,
+      mutate: (root) => replace(root, 'docs/SPEC.md', '`fixture_setting` (`1`)', '`fixture_setting` (`2`)'),
+    },
+    {
+      name: 'settings defaults list removed',
+      expectClean: false,
+      mutate: (root) => replace(root, 'docs/SPEC.md', 'Settings keys with defaults: `fixture_setting` (`1`).\n', ''),
+    },
   ];
 }
 
@@ -573,7 +755,7 @@ function main(): void {
   console.log(`Documentation drift check (${DOC_FILES.join(', ')})\n`);
   const { findings, checked } = runCheck(ROOT);
   console.log(
-    `Checked ${checked.envVars} env var(s), ${checked.settingsKeys} setting key(s), ${checked.routes} route(s) against ${checked.documentedPaths} documented path(s).\n`,
+    `Checked ${checked.envVars} env var(s), ${checked.settingsKeys} setting key(s) (${checked.documentedSettings} documented default(s)), ${checked.routes} route(s) against ${checked.documentedPaths} documented endpoint(s).\n`,
   );
   console.log(
     `Env example: ${checked.envExampleKeys} key(s), ${checked.documentedDefaults} documented default(s) compared.\n`,

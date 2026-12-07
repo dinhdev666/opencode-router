@@ -22,30 +22,53 @@ function sendQuietly(reply: FastifyReply, status: number, payload: unknown): voi
   void Promise.resolve(reply.status(status).send(payload)).catch(() => {});
 }
 
+/**
+ * A1: exported so the surface contract (generic validation errors, masked 5xx) can
+ * be unit-tested without a route that happens to use a Fastify JSON schema.
+ */
+export function createAdminErrorHandler(
+  ctx: AppContext,
+): (error: unknown, request: { url: string }, reply: FastifyReply) => void {
+  return (error, request, reply) => {
+    const isHttpError = error instanceof HttpError;
+    const status = isHttpError
+      ? error.statusCode
+      : typeof (error as { statusCode?: number }).statusCode === 'number'
+        ? (error as { statusCode: number }).statusCode
+        : 500;
+    if (status >= 500) ctx.logger?.error?.({ err: error, url: request.url }, 'admin request failed');
+    if (!isHttpError && status >= 500) {
+      // Driver/stack detail stays server-side; clients get a generic message.
+      sendQuietly(reply, status, { error: { message: 'Internal server error', code: 'internal_error' } });
+      return;
+    }
+    // HttpError messages are authored for clients (surface-shaped, FEAT-09), so
+    // they are returned even for 5xx; only unexpected errors are masked above.
+    // Fastify validation errors carry the failing schema in `message`; the admin
+    // surface must not echo internal schema text, so they are reported as the
+    // documented generic `invalid_request`.
+    const validationFailure =
+      !isHttpError &&
+      ((error as { validation?: unknown }).validation !== undefined ||
+        (error as { code?: string }).code === 'FST_ERR_VALIDATION');
+    const code = isHttpError
+      ? error.code
+      : validationFailure
+        ? 'invalid_request'
+        : ((error as { code?: string }).code ?? (status >= 500 ? 'internal_error' : 'invalid_request'));
+    const message = validationFailure
+      ? 'Invalid request'
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    sendQuietly(reply, status, { error: { message, code } });
+  };
+}
+
 export async function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): Promise<void> {
   await app.register(
     async (scope: FastifyInstance): Promise<void> => {
-      scope.setErrorHandler((error, request, reply) => {
-        const isHttpError = error instanceof HttpError;
-        const status = isHttpError
-          ? error.statusCode
-          : typeof (error as { statusCode?: number }).statusCode === 'number'
-            ? (error as { statusCode: number }).statusCode
-            : 500;
-        if (status >= 500) ctx.logger?.error?.({ err: error, url: request.url }, 'admin request failed');
-        if (!isHttpError && status >= 500) {
-          // Driver/stack detail stays server-side; clients get a generic message.
-          sendQuietly(reply, status, { error: { message: 'Internal server error', code: 'internal_error' } });
-          return;
-        }
-        // HttpError messages are authored for clients (surface-shaped, FEAT-09), so
-        // they are returned even for 5xx; only unexpected errors are masked above.
-        const code = isHttpError
-          ? error.code
-          : ((error as { code?: string }).code ?? (status >= 500 ? 'internal_error' : 'invalid_request'));
-        const message = error instanceof Error ? error.message : String(error);
-        sendQuietly(reply, status, { error: { message, code } });
-      });
+      scope.setErrorHandler(createAdminErrorHandler(ctx));
 
       // Empty JSON bodies are legitimate for action routes (test, sync, revoke,
       // logout...). The default parser rejects them for `application/json`.

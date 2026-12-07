@@ -1,23 +1,11 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useId, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { Button } from './Button';
 import { IconButton } from './Button';
 import { useDialogFocus } from '../../lib/useDialogFocus';
-import { createScrollLock, type ScrollLock } from '../../lib/scroll-lock';
+import { acquireBodyScrollLock } from '../../lib/scroll-lock';
 
 export type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
-
-/**
- * One lock shared by every modal: a second stacked modal must not capture `hidden` as
- * its "original" overflow, and the page only scrolls again when the last one closes.
- */
-let bodyScrollLock: ScrollLock | null = null;
-
-function acquireBodyScrollLock(): () => void {
-  if (typeof document === 'undefined') return () => {};
-  bodyScrollLock ??= createScrollLock(document.body);
-  return bodyScrollLock.acquire();
-}
 
 const widthFor: Record<ModalSize, string> = {
   sm: '26rem',
@@ -53,6 +41,7 @@ export function Modal({
     onClose,
     escapeEnabled: !busy,
   });
+  const descriptionId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
 
   useEffect(() => {
     if (!open) return;
@@ -63,8 +52,15 @@ export function Modal({
 
   return (
     <>
-      <div className="backdrop" onClick={() => (busy ? undefined : onClose())} aria-hidden />
-      <div className="modal">
+      <div className="backdrop" aria-hidden />
+      <div
+        className="modal"
+        // The `.modal` layer covers the whole viewport above `.backdrop`, so it owns the
+        // dismiss gesture; the target guard keeps clicks on the card from closing it.
+        onClick={(event) => {
+          if (event.target === event.currentTarget && !busy) onClose();
+        }}
+      >
         <div
           ref={cardRef}
           className="modal-card"
@@ -72,11 +68,16 @@ export function Modal({
           role="dialog"
           aria-modal="true"
           aria-label={typeof title === 'string' ? title : undefined}
+          aria-describedby={description ? descriptionId : undefined}
         >
           <header className="flex items-start justify-between gap-4 border-b px-5 py-4" style={{ borderColor: 'var(--border)' }}>
             <div className="min-w-0">
               <h2 className="truncate text-[15px] font-semibold tracking-tight t-fg">{title}</h2>
-              {description ? <p className="hint mt-1">{description}</p> : null}
+              {description ? (
+                <p id={descriptionId} className="hint mt-1">
+                  {description}
+                </p>
+              ) : null}
             </div>
             <IconButton label="Close" size="sm" icon={<X className="h-4 w-4" />} onClick={onClose} disabled={busy} />
           </header>

@@ -370,3 +370,25 @@ describe('repo: hot-path existence helpers (OPT-04)', () => {
     expect(db.repo.hasEnabledModel()).toBe(false);
   });
 });
+
+describe('repo: enabled-model count (A6)', () => {
+  it('countEnabledModels counts only enabled models and matches enabledModelIds().length', () => {
+    expect(db.repo.countEnabledModels()).toBe(0);
+    expect(db.repo.countEnabledModels()).toBe(db.repo.enabledModelIds().length);
+
+    for (const id of ['a', 'b', 'c']) db.repo.upsertModel({ id });
+    db.repo.updateModel('b', { enabled: false });
+    expect(db.repo.countEnabledModels()).toBe(2);
+    expect(db.repo.countEnabledModels()).toBe(db.repo.enabledModelIds().length);
+
+    db.repo.deleteModel('a');
+    db.repo.updateModel('c', { enabled: false });
+    expect(db.repo.countEnabledModels()).toBe(0);
+    expect(db.repo.countEnabledModels()).toBe(db.repo.enabledModelIds().length);
+    expect(db.repo.hasEnabledModel()).toBe(false);
+
+    db.repo.setModelsEnabled(['b'], true);
+    expect(db.repo.countEnabledModels()).toBe(1);
+    expect(db.repo.countEnabledModels()).toBe(db.repo.enabledModelIds().length);
+  });
+});

@@ -7,7 +7,9 @@
  * 1. the code reads a var the template never mentions (a deployer cannot discover it);
  * 2. the template ships a key no `loadConfig()` call reads (dead configuration);
  * 3. `docs/SPEC.md` documents a default that contradicts the code default (the docs
- *    promise behaviour the server does not have).
+ *    promise behaviour the server does not have);
+ * 4. `docs/SPEC.md` lost the documented default row of a var that still has a code
+ *    default (a deleted row used to pass whenever the name was mentioned in prose).
  *
  * `pnpm check:docs` embeds these checks, and `pnpm check:env-example` runs them alone.
  * Fix the template or the docs — never this checker.
@@ -121,6 +123,18 @@ export function checkEnvExampleParity(
       });
     }
   }
+  // The comparison above only covers rows that still exist; a deleted row must fail too,
+  // so every env var with a comparable literal default needs a documented one.
+  for (const name of codeVars) {
+    const codeDefault = options.configDefault(name);
+    if (codeDefault === undefined || codeDefault === '') continue;
+    if (!options.documentedDefaults.has(name)) {
+      findings.push({
+        group: 'documented defaults',
+        message: `${name} has code default "${String(codeDefault)}" but docs/SPEC.md documents no default for it`,
+      });
+    }
+  }
   const required = options.requireDocumentedDefaults ?? MIN_DOCUMENTED_DEFAULTS;
   if (compared < required) {
     findings.push({
@@ -178,6 +192,13 @@ export function createEnvExampleFixtures(): EnvFixture[] {
       expectClean: false,
       mutate: (_files, defaults) => {
         defaults.set('FIXTURE_PORT', '4321');
+      },
+    },
+    {
+      name: 'documented default row missing for a code default',
+      expectClean: false,
+      mutate: (_files, defaults) => {
+        defaults.delete('FIXTURE_PORT');
       },
     },
     {

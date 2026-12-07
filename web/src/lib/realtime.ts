@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, eventStreamUrl } from './api';
-import { createPollOrderGuard, isLiveAt, nextRetryDelay } from './realtime-policy';
+import { createPollFlightGuard, createPollOrderGuard, isLiveAt, nextRetryDelay } from './realtime-policy';
 import type { LiveStats, ProviderUpdateEvent, RequestEndEvent, RequestLog, RequestStartEvent } from './types';
 
 export type RealtimeMode = 'off' | 'connecting' | 'sse' | 'poll';
@@ -63,8 +63,8 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
     let retryTimer: number | null = null;
     let pollTimer: number | null = null;
     let retryAttempt = 0;
-    /** True while a fallback poll is awaited: a slow response must not stack. */
-    let pollInFlight = false;
+    /** Ownership of the fallback poll's in-flight flag (W8): a slow response must not stack. */
+    const pollFlight = createPollFlightGuard();
     let pollController: AbortController | null = null;
     /** Drops responses that resolve after a newer request was already applied. */
     const pollOrder = createPollOrderGuard();
@@ -82,16 +82,19 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
         pollController.abort();
         pollController = null;
       }
-      pollInFlight = false;
+      // W8: the in-flight flag is owned by the settling poll, not by this abort. Clearing
+      // it here would let a replacement start while the aborted request is still pending,
+      // and its `finally` would then free the flag of the *new* poll (three concurrent
+      // `/stats` requests). `pollOnce` releases it from its own `finally` instead.
     };
 
     const pollOnce = async (): Promise<void> => {
       // In-flight guard: a slow /stats must not overlap the next tick or an SSE re-attach.
-      if (disposed || pollInFlight) return;
+      if (disposed || pollFlight.inFlight()) return;
       const controller = new AbortController();
       const token = pollOrder.begin();
+      const flightToken = pollFlight.begin();
       pollController = controller;
-      pollInFlight = true;
       try {
         const data = await api.stats('1h', controller.signal);
         if (disposed || controller.signal.aborted) return;
@@ -113,7 +116,8 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
         /* the next tick retries; a hard 401 already redirects through the api layer */
       } finally {
         if (pollController === controller) pollController = null;
-        pollInFlight = false;
+        // Only the poll that still owns the flag may release it.
+        pollFlight.settle(flightToken);
       }
     };
 

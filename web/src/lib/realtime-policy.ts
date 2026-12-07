@@ -66,3 +66,39 @@ export function isLiveAt(at: number | null | undefined, now: number = Date.now()
   if (at === null || at === undefined || !Number.isFinite(at)) return false;
   return Math.abs(now - at) < LIVE_FRESHNESS_MS;
 }
+
+export interface PollFlightGuard {
+  /** Marks a new fallback poll in flight and returns its ownership token. */
+  begin(): number;
+  /** True while a poll is in flight. */
+  inFlight(): boolean;
+  /**
+   * Called by the settling poll. The flag is released only when that poll still owns
+   * it: an aborted poll settling after a replacement started must not enable a third
+   * concurrent `/stats` request.
+   */
+  settle(token: number): void;
+}
+
+/**
+ * Ownership guard for the fallback poll's in-flight flag. `abort` deliberately does not
+ * release the flag — the aborted request has not settled yet — so the replacement is
+ * started only after the old poll's `finally` has run.
+ */
+export function createPollFlightGuard(): PollFlightGuard {
+  let owner: number | null = null;
+  let issued = 0;
+  return {
+    begin(): number {
+      issued += 1;
+      owner = issued;
+      return issued;
+    },
+    inFlight(): boolean {
+      return owner !== null;
+    },
+    settle(token: number): void {
+      if (owner === token) owner = null;
+    },
+  };
+}

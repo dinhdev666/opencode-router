@@ -148,7 +148,7 @@ function buildChecks(ctx: AppContext): DiagnosticCheck[] {
   });
 
   // 4. Enabled model.
-  const modelsEnabled = safeRead(() => ctx.repo.enabledModelIds().length, 0);
+  const modelsEnabled = safeRead(() => ctx.repo.countEnabledModels(), 0);
   checks.push({
     id: 'models.enabled',
     status: modelsEnabled > 0 ? 'ok' : 'warn',

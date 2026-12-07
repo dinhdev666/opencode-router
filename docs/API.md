@@ -39,6 +39,7 @@ for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}
 | 401 | `no_api_key_configured` | no gateway key exists yet → create one in the dashboard |
 | 401 | `invalid_api_key` | unknown, disabled or revoked key |
 | 400 | `model_required` | request body has no `model` |
+| 400 | `invalid_stream` | `stream` is present but not a boolean (`"true"`, `1`, …) |
 | 404 | `model_not_found` | model missing/disabled in the registry |
 | 404 | `unknown_endpoint` | authenticated request to an unknown `/v1/*` path |
 | 405 | `method_not_allowed` | known `/v1/*` path called with an unsupported method (carries `Allow`) |
@@ -52,6 +53,7 @@ for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}
 | 502 | `upstream_response_too_large` | a buffered response exceeded `upstream_response_max_bytes` |
 | 502 | `invalid_provider_credentials` | the stored provider key cannot be encoded as an HTTP header value |
 | 504 | `upstream_timeout` | every candidate timed out (aggregated after exhaustion) |
+| 499 | `client_stalled` | logged only: the client stopped reading and the drain wait expired |
 
 The router retries the next provider for `408`, `409`, `425`, `429`, every `5xx` (incl. `529`) and
 network/timeout errors, up to the configured retry budget (Dashboard → Settings → Routing). A timed-out
@@ -195,7 +197,9 @@ leading BOM reach the client unchanged. Every blank-line frame boundary is recog
 `x_opencode` objects are stripped too.
 
 `request_timeout_ms` (Dashboard → Settings → Routing) is a total deadline that covers the streamed body, and
-`stream_idle_timeout_ms` (default 120000, min 1000) cuts off an upstream that goes silent between frames/reads.
+`stream_idle_timeout_ms` (default 120000, min 1000) cuts off an upstream that goes silent between reads. The
+idle timer is suspended while the gateway waits for a slow client to drain, so a healthy upstream is never
+aborted as a timeout; if that drain wait expires the request is logged with `client_stalled` (status 499).
 An unterminated SSE frame is capped at 1 MiB: the upstream is aborted and the request fails with
 `502 upstream_frame_too_large`. Client aborts terminate the upstream request and are logged with
 `client_aborted` (status 499). A retryable upstream `retry-after` (delta seconds or HTTP-date) is honoured,

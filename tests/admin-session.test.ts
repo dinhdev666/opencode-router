@@ -1,5 +1,10 @@
 import type { FastifyRequest } from 'fastify';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  SESSION_TOUCH_INTERVAL_MS,
+  resetSessionTouchThrottle,
+  touchSessionThrottled,
+} from '../src/admin/auth.js';
 import {
   SESSION_COOKIE,
   buildSessionCookie,
@@ -160,5 +165,44 @@ describe('isSecureRequest (AD-09) and trustProxy', () => {
     const untrusted = ctxWith({ trustProxy: false });
     expect(sessionCookieOptions(untrusted, request('http', { 'x-forwarded-proto': 'https' })).secure).toBe(false);
     expect(sessionCookieOptions(untrusted, request('https')).secure).toBe(true);
+  });
+});
+
+describe('session touch throttle (A4)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    resetSessionTouchThrottle();
+  });
+
+  it('writes last_seen_at at most once per SESSION_TOUCH_INTERVAL_MS and advances after the window', () => {
+    vi.useFakeTimers();
+    resetSessionTouchThrottle();
+    const touched: string[] = [];
+    const ctx = {
+      repo: {
+        touchSession: (id: string) => {
+          touched.push(id);
+        },
+      },
+    } as unknown as AppContext;
+
+    touchSessionThrottled(ctx, 'sid-1');
+    // A second authenticated request inside the window must not write the DB.
+    touchSessionThrottled(ctx, 'sid-1');
+    expect(touched).toEqual(['sid-1']);
+
+    // Just before the window closes the throttle still holds.
+    vi.advanceTimersByTime(SESSION_TOUCH_INTERVAL_MS - 1);
+    touchSessionThrottled(ctx, 'sid-1');
+    expect(touched).toHaveLength(1);
+
+    // Past the window the next request advances `last_seen_at` again.
+    vi.advanceTimersByTime(1);
+    touchSessionThrottled(ctx, 'sid-1');
+    expect(touched).toEqual(['sid-1', 'sid-1']);
+
+    // The throttle is per session, not global.
+    touchSessionThrottled(ctx, 'sid-2');
+    expect(touched).toEqual(['sid-1', 'sid-1', 'sid-2']);
   });
 });

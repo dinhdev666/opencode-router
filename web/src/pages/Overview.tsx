@@ -107,7 +107,11 @@ export function OverviewPage(): ReactNode {
     pollMs: realtime.mode === 'sse' ? 0 : 15_000,
   });
 
-  const stats = statsResource.data;
+  // W3: a window switch leaves the previous payload in place until the new one lands.
+  // Rendering it would re-bucket that series at the new window's width and print the old
+  // totals under the new label, so a stale payload is treated as absent for the whole page.
+  const statsStale = statsResource.stale;
+  const stats = statsStale ? null : statsResource.data;
   const series = stats?.series ?? [];
   const chartPoints = useMemo(() => mergeSeries(series, realtime.feed), [series, realtime.feed]);
   const kpiSpark = useMemo(() => series.map((point) => point.requests), [series]);
@@ -142,12 +146,14 @@ export function OverviewPage(): ReactNode {
   );
 
   const healthProviders = stats?.health.providers ?? [];
-  const loading = statsResource.loading && !stats;
+  // W3: the chart may only be drawn once the series belongs to the selected window, so a
+  // stale response keeps the skeleton instead of re-labelling the previous window.
+  const loading = statsStale || (statsResource.loading && !stats);
   const topModels = stats?.byModel ?? [];
   const maxModelRequests = Math.max(1, ...topModels.map((entry) => entry.requests));
   // C-03: unknown (in flight) and empty windows both resolve to `null`, so the card
   // renders '—' instead of a favourable default such as a fake 100 %.
-  const successLoading = statsResource.loading;
+  const successLoading = statsResource.loading || statsStale;
   const successRate = successRateValue(totals, { loading: successLoading });
   const successPlaceholder = isSuccessRatePlaceholder(totals, { loading: successLoading });
 

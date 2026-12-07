@@ -1,3 +1,4 @@
+import { connect } from 'node:net';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -312,6 +313,107 @@ describe('SSE frame cap and idle timeout (GW-05)', () => {
     expect(row.errorCode).toBe('upstream_timeout');
     expect(row.status).toBe(504);
     expect(row.ok).toBe(false);
+  });
+});
+
+/* --------------------------------------------------------------------- G1 */
+
+describe('client stall classification (G1)', () => {
+  it('logs client_stalled/499 instead of upstream_timeout/504 when the client stops reading', async () => {
+    const chunk = `data: {"pad":"${'a'.repeat(64 * 1024)}"}\n\n`;
+    let stopped = false;
+    const slow = await startUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const pump = (): void => {
+        if (stopped || res.writableEnded || res.destroyed) return;
+        res.write(chunk);
+        setTimeout(pump, 25);
+      };
+      pump();
+    });
+    addProvider('slow', slow.baseUrl, 1);
+    db.repo.setSetting('stream_idle_timeout_ms', '1000');
+    db.repo.setSetting('request_timeout_ms', '600000');
+
+    const { port } = app.server.address() as AddressInfo;
+    const body = chatBody().replace('{"model"', '{"stream":true,"model"');
+    const socket = connect({ host: '127.0.0.1', port });
+    let received = '';
+    let requestId = '';
+    const finished = new Promise<void>((resolve) => {
+      socket.on('data', (buffer: Buffer) => {
+        received += buffer.toString('latin1');
+        requestId = /x-opencode-router-request-id: *([^\r\n]+)/i.exec(received)?.[1]?.trim() ?? requestId;
+        // Parse the response head, then stop reading entirely: the kernel buffers
+        // fill up, the gateway's `write()` returns false and it must wait for
+        // `drain` while the provider keeps streaming.
+        if (received.includes('\r\n\r\n')) socket.pause();
+      });
+      socket.on('error', () => resolve());
+      socket.on('close', () => resolve());
+    });
+    socket.write(
+      `POST ${CHAT} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+        `authorization: Bearer ${apiKey}\r\ncontent-type: application/json\r\n` +
+        `content-length: ${Buffer.byteLength(body)}\r\nconnection: keep-alive\r\n\r\n${body}`,
+    );
+
+    const row = await waitFor(
+      () => (requestId === '' ? null : logsFor(db, requestId)[0]),
+      'the stalled-client log row',
+    );
+    stopped = true;
+    socket.destroy();
+    await finished;
+
+    expect(requestId).not.toBe('');
+    expect(received).toContain('200 OK');
+    expect(row.errorCode).toBe('client_stalled');
+    expect(row.status).toBe(499);
+    expect(row.ok).toBe(false);
+    expect(row.stream).toBe(true);
+  });
+});
+
+/* --------------------------------------------------------------------- G3 */
+
+describe('stream field validation (G3)', () => {
+  it('rejects a present non-boolean stream with 400 invalid_stream and one log row', async () => {
+    const upstream = await startUpstream((_req, res) => jsonResponse(res, 200, { ok: true }));
+    addProvider('up', upstream.baseUrl, 1);
+
+    for (const value of ['true', 1, 'false', 0, null]) {
+      const response = await gatewayFetch(CHAT, {
+        method: 'POST',
+        body: JSON.stringify({ model: 'test/model', stream: value, messages: [{ role: 'user', content: 'x' }] }),
+      });
+      expect(response.status, JSON.stringify(value)).toBe(400);
+      const body = (await response.json()) as { error?: { code?: string; param?: string } };
+      expect(body.error?.code, JSON.stringify(value)).toBe('invalid_stream');
+
+      const requestId = response.headers.get('x-opencode-router-request-id')!;
+      const logs = logsFor(db, requestId);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toMatchObject({ status: 400, ok: false, errorCode: 'invalid_stream' });
+    }
+    // The upstream must never see the rejected request.
+    expect(upstream.requests).toHaveLength(0);
+    expect(db.repo.listLogs({}).total).toBe(5);
+  });
+
+  it('still proxies an absent or boolean stream', async () => {
+    const upstream = await startUpstream((_req, res) => jsonResponse(res, 200, { ok: true }));
+    addProvider('up', upstream.baseUrl, 1);
+
+    for (const payload of [
+      { model: 'test/model', messages: [{ role: 'user', content: 'x' }] },
+      { model: 'test/model', stream: false, messages: [{ role: 'user', content: 'x' }] },
+    ]) {
+      const response = await gatewayFetch(CHAT, { method: 'POST', body: JSON.stringify(payload) });
+      expect(response.status, JSON.stringify(payload)).toBe(200);
+      expect(await response.json()).toEqual({ ok: true });
+    }
+    expect(upstream.requests).toHaveLength(2);
   });
 });
 

@@ -2,7 +2,7 @@
  * `/admin/api/settings` — settings view/patch, password change, session
  * revocation, signing-secret rotation and the audit log.
  */
-import { writeFileSync } from 'node:fs';
+import { chmodSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
@@ -128,7 +128,7 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
       counts: {
         ...counts,
         keysActive: activeKeyCount(ctx),
-        modelsEnabled: ctx.repo.enabledModelIds().length,
+        modelsEnabled: ctx.repo.countEnabledModels(),
         sessionsActive: sessions.length,
       },
       syncedAt: settingTimestamp(ctx, SETTING_MODELS_SYNCED_AT),
@@ -216,9 +216,17 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
       );
     }
     const secret = randomHex(32);
+    const secretPath = resolve(ctx.config.dataDir, '.secret');
     try {
       // Durable first: if the write fails nothing changes and no session is lost.
-      writeFileSync(resolve(ctx.config.dataDir, '.secret'), secret, { mode: 0o600 });
+      writeFileSync(secretPath, secret, { mode: 0o600 });
+      // A5: `mode` only applies when the file is created, so a pre-existing `.secret`
+      // with looser bits would stay world-readable after a rotation.
+      try {
+        chmodSync(secretPath, 0o600);
+      } catch {
+        // Windows has no POSIX mode bits; the write already succeeded.
+      }
     } catch (error) {
       ctx.logger?.error?.({ err: error }, 'failed to persist rotated signing secret');
       throw new HttpError(500, 'secret_persist_failed', 'Could not persist the new signing secret; nothing was changed');
