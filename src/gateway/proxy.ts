@@ -368,8 +368,56 @@ function disposeUpstream(upstream: UpstreamResponse): void {
 
 type AttemptResult =
   | { kind: 'ok'; response: UpstreamResponse; latencyMs: number }
-  | { kind: 'retry' | 'fatal'; status: number | null; error: ApiError; latencyMs: number }
+  | { kind: 'retry'; status: number | null; error: ApiError; latencyMs: number }
+  | {
+      kind: 'fatal';
+      status: number | null;
+      error: ApiError;
+      latencyMs: number;
+      /**
+       * Set when the upstream rejected a request parameter it does not implement
+       * (`400 unsupported_parameter`); the value is the parameter name the gateway knows
+       * how to drop for a single compatibility retry (see `unsupportedParameterName`).
+       */
+      unsupportedParam?: string | null;
+    }
   | { kind: 'abort'; latencyMs: number; timedOut: boolean; error: ApiError | null };
+
+/**
+ * Parameters the gateway may drop for one compatibility retry when a provider answers
+ * `400 unsupported_parameter`. Only hints that cannot change the model output qualify:
+ * `prompt_cache_key` is a cache-routing hint, so a provider without prompt caching can
+ * still serve the exact same completion. Correctness-affecting fields are never dropped.
+ */
+const COMPAT_STRIP_PARAMS: readonly string[] = ['prompt_cache_key'];
+
+/**
+ * Detects an upstream `400 unsupported_parameter` that names a droppable hint. Both the
+ * OpenAI envelope (`{error:{code,param,message}}`) and the flat variant some gateways
+ * return (`{code,message}`) are recognized, because providers that reject the parameter
+ * are exactly the ones likely to deviate from the envelope.
+ */
+export function unsupportedParameterName(status: number, body: string): string | null {
+  if (status !== 400 || body.length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body) as unknown;
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  const nested =
+    record.error !== null && typeof record.error === 'object' && !Array.isArray(record.error)
+      ? (record.error as Record<string, unknown>)
+      : record;
+  const code = typeof nested.code === 'string' ? nested.code : null;
+  if (code !== 'unsupported_parameter') return null;
+  const haystack = [nested.param, nested.message, record.param, record.message]
+    .filter((value): value is string => typeof value === 'string')
+    .join(' ');
+  return COMPAT_STRIP_PARAMS.find((param) => haystack.includes(param)) ?? null;
+}
 
 async function readResponseText(response: Response): Promise<string> {
   try {
@@ -492,7 +540,16 @@ async function runAttempt(
     }
 
     // 400/401/403/404/422 & friends: the client request is at fault, do not burn other providers.
-    return { kind: 'fatal', status: upstream.status, error: mapped, latencyMs };
+    // For a droppable cache hint (`prompt_cache_key`) the answer is a 400
+    // `unsupported_parameter`: the request itself is fine, the provider simply lacks the
+    // feature, so the caller (attempt loop) may retry once without that hint.
+    return {
+      kind: 'fatal',
+      status: upstream.status,
+      error: mapped,
+      latencyMs,
+      unsupportedParam: unsupportedParameterName(upstream.status, text),
+    };
   } catch (error) {
     const latencyMs = Date.now() - startedAt;
     const abortReason = upstream?.abortReason ?? null;
@@ -1462,6 +1519,9 @@ async function handleProxyRequest(
     let commonFailureCode: string | null = null;
     let commonFailureCodeStable = true;
     let aborted = false;
+    // At most one compatibility retry per client request: the first upstream 400 that
+    // names a droppable hint (`prompt_cache_key`) drops it and resends to the same provider.
+    let compatRetryDone = false;
 
     const noteFailureCode = (code: string | null): void => {
       const normalized = code ?? 'api_error';
@@ -1488,7 +1548,7 @@ async function handleProxyRequest(
 
       attempts += 1;
       lastAttemptProvider = fresh;
-      const attempt = await runAttempt(ctx, fresh, route, {
+      let attempt = await runAttempt(ctx, fresh, route, {
         requestId,
         attempt: attempts,
         path: upstreamPath,
@@ -1501,6 +1561,48 @@ async function handleProxyRequest(
         body: normalizedBody,
         stream,
       });
+
+      // Upstream compatibility retry. `prompt_cache_key` only routes prompt caching, so a
+      // provider that does not implement it can still serve the identical completion; it
+      // just rejects the whole request with `400 unsupported_parameter`. Dropping the hint
+      // and resending once to the same provider keeps standard OpenAI clients working
+      // without weakening pass-through for providers that do support it. The retry is an
+      // ordinary logged attempt (no cooldown, no provider event, still one client log row)
+      // and is allowed once beyond `max_retries` so a tight budget cannot skip the fix.
+      const rejectParam = attempt.kind === 'fatal' ? (attempt.unsupportedParam ?? null) : null;
+      if (
+        !compatRetryDone &&
+        rejectParam !== null &&
+        Object.prototype.hasOwnProperty.call(normalizedBody, rejectParam)
+      ) {
+        compatRetryDone = true;
+        const compatBody: Json = { ...normalizedBody };
+        delete compatBody[rejectParam];
+        ctx.logger.debug(
+          {
+            providerId: fresh.id,
+            requestId,
+            param: rejectParam,
+            droppedForRetry: true,
+          },
+          'upstream rejected a droppable parameter; retrying once without it',
+        );
+        attempts += 1;
+        attempt = await runAttempt(ctx, fresh, route, {
+          requestId,
+          attempt: attempts,
+          path: upstreamPath,
+          timeoutMs,
+          cooldownMs,
+          userAgent: upstreamUserAgent,
+          signal: guard.signal,
+          headers: requestHeaders,
+          // The compatibility body is JSON: raw bytes would still carry the hint.
+          rawBody: null,
+          body: compatBody,
+          stream,
+        });
+      }
 
       if (attempt.kind === 'abort') {
         if (attempt.timedOut) {
