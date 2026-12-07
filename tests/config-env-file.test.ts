@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadConfig, loadDotEnv } from '../src/config.js';
+import { TRUST_PROXY_DEFAULT, loadConfig, loadDotEnv } from '../src/config.js';
 
 /**
  * Regression coverage for the `.env` bootstrap: the README/`.env.example` workflow only
@@ -84,5 +84,28 @@ describe('loadDotEnv', () => {
 
     expect(loadDotEnv(dir).loaded).toBe(true);
     expect(loadConfig().providerAllowPrivateHosts).toBe(true);
+  });
+});
+
+describe('TRUST_PROXY default (T15)', () => {
+  it('is the exported constant: false unless explicitly opted in', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+    setEnv('TRUST_PROXY', undefined);
+
+    // The doc checker reads TRUST_PROXY_DEFAULT, so it must be the real fallback.
+    expect(TRUST_PROXY_DEFAULT).toBe(false);
+    expect(loadConfig().trustProxy).toBe(false);
+  });
+
+  it('accepts the documented opt-in forms', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+
+    setEnv('TRUST_PROXY', 'true');
+    expect(loadConfig().trustProxy).toBe(true);
+
+    setEnv('TRUST_PROXY', '10.0.0.0/8, 127.0.0.1');
+    expect(loadConfig().trustProxy).toEqual(['10.0.0.0/8', '127.0.0.1']);
   });
 });

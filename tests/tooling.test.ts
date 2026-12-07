@@ -5,10 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_BASE_REF,
   MAX_SUBJECT_LENGTH,
+  argumentProblem,
   buildFixtureRepo,
   commitRange,
   createSelfTestCases,
+  defaultBaseRefAvailable,
   emptyRangeFails,
   lint,
   runSelfTest as runCommitSelfTest,
@@ -26,6 +29,7 @@ import {
   collectRoutes,
   collectSettingDefaults,
   collectSettingKeys,
+  createDocCheckFixtures,
   methodMatches,
   normalizePath,
   pathMatches,
@@ -40,10 +44,18 @@ import {
   parseEnvExample,
   runSelfTest as runEnvSelfTest,
 } from '../scripts/check-env-example.js';
-import { DEFAULT_E2E_REQUEST_TIMEOUT_MS, E2E_REQUEST_TIMEOUT_MS, e2eFetch, setE2ePhase } from '../scripts/e2e-http.js';
-import { chromeVersion, ensureChrome, isChromeVersionOutput } from '../scripts/screenshots.js';
-import { extractSessionCookie } from '../scripts/live-check.js';
-import { planStages, stageCommand } from '../scripts/verify.js';
+import {
+  DEFAULT_E2E_REQUEST_TIMEOUT_MS,
+  E2E_REQUEST_TIMEOUT_MS,
+  e2eFetch,
+  optionalPortFromEnv,
+  portFromEnv,
+  setE2ePhase,
+} from '../scripts/e2e-http.js';
+import { DEFAULT_LIVE_REQUEST_TIMEOUT_MS, LIVE_REQUEST_TIMEOUT_MS, extractSessionCookie } from '../scripts/live-check.js';
+import { EXPECTED, SHOTS, chromeVersion, ensureChrome, isChromeVersionOutput } from '../scripts/screenshots.js';
+import { runSmokeDist } from '../scripts/smoke-dist.js';
+import { STAGE_KILL_GRACE_MS, VERIFY_STAGES, planStages, stageCommand } from '../scripts/verify.js';
 
 /* --------------------------------------------------------------------- fixtures */
 
@@ -169,7 +181,9 @@ describe('commit-message validator', () => {
   ];
 
   it.each(accepted)('accepts %j', (subject, body) => {
-    expect(validateSubject(subject, body)).toEqual([]);
+    // T2: tooling prefixes are only skipped for commit records — these cases model
+    // `git log` output, which is the only caller allowed to pass this option.
+    expect(validateSubject(subject, body, { allowToolingPrefixes: true })).toEqual([]);
   });
 
   const rejected: Array<[subject: string, body: string | undefined, expected: string]> = [
@@ -182,6 +196,13 @@ describe('commit-message validator', () => {
     ['feat(Gateway): add provider rotation', undefined, 'does not match'],
     ['feat: ', undefined, 'does not match'],
     ['Merge branch \'main\' into feat/rotation', undefined, 'does not match'],
+    // T2: the tooling ignore-list must never cover a PR title, because the squash merge
+    // writes the title to `main` verbatim.
+    ['fixup! feat: add provider rotation', undefined, 'does not match'],
+    ['squash! feat: add provider rotation', undefined, 'does not match'],
+    ['amend! feat: add provider rotation', undefined, 'does not match'],
+    ['Revert "feat: add provider rotation"', undefined, 'does not match'],
+    ['Initial commit', undefined, 'does not match'],
     ['feat!: remove legacy endpoint', 'no footer here', 'breaking change "!" requires a "BREAKING CHANGE:" footer'],
     [
       `feat: ${'a'.repeat(MAX_SUBJECT_LENGTH)}`,
@@ -201,6 +222,14 @@ describe('commit-message validator', () => {
 
   it('treats an empty subject as invalid', () => {
     expect(validateSubject('')).toEqual(['empty subject']);
+  });
+
+  it('T2: skips a tooling prefix for commits but never for a PR title', () => {
+    const subject = 'fixup! feat: add provider rotation';
+    expect(validateSubject(subject, undefined, { allowToolingPrefixes: true })).toEqual([]);
+    for (const title of [subject, 'squash! nope', 'amend! nope', 'Revert "feat: x"', 'Initial commit']) {
+      expect(validateSubject(title)).not.toEqual([]);
+    }
   });
 });
 
@@ -236,6 +265,26 @@ describe('commit-message range and --single handling', () => {
     const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     const result = lint({ single: head });
     expect(result.linted).toBe(1);
+  });
+
+  it('T8: a lone positional revision is rejected instead of silently discarded', () => {
+    expect(argumentProblem({ base: 'origin/main' })).toContain('base and head must be provided together');
+    expect(argumentProblem({ head: 'HEAD' })).toContain('base and head must be provided together');
+    expect(argumentProblem({ base: 'origin/main', head: 'HEAD' })).toBeNull();
+    expect(argumentProblem({})).toBeNull();
+  });
+
+  it('T8: positional revisions cannot be combined with --single', () => {
+    expect(argumentProblem({ single: 'abc123', base: 'origin/main' })).toContain('--single');
+    expect(argumentProblem({ single: 'abc123', head: 'HEAD' })).toContain('--single');
+    expect(argumentProblem({ single: 'abc123' })).toBeNull();
+  });
+
+  it('T8: the default base ref is origin/main and is probed, not assumed', () => {
+    expect(DEFAULT_BASE_REF).toBe('origin/main');
+    // `HEAD` always resolves; `origin/main` need not exist (a fresh fork, a CI checkout
+    // without the base ref), which is exactly the case the CLI turns into an explicit SKIP.
+    expect(typeof defaultBaseRefAvailable()).toBe('boolean');
   });
 });
 
@@ -281,6 +330,13 @@ describe('Defect 5: --single resolves the exact commit (no merge ancestor substi
   it('--single on an unknown sha still fails with "could not be read"', () => {
     useFixture();
     expect(() => lint({ single: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' })).toThrow(/could not be read/);
+  });
+
+  it('T8: defaultBaseRefAvailable is false in a checkout without origin/main', () => {
+    useFixture();
+    // The throw-away repository has no remote, so the no-argument default range has
+    // nothing to compare against: that is the case the CLI turns into an explicit SKIP.
+    expect(defaultBaseRefAvailable()).toBe(false);
   });
 
   it('an explicitly supplied base+head pair with zero commits still fails', () => {
@@ -333,6 +389,22 @@ describe('D-01/D-14: commit-linter self-test', () => {
       log.mockRestore();
       error.mockRestore();
     }
+  });
+
+  it('T5: an unknown inverted case name fails with the list of valid names', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errors: string[] = [];
+    const error = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    try {
+      expect(runCommitSelfTest({ invertCase: 'no-such-case-name' })).toBe(1);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    expect(errors.join('\n')).toContain('unknown --self-test-invert case');
+    expect(errors.join('\n')).toContain('bad type via --single');
   });
 
   it('fixture cases include both expectations, so the self-test can fail', () => {
@@ -392,6 +464,7 @@ describe('D-03: check-docs collectors', () => {
       'FIXTURE_RETRIES',
       'FIXTURE_SECRET',
       'NODE_ENV',
+      'TRUST_PROXY',
     ]);
     // Findings must point at the file that reads the var, not at src/config.ts always.
     expect(usage.get('EXTRA_MODE')).toBe('src/util/extra.ts:2');
@@ -446,6 +519,20 @@ describe('D-03: check-docs collectors', () => {
     expect(real.get('SESSION_TTL_MS')).toBe(604800000);
     expect(real.get('TRUST_PROXY')).toBe(false);
     expect(real.get('HOST')).toBe('0.0.0.0');
+  });
+
+  it('T15: reads TRUST_PROXY from the exported constant, so a flipped default fails', () => {
+    const root = makeRepoFixture();
+    expect(collectConfigDefaults(root).get('TRUST_PROXY')).toBe(false);
+    // The checker used to infer `false` from a `/return false;/` heuristic, which kept
+    // reporting the documented default even after the code default changed.
+    patchFixtureFile(root, 'src/config.ts', 'export const TRUST_PROXY_DEFAULT = false;', 'export const TRUST_PROXY_DEFAULT = true;');
+    const findings = runCheck(root).findings;
+    expect(
+      findings.some(
+        (finding) => finding.message.includes('TRUST_PROXY') && finding.message.includes('documented with default "false"'),
+      ),
+    ).toBe(true);
   });
 
   it('collects documented defaults from the SPEC env table', () => {
@@ -710,6 +797,18 @@ describe('D-14: check-docs self-test', () => {
     expect(failures[0]).toContain('undocumented env var');
     expect(failures[0]).toContain('[inverted expectation]');
   });
+
+  it('T5: an unknown inverted fixture name fails with the list of valid names', () => {
+    const { failures } = runDocsSelfTest({ invertCase: 'no-such-fixture' });
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain('unknown --self-test-invert fixture');
+    expect(failures[0]).toContain('clean fixture tree');
+  });
+
+  it('T15: the fixture set includes the flipped TRUST_PROXY default', () => {
+    const names = createDocCheckFixtures().map((fixture) => fixture.name);
+    expect(names).toContain('TRUST_PROXY code default flipped');
+  });
 });
 
 /* ------------------------------------------------------------ .env.example parity */
@@ -798,7 +897,7 @@ describe('D-05: .env.example parity', () => {
     expect(findings).toEqual([]);
   });
 
-  it('self-test passes on the fixture set and would catch a wrong expectation', () => {
+  it('self-test passes on the fixture set and catches a wrong expectation', () => {
     const { failures, cases } = runEnvSelfTest();
     expect(cases).toBeGreaterThanOrEqual(5);
     expect(failures).toEqual([]);
@@ -806,6 +905,28 @@ describe('D-05: .env.example parity', () => {
     // any one case flips it into the failure list.
     const broken = createEnvExampleFixtures().filter((fixture) => !fixture.expectClean);
     expect(broken.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('T4: an inverted expectation makes the env self-test fail', () => {
+    const { failures } = runEnvSelfTest({ invertCase: 'documented default contradicts the code' });
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain('documented default contradicts the code');
+    expect(failures[0]).toContain('[inverted expectation]');
+  });
+
+  it('T4: mutateFixture can force a failure, proving the seam detects a broken checker', () => {
+    const { failures } = runEnvSelfTest({
+      mutateFixture: (fixture) => (fixture.name === 'consistent template' ? { ...fixture, expectClean: false } : fixture),
+    });
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain('consistent template');
+  });
+
+  it('T5: an unknown inverted case name fails with the list of valid names', () => {
+    const { failures } = runEnvSelfTest({ invertCase: 'no-such-case-name' });
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain('unknown --self-test-invert fixture');
+    expect(failures[0]).toContain('consistent template');
   });
 });
 
@@ -864,6 +985,16 @@ describe('D-06: screenshots Chrome guard', () => {
     vi.stubEnv('CHROME_PATH', '/custom/chrome');
     await expect(ensureChrome('/nonexistent/chrome-binary', true)).resolves.toBe('ok');
   });
+
+  it('T22: every captured shot asserts expected content', () => {
+    for (const shot of SHOTS) {
+      // `overview-light` used to be captured with no EXPECTED entry, so a broken
+      // light-mode render was reported as fine.
+      expect(EXPECTED[shot.name], `missing EXPECTED entry for ${shot.name}`).toBeDefined();
+      expect(EXPECTED[shot.name]!.length).toBeGreaterThan(0);
+    }
+    expect(EXPECTED['overview-light']).toEqual(['Overview', 'Requests']);
+  });
 });
 
 /* -------------------------------------------------------------------- live-check */
@@ -890,6 +1021,22 @@ describe('D-13: live-check session cookie extraction', () => {
   it('redacts a malformed cookie value', () => {
     const response = new Response('{}', { headers: { 'set-cookie': 'garbage' } });
     expect(() => extractSessionCookie(response)).toThrow(/malformed Set-Cookie/);
+  });
+
+  it('T19: the live check carries a per-request deadline', () => {
+    expect(DEFAULT_LIVE_REQUEST_TIMEOUT_MS).toBe(60_000);
+    expect(Number.isInteger(LIVE_REQUEST_TIMEOUT_MS)).toBe(true);
+    expect(LIVE_REQUEST_TIMEOUT_MS).toBeGreaterThan(0);
+    // Every live call must go through the deadline wrapper, not a bare `fetch(`.
+    const source = readRepoFile('scripts/live-check.ts');
+    expect(source).toContain('AbortSignal.timeout(LIVE_REQUEST_TIMEOUT_MS)');
+    expect(source).not.toMatch(/return fetch\(/);
+  });
+
+  it('T19: importing the module does not start the live harness', () => {
+    // `tests/tooling.test.ts` imports `extractSessionCookie`; the harness must only run
+    // as a direct CLI invocation (it otherwise spawns a server and hits the network).
+    expect(readRepoFile('scripts/live-check.ts')).toContain('const isDirectRun =');
   });
 });
 
@@ -950,6 +1097,39 @@ describe('T7: e2e HTTP calls carry a per-request deadline', () => {
   });
 });
 
+/* ------------------------------------------------- T17 port override validation */
+
+describe('T17: validated E2E_*_PORT overrides', () => {
+  it('falls back when the knob is unset or blank', () => {
+    vi.stubEnv('OKR_TEST_PORT', '');
+    expect(portFromEnv('OKR_TEST_PORT', 20197)).toBe(20197);
+    expect(optionalPortFromEnv('OKR_TEST_PORT')).toBeNull();
+  });
+
+  it('accepts a valid port value', () => {
+    vi.stubEnv('OKR_TEST_PORT', ' 2345 ');
+    expect(portFromEnv('OKR_TEST_PORT', 1)).toBe(2345);
+    expect(optionalPortFromEnv('OKR_TEST_PORT')).toBe(2345);
+  });
+
+  it('rejects a non-numeric, fractional or out-of-range override with the knob name', () => {
+    for (const bad of ['abc', '12.5', '0', '70000', '-1']) {
+      vi.stubEnv('OKR_TEST_PORT', bad);
+      expect(() => portFromEnv('OKR_TEST_PORT', 1)).toThrow(`OKR_TEST_PORT must be a port number, got "${bad}"`);
+      // The optional variant must not silently ignore a typo either.
+      expect(() => optionalPortFromEnv('OKR_TEST_PORT')).toThrow(/must be a port number/);
+    }
+  });
+
+  it('keeps the E2E_*_PORT knobs discoverable through the validated helper', () => {
+    const source = readRepoFile('scripts/e2e.ts');
+    for (const knob of ['E2E_PORT', 'E2E_MOCK_A_PORT', 'E2E_MOCK_B_PORT', 'E2E_ALT_PORT']) {
+      expect(source).toContain(`'${knob}'`);
+    }
+    expect(source).not.toMatch(/Number\(process\.env\.E2E_/);
+  });
+});
+
 /* ---------------------------------------------------------- mock upstream (T8) */
 
 describe('T8: mock upstream reports a busy port', () => {
@@ -976,6 +1156,18 @@ describe('T8: mock upstream reports a busy port', () => {
     },
     30_000,
   );
+});
+
+describe('T18: mock upstream credential-failure diagnostics are bounded', () => {
+  it('caps the list and clears it on /__control {reset:true}', () => {
+    const source = readRepoFile('scripts/mock-upstream.ts');
+    expect(source).toContain('AUTH_FAILURE_LIMIT');
+    expect(source).toMatch(/authFailures\.length > AUTH_FAILURE_LIMIT\) authFailures\.shift\(\)/);
+    expect(source).toContain('authFailures.length = 0;');
+    // Rejections go through the bounded recorder; the single push lives inside it.
+    expect(source).toContain('recordAuthFailure(`missing/invalid key on ${path}`)');
+    expect([...source.matchAll(/authFailures\.push\(/g)]).toHaveLength(1);
+  });
 });
 
 /* ----------------------------------------------------------------------- verify */
@@ -1006,20 +1198,26 @@ describe('T2/D-15: verify stage planning', () => {
       'typecheck',
       'test',
       'check:docs',
+      'check:env-example',
       'self-test:docs',
       'self-test:commits',
+      'lint:commits',
       'build',
+      'smoke',
       'test:e2e',
     ]);
   });
 
-  it('--fast skips build and e2e but keeps the checker self-tests', () => {
+  it('--fast skips build and e2e but keeps the checker self-tests, commit lint and smoke', () => {
     expect(planStages(true).map((stage) => stage.script)).toEqual([
       'typecheck',
       'test',
       'check:docs',
+      'check:env-example',
       'self-test:docs',
       'self-test:commits',
+      'lint:commits',
+      'smoke',
     ]);
   });
 
@@ -1029,6 +1227,36 @@ describe('T2/D-15: verify stage planning', () => {
       expect(scripts).toContain(stage);
       expect(scripts.indexOf(stage)).toBeLessThan(scripts.indexOf('build'));
     }
+  });
+
+  it('T1: smoke runs after build and is not skipped by --fast', () => {
+    const full = planStages().map((stage) => stage.script);
+    const fast = planStages(true).map((stage) => stage.script);
+    expect(full.indexOf('smoke')).toBeGreaterThan(full.indexOf('build'));
+    expect(full.indexOf('smoke')).toBeLessThan(full.indexOf('test:e2e'));
+    // It stays in the fast loop (it prints SKIP without dist/) so the spawn path is
+    // exercised before CI, not only in the full run.
+    expect(fast).toContain('smoke');
+    expect(VERIFY_STAGES.filter((stage) => stage.script === 'smoke').every((stage) => !stage.slow)).toBe(true);
+  });
+
+  it('T21: every stage has a positive budget so a wedged stage cannot hang the gate', () => {
+    for (const stage of VERIFY_STAGES) {
+      expect(stage.timeoutMs).toBeGreaterThan(0);
+    }
+    expect(STAGE_KILL_GRACE_MS).toBeGreaterThan(0);
+  });
+});
+
+/* ------------------------------------------------------------ dist boot smoke (T1) */
+
+describe('T1: dist boot smoke', () => {
+  it('skips explicitly when there is no build instead of passing silently', async () => {
+    const root = makeRoot('okr-smoke-');
+    const result = await runSmokeDist({ root });
+    expect(result.status).toBe('skipped');
+    expect(result.detail).toContain(join('dist', 'src', 'index.js'));
+    expect(result.detail).toContain('pnpm build');
   });
 });
 
@@ -1052,14 +1280,45 @@ describe('D-07: e2e SSE readiness (no fixed sleep)', () => {
   });
 });
 
+/* ------------------------------------------ T7/T9 e2e coverage guards (source-level) */
+
+describe('T7/T9: e2e coverage for the redirect contract and the per-session revoke', () => {
+  it('asserts the 3xx → 502 upstream_redirect contract through the mock control endpoint', () => {
+    const source = readRepoFile('scripts/e2e.ts');
+    expect(source).toContain('upstream_redirect');
+    expect(source).toContain('alwaysStatus: 302');
+    expect(source).toContain('cooldownUntil');
+  });
+
+  it('asserts the per-session revoke error codes and its audit row', () => {
+    const source = readRepoFile('scripts/e2e.ts');
+    expect(source).toContain('cannot_revoke_current');
+    expect(source).toContain('session_not_found');
+    expect(source).toContain('settings.session.revoke');
+  });
+});
+
 /* ---------------------------------------------------------------- CI workflow */
 
 describe('D-01/D-02/D-14: CI workflow wiring', () => {
   const workflow = (): string => readRepoFile('.github/workflows/ci.yml');
 
+  /**
+   * The text of one top-level job. A job body is indented four spaces, so a line with
+   * exactly two spaces and a trailing colon starts the next job.
+   */
+  function jobBlock(text: string, job: string): string {
+    const marker = `\n  ${job}:\n`;
+    const start = text.indexOf(marker);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const rest = text.slice(start + marker.length);
+    const next = /\n  [a-z][a-z0-9-]*:\n/.exec(rest);
+    return next === null ? rest : rest.slice(0, next.index);
+  }
+
   it('never renames the required branch-protection job names', () => {
     const text = workflow();
-    for (const name of ['Commit messages', 'Lint & test', 'Build & e2e']) {
+    for (const name of ['Commit messages', 'Lint & test', 'Windows checks', 'Build & e2e']) {
       expect(text).toContain(`name: ${name}`);
     }
   });
@@ -1071,44 +1330,96 @@ describe('D-01/D-02/D-14: CI workflow wiring', () => {
     expect(text).not.toMatch(/check-commit-messages\.mjs\s*$/m);
   });
 
-  it('passes DATA_DIR (and a temp WEB_DIST_DIR) to the dist smoke test', () => {
-    const text = workflow();
-    expect(text).toContain('DATA_DIR="$(mktemp -d)"');
-    expect(text).toContain('DATA_DIR="$DATA_DIR"');
-    // The computed variable must be consumed on the server line, not left unused.
-    // The env assignments sit on the preceding (line-continued) shell line.
-    const lines = text.split('\n');
-    const serverLine = lines.findIndex((line) => line.includes('node dist/src/index.js'));
-    expect(serverLine).toBeGreaterThan(0);
-    expect(lines[serverLine - 1]).toContain('DATA_DIR="$DATA_DIR"');
-    expect(lines[serverLine - 1]).toContain('WEB_DIST_DIR="$WEB_DIST_DIR"');
+  it('T1: the dist smoke test lives in scripts/smoke-dist.ts, not inline YAML', () => {
+    const source = readRepoFile('scripts/smoke-dist.ts');
+    expect(source).toContain("'dist', 'src', 'index.js'");
+    expect(source).toContain('DATA_DIR');
+    expect(source).toContain('WEB_DIST_DIR');
+    expect(source).toContain("'SIGTERM'");
+    // The old inline shell (with its own DATA_DIR/curl/kill choreography) is gone.
+    expect(workflow()).not.toContain('node dist/src/index.js');
+    expect(workflow()).not.toContain('DATA_DIR="$(mktemp -d)"');
   });
 
-  it('runs both negative self-tests in the quality job', () => {
+  it('T13: the CI gate commands are the verify invocations, not a second stage list', () => {
     const text = workflow();
-    expect(text).toContain('tsx scripts/check-docs.ts --self-test');
-    expect(text).toContain('node scripts/check-commit-messages.mjs --self-test');
+    const quality = jobBlock(text, 'quality');
+    const build = jobBlock(text, 'build-and-e2e');
+    expect(quality).toContain('pnpm verify --fast');
+    expect(build).toContain('pnpm verify');
+    // Adding a stage to `scripts/verify.ts` must be enough: CI must not re-list one.
+    for (const stage of VERIFY_STAGES) {
+      expect(quality).not.toContain(`pnpm ${stage.script}`);
+      expect(build).not.toContain(`pnpm ${stage.script}`);
+    }
+  });
+
+  it('T3: the required quality job stays a single context on the 22.13 floor with a Node 24 leg', () => {
+    const text = workflow();
+    const quality = jobBlock(text, 'quality');
+    // Branch protection requires the literal "Lint & test" context, so the quality job must
+    // not become a matrix (a matrix reports as "Lint & test (<version>)").
+    expect(quality).toContain('name: Lint & test');
+    expect(quality).not.toContain('strategy:');
+    expect(quality).toContain("node-version: '22.13'");
+    // The second runtime is a separate, non-required job.
+    const node24 = jobBlock(text, 'node-versions');
+    expect(node24).toContain('name: Node 24 checks');
+    expect(node24).toContain("node-version: '24'");
+    expect(text).toContain("NODE_VERSION: '22'");
+    expect(jobBlock(text, 'windows')).toContain('node-version: ${{ env.NODE_VERSION }}');
+  });
+
+  it('runs both negative self-tests through the verify gate', () => {
+    // The self-tests are verify stages, so `pnpm verify --fast` proves them in CI.
+    const scripts = planStages(true).map((stage) => stage.script);
+    expect(scripts).toContain('self-test:docs');
+    expect(scripts).toContain('self-test:commits');
+    expect(jobBlock(workflow(), 'quality')).toContain('pnpm verify --fast');
   });
 
   it('does not add a browser/Chrome CI job (explicitly deferred)', () => {
     expect(workflow()).not.toMatch(/chrome|screenshots/i);
   });
 
-  it('T11: runs the host-sensitive checks on windows-latest', () => {
-    const text = workflow();
-    const jobStart = text.indexOf('\n  windows:\n');
-    expect(jobStart).toBeGreaterThan(0);
-    const job = text.slice(jobStart);
+  it('T11/T6: runs the host-sensitive gate on windows-latest', () => {
+    const job = jobBlock(workflow(), 'windows');
     expect(job).toContain('runs-on: windows-latest');
     for (const command of [
       'pnpm install --frozen-lockfile',
-      'pnpm typecheck',
-      'pnpm test',
-      'pnpm check:docs',
-      'pnpm check:env-example',
+      'pnpm exec tsx scripts/verify.ts --fast',
+      'pnpm build',
     ]) {
       expect(job).toContain(command);
     }
+  });
+
+  it('T14: the artifact upload cannot mask a build failure and keeps the verify log', () => {
+    const build = jobBlock(workflow(), 'build-and-e2e');
+    expect(build).toContain("if-no-files-found: ${{ failure() && 'warn' || 'error' }}");
+    expect(build).toContain('if-no-files-found: warn');
+    expect(build).toContain('verify.log');
+    expect(build).toContain('set -o pipefail');
+    expect(build).toContain('if: always()');
+  });
+
+  it('T12: dependabot covers npm and actions with Conventional Commit prefixes', () => {
+    const text = readRepoFile('.github/dependabot.yml');
+    expect(text).toContain('package-ecosystem: npm');
+    expect(text).toContain('package-ecosystem: github-actions');
+    // Every dependabot PR title is linted by the required `Commit messages` check.
+    expect(text).toContain("prefix: 'chore(deps)'");
+    expect(text).toContain('groups:');
+  });
+
+  it('T23: private security reporting and issue templates exist', () => {
+    const security = readRepoFile('SECURITY.md');
+    expect(security).toContain('Report a vulnerability');
+    expect(security).toContain('Supported versions');
+    expect(readRepoFile('.github/ISSUE_TEMPLATE/bug_report.yml')).toContain('name: Bug report');
+    expect(readRepoFile('.github/ISSUE_TEMPLATE/feature_request.yml')).toContain('name: Feature request');
+    // Public issue entry points must point at the private channel, not invite reports.
+    expect(readRepoFile('.github/ISSUE_TEMPLATE/config.yml')).toContain('security/advisories/new');
   });
 });
 
@@ -1127,6 +1438,7 @@ const FIXTURE_SOURCE_ENV_NAMES = new Set([
   'FIXTURE_RETRIES',
   'FIXTURE_SECRET',
   'NODE_ENV',
+  'TRUST_PROXY',
   'UNDOCUMENTED_FLAG',
 ]);
 
@@ -1153,6 +1465,9 @@ function collectScriptEnvNames(): Set<string> {
     const code = stripComments(readFileSync(file, 'utf8'));
     // `[A-Z][A-Z0-9_]*` with a boundary: `process.env.ComSpec` is a shell path, not a knob.
     for (const match of code.matchAll(/process\.env\.([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])/g)) names.add(match[1]!);
+    // T17: the validated helpers take the knob name as a literal (`portFromEnv('E2E_PORT', …)`),
+    // so the raw `process.env.NAME` form no longer appears in `scripts/e2e.ts`.
+    for (const match of code.matchAll(/(?:portFromEnv|optionalPortFromEnv)\(\s*['"]([A-Z][A-Z0-9_]*)['"]/g)) names.add(match[1]!);
   }
   for (const fixtureName of FIXTURE_SOURCE_ENV_NAMES) names.delete(fixtureName);
   return names;
@@ -1183,6 +1498,7 @@ describe('T9: the AGENTS.md script-knob table is complete', () => {
       'LIVE_KEY',
       'LIVE_MODEL',
       'LIVE_PORT',
+      'LIVE_REQUEST_TIMEOUT_MS',
       'LIVE_UPSTREAM',
       'LIVE_VISION_MODEL',
       'MOCK_KEY',

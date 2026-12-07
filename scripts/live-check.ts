@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /**
  * Live smoke test against a real provider endpoint (default: the reference provider).
@@ -12,7 +13,8 @@ import { join } from 'node:path';
  * comes from the upstream status alone — never from the wording of an error message.
  *
  * Usage: pnpm test:live
- * Env: LIVE_PORT (20194), LIVE_UPSTREAM, LIVE_KEY, LIVE_MODEL, LIVE_VISION_MODEL
+ * Env: LIVE_PORT (20194), LIVE_UPSTREAM, LIVE_KEY, LIVE_MODEL, LIVE_VISION_MODEL,
+ *      LIVE_REQUEST_TIMEOUT_MS (60000, per-request deadline)
  */
 
 const PORT = Number(process.env.LIVE_PORT ?? 20194);
@@ -21,6 +23,29 @@ const UPSTREAM = process.env.LIVE_UPSTREAM ?? process.env.E2E_UPSTREAM ?? 'http:
 const UPSTREAM_KEY = process.env.LIVE_KEY ?? process.env.E2E_UPSTREAM_KEY ?? 'sk-dummy-123';
 const MODEL = process.env.LIVE_MODEL ?? 'opencode/flint-40b-free';
 const VISION_MODEL = process.env.LIVE_VISION_MODEL ?? 'opencode/hy4-flash-free';
+
+/** Deadline applied to every live HTTP call when `LIVE_REQUEST_TIMEOUT_MS` is unset. */
+export const DEFAULT_LIVE_REQUEST_TIMEOUT_MS = 60_000;
+
+/**
+ * Active per-request deadline. A hanging provider used to wedge `pnpm test:live` with no
+ * diagnostic; a non-numeric or non-positive override falls back to the default instead of
+ * throwing inside `AbortSignal.timeout()` (T19).
+ */
+export const LIVE_REQUEST_TIMEOUT_MS = ((): number => {
+  const override = Number(process.env.LIVE_REQUEST_TIMEOUT_MS);
+  return Number.isFinite(override) && override > 0 ? override : DEFAULT_LIVE_REQUEST_TIMEOUT_MS;
+})();
+
+/** `fetch` with the live-check deadline; the failure names the method, URL and budget. */
+async function liveFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  try {
+    return await fetch(url, { ...init, signal: AbortSignal.timeout(LIVE_REQUEST_TIMEOUT_MS) });
+  } catch (error) {
+    const cause = error instanceof Error ? error.message : String(error);
+    throw new Error(`${init.method ?? 'GET'} ${url} — ${cause} (deadline ${LIVE_REQUEST_TIMEOUT_MS}ms)`);
+  }
+}
 
 type Outcome = 'PASS' | 'FAIL' | 'SKIP';
 const outcomes: Array<{ name: string; outcome: Outcome; detail: string }> = [];
@@ -60,7 +85,7 @@ async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      if ((await fetch(url)).ok) return;
+      if ((await liveFetch(url)).ok) return;
     } catch {
       /* retry */
     }
@@ -73,7 +98,7 @@ async function admin(path: string, options: { method?: string; body?: unknown; a
   const headers: Record<string, string> = {};
   if (options.body !== undefined) headers['content-type'] = 'application/json';
   if (options.auth !== false && cookie) headers.cookie = cookie;
-  return fetch(`${BASE}/admin/api${path}`, {
+  return liveFetch(`${BASE}/admin/api${path}`, {
     method: options.method ?? (options.body !== undefined ? 'POST' : 'GET'),
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -98,7 +123,7 @@ async function gateway(path: string, payload: { body: unknown } | unknown): Prom
     payload && typeof payload === 'object' && 'body' in payload
       ? (payload as { body: unknown }).body
       : payload;
-  return fetch(`${BASE}${path}`, {
+  return liveFetch(`${BASE}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${gatewayKey}` },
     body: JSON.stringify(body),
@@ -279,7 +304,7 @@ async function main(): Promise<void> {
     });
 
     await check('GET /v1/models', async () => {
-      const response = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}` } });
+      const response = await liveFetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}` } });
       assert(response.ok, `status ${response.status}`);
       const body = (await response.json()) as { data: unknown[] };
       return `${body.data.length} models`;
@@ -302,7 +327,14 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
-  console.error('live check crashed:', error);
-  process.exitCode = 1;
-});
+// Only run the harness when executed directly: `tests/tooling.test.ts` imports
+// `extractSessionCookie`, and an import-time `main()` used to spawn a server/probes from
+// the unit suite.
+const isDirectRun = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch((error) => {
+    console.error('live check crashed:', error);
+    process.exitCode = 1;
+  });
+}
