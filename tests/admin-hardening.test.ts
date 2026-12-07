@@ -7,11 +7,11 @@
  * B-18 search bound and B-20 `/admin/api/diagnostics`.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, chmodSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import fastifyCookie from '@fastify/cookie';
-import Fastify, { type FastifyInstance, type LightMyRequestResponse } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyReply, type LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const upstream = vi.hoisted(() => ({
@@ -61,7 +61,7 @@ import {
   recordLoginFailure,
   resetLoginAttempts,
 } from '../src/admin/auth.js';
-import { registerAdminRoutes } from '../src/admin/index.js';
+import { createAdminErrorHandler, registerAdminRoutes } from '../src/admin/index.js';
 import { SESSION_COOKIE, buildSessionCookie } from '../src/admin/session.js';
 import { clearStatsCache } from '../src/admin/stats.js';
 import { probeProvider, probeAndRecord } from '../src/admin/sync.js';
@@ -722,6 +722,134 @@ describe('upstream_response_max_bytes validation', () => {
     }
     // The last successful write is untouched by the rejected patches.
     expect(app.repo.getSetting('upstream_response_max_bytes')).toBe('0');
+  });
+});
+
+/* ------------------------------------------------------------------- A1 */
+
+describe('A1 admin error handler', () => {
+  interface Sent {
+    status: number;
+    payload: unknown;
+  }
+
+  function harness(): {
+    handler: ReturnType<typeof createAdminErrorHandler>;
+    errors: unknown[];
+    sent: Sent[];
+    reply: FastifyReply;
+  } {
+    const errors: unknown[] = [];
+    const sent: Sent[] = [];
+    const ctx = {
+      logger: { error: (...args: unknown[]) => errors.push(args) },
+    } as unknown as AppContext;
+    const reply = {
+      status: (status: number) => ({
+        send: (payload: unknown) => {
+          sent.push({ status, payload });
+        },
+      }),
+    } as unknown as FastifyReply;
+    return { handler: createAdminErrorHandler(ctx), errors, sent, reply };
+  }
+
+  it('maps a Fastify validation error to the generic 400 without schema text', () => {
+    const { handler, sent, reply } = harness();
+    const request = { url: '/admin/api/logs?limit=abc' };
+
+    const error = {
+      statusCode: 400,
+      code: 'FST_ERR_VALIDATION',
+      validation: [{ instancePath: '/limit', message: 'must match pattern "^[0-9]+$"' }],
+      message: 'params/id must be string; schema: {"type":"string","minLength":1}',
+    };
+    handler(error, request, reply);
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.status).toBe(400);
+    expect(sent[0]!.payload).toEqual({ error: { message: 'Invalid request', code: 'invalid_request' } });
+    // The failing schema text must never reach the client.
+    expect(JSON.stringify(sent[0]!.payload)).not.toContain('schema');
+    expect(JSON.stringify(sent[0]!.payload)).not.toContain('minLength');
+
+    // A bare `validation` array (no Fastify code) is detected the same way.
+    sent.length = 0;
+    handler({ statusCode: 400, validation: [], message: 'body must have required property X' }, request, reply);
+    expect(sent[0]!.payload).toEqual({ error: { message: 'Invalid request', code: 'invalid_request' } });
+  });
+
+  it('still masks an unexpected 5xx as internal_error and keeps HttpError messages', () => {
+    const { handler, errors, sent, reply } = harness();
+    const request = { url: '/admin/api/stats' };
+
+    handler(new Error('sqlite: disk I/O error at /data/test.db'), request, reply);
+    expect(sent[0]!.status).toBe(500);
+    expect(sent[0]!.payload).toEqual({ error: { message: 'Internal server error', code: 'internal_error' } });
+    expect(JSON.stringify(sent[0]!.payload)).not.toContain('sqlite');
+    expect(errors).toHaveLength(1);
+
+    // HttpError messages are authored for clients and are returned as is.
+    sent.length = 0;
+    handler(new HttpError(400, 'invalid_request', 'limit must be between 1 and 500'), request, reply);
+    expect(sent[0]!.status).toBe(400);
+    expect(sent[0]!.payload).toEqual({
+      error: { message: 'limit must be between 1 and 500', code: 'invalid_request' },
+    });
+  });
+});
+
+/* ------------------------------------------------------------------- A5 */
+
+describe.skipIf(process.platform === 'win32')('A5 rotated signing secret permissions', () => {
+  it('re-applies 0o600 to a pre-existing .secret created with 0o644', async () => {
+    expect((process.env.ROUTER_SECRET ?? '').trim()).toBe('');
+    const dataDir = mkdtempSync(join(tmpdir(), 'okr-rotate-'));
+    const config: AppConfig = { ...testConfig(dataDir), bodyLimit: 64 * 1024 };
+    const handle = openDatabase(config);
+    try {
+      // The file already exists (and stays open in the handle), so the `mode` only
+      // applies at creation and the looser bits survive the rotation unless the
+      // route re-applies them.
+      const secretPath = join(dataDir, '.secret');
+      expect(statSync(secretPath).mode & 0o777).toBe(0o600);
+      writeFileSync(secretPath, 'pre-existing-secret');
+      chmodSync(secretPath, 0o644);
+      expect(statSync(secretPath).mode & 0o777).toBe(0o644);
+
+      const repo = new Repo(handle.db);
+      const ctx: AppContext = {
+        config,
+        db: handle,
+        repo,
+        events: new EventBus(),
+        logger: null as never,
+        startedAt: Date.now(),
+      };
+      const app = Fastify({ logger: false, bodyLimit: config.bodyLimit, trustProxy: config.trustProxy });
+      ctx.logger = app.log;
+      await app.register(fastifyCookie);
+      await registerAdminRoutes(app, ctx);
+
+      const session = repo.createSession({
+        id: randomUUID(),
+        ttlMs: config.sessionTtlMs,
+        clientIp: '127.0.0.1',
+        userAgent: 'vitest',
+      });
+      const cookie = `${SESSION_COOKIE}=${buildSessionCookie(handle.secret, session.id, session.expiresAt)}`;
+      const response = await app.inject({
+        method: 'POST',
+        url: '/admin/api/settings/rotate-secret',
+        headers: { cookie },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(statSync(secretPath).mode & 0o777).toBe(0o600);
+      await app.close();
+    } finally {
+      handle.db.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });
 

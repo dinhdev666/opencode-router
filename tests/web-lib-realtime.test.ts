@@ -4,6 +4,7 @@ import {
   RETRY_BASE_MS,
   RETRY_JITTER_RATIO,
   RETRY_MAX_MS,
+  createPollFlightGuard,
   createPollOrderGuard,
   isLiveAt,
   nextRetryDelay,
@@ -93,5 +94,36 @@ describe('C-14 live freshness', () => {
     expect(isLiveAt(undefined, now)).toBe(false);
     expect(isLiveAt(Number.NaN, now)).toBe(false);
     expect(isLiveAt(now + 5_000, now)).toBe(true);
+  });
+});
+
+describe('W8 fallback poll in-flight ownership', () => {
+  it('W8: a late settle from an aborted poll cannot free the replacement poll', () => {
+    const flight = createPollFlightGuard();
+    const aborted = flight.begin();
+    expect(flight.inFlight()).toBe(true);
+    flight.settle(aborted);
+    expect(flight.inFlight()).toBe(false);
+
+    const replacement = flight.begin();
+    // The aborted poll's `finally` running late must not clear the new poll's flag,
+    // otherwise the interval starts a third concurrent request.
+    flight.settle(aborted);
+    expect(flight.inFlight()).toBe(true);
+    flight.settle(replacement);
+    expect(flight.inFlight()).toBe(false);
+  });
+
+  it('W8: begin/settle interleaving keeps at most one in-flight poll', () => {
+    const flight = createPollFlightGuard();
+    const first = flight.begin();
+    const second = flight.begin();
+    flight.settle(first);
+    expect(flight.inFlight()).toBe(true);
+    flight.settle(second);
+    expect(flight.inFlight()).toBe(false);
+    // A repeated settle is a no-op.
+    flight.settle(second);
+    expect(flight.inFlight()).toBe(false);
   });
 });

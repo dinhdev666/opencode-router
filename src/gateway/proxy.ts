@@ -549,20 +549,16 @@ export function stripTopLevelXOpencode(buffer: Buffer): Buffer {
  */
 export function rewriteSseFrame(frame: string): string {
   if (!frame.includes('x_opencode')) return frame;
-  const lines = frame.split('\n');
+  // SSE allows LF, CRLF and bare CR line endings; `nextBoundary` accepts all of them
+  // as terminators, so detection must split on all of them too (G2). Splitting keeps
+  // the line count, so the untouched-frame path still returns the original bytes.
+  const lines = frame.split(/\r\n|\r|\n/);
   const dataIndexes: number[] = [];
   for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]!.endsWith('\r') ? lines[index]!.slice(0, -1) : lines[index]!;
-    if (line.startsWith('data:')) dataIndexes.push(index);
+    if (lines[index]!.startsWith('data:')) dataIndexes.push(index);
   }
   if (dataIndexes.length === 0) return frame;
-  const payload = dataIndexes
-    .map((index) => {
-      const line = lines[index]!;
-      const body = (line.endsWith('\r') ? line.slice(0, -1) : line).slice(5).replace(/^ /, '');
-      return body;
-    })
-    .join('\n');
+  const payload = dataIndexes.map((index) => lines[index]!.slice(5).replace(/^ /, '')).join('\n');
   if (!payload.startsWith('{')) return frame;
   try {
     const parsed = JSON.parse(payload) as unknown;
@@ -731,6 +727,9 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   const reader = body.getReader();
   const sse = new SseParser();
   let pending: Buffer = Buffer.alloc(0);
+  // `stalled` is distinct from `aborted`: the client did not hang up, it stopped
+  // reading (G1), so the log row must not claim a client abort or an upstream timeout.
+  let stalled = false;
   // The idle timer aborts the upstream when the provider stops sending bytes;
   // upstreamFetch's own timer stays alive until dispose() as the total deadline.
   let idleTimer: NodeJS.Timeout | null = null;
@@ -794,11 +793,22 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
         break;
       }
       if (reply.raw.writableNeedDrain) {
+        // The idle budget measures upstream silence, not how long the client takes to
+        // drain its socket: a slow-but-connected consumer must never abort a healthy
+        // upstream and be reported as `upstream_timeout` (G1). Suspend the idle timer
+        // for the duration of the drain wait and re-arm it once the client caught up.
+        clearIdle();
         const result = await waitForDrain(reply, guard, input.idleMs);
-        if (result !== 'drain') {
+        if (result === 'abort') {
           aborted = true;
           break;
         }
+        if (result === 'timeout') {
+          stalled = true;
+          upstream.abort('client stalled');
+          break;
+        }
+        armIdle();
       }
     }
 
@@ -855,7 +865,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   } finally {
     clearIdle();
     guard.signal.removeEventListener('abort', onClientAbort);
-    if (aborted || frameTooLarge) {
+    if (aborted || stalled || frameTooLarge) {
       try {
         await reader.cancel();
       } catch {
@@ -876,14 +886,14 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
     errorMessage = `Upstream SSE frame exceeded ${SSE_MAX_FRAME_BYTES} bytes without a frame delimiter.`;
   }
 
-  if (aborted) {
+  if (aborted || stalled) {
     ok = false;
-    errorCode = 'client_aborted';
-    errorMessage = 'Client aborted the request.';
+    errorCode = stalled ? 'client_stalled' : 'client_aborted';
+    errorMessage = stalled ? 'Client stopped reading the response stream.' : 'Client aborted the request.';
   }
 
   return {
-    status: aborted ? 499 : timedOut ? 504 : frameTooLarge ? 502 : upstream.status,
+    status: aborted || stalled ? 499 : timedOut ? 504 : frameTooLarge ? 502 : upstream.status,
     ok,
     aborted,
     timedOut,
@@ -1039,6 +1049,15 @@ async function handleProxyRequest(
       });
     }
     modelId = requestedModel.trim();
+    // G3: the body is forwarded byte-for-byte, so a truthy non-boolean `stream`
+    // (e.g. "true", 1) would reach the provider as a streaming request that the
+    // gateway then buffers as JSON (usage 0, ttfb = completion). Reject it instead.
+    if (body.stream !== undefined && typeof body.stream !== 'boolean') {
+      throw new ApiError('invalid_request_error', 'Field "stream" must be a boolean when present.', {
+        code: 'invalid_stream',
+        param: 'stream',
+      });
+    }
     stream = route.countTokens === true ? false : body.stream === true;
 
     const allowUnknown = ctx.repo.getBool('model_allow_unknown');

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { ArrowRight, Lock, ShieldCheck } from 'lucide-react';
 import { AmbientBackground } from '../components/layout/AppShell';
+import { BootScreen } from '../components/BootScreen';
 import { Button } from '../components/ui/Button';
 import { Field, PasswordInput } from '../components/ui/Input';
 import { ThemeToggle } from '../components/layout/ThemeToggle';
@@ -29,6 +30,10 @@ export function LoginPage(): ReactNode {
     const id = window.setTimeout(() => setShake(false), 460);
     return () => window.clearTimeout(id);
   }, [shake]);
+
+  // W13: the probe decides between the form and a redirect; rendering the form first only
+  // flashes it for anyone who already has a session.
+  if (status === 'loading') return <BootScreen />;
 
   if (status === 'authenticated') {
     const state = location.state as LocationState | null;
@@ -122,8 +127,7 @@ export function LoginPage(): ReactNode {
 
           <p className="hint mt-3 flex items-start gap-1.5">
             <ShieldCheck className="mt-0.5 h-3.5 w-3.5 flex-none" aria-hidden />
-            Default password is <code className="mono">123456</code> until changed in Settings. Failed attempts are
-            rate limited per IP.
+            Sign in with the dashboard password from Settings. Failed attempts are rate limited per IP.
           </p>
         </form>
 

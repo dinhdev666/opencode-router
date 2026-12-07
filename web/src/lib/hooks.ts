@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { isResourceStale } from './resource-state';
 
 /* --------------------------------------------------------------- resources */
 
@@ -7,6 +8,12 @@ export interface Resource<T> {
   error: Error | null;
   loading: boolean;
   refreshing: boolean;
+  /**
+   * True while `data` was produced for a different dependency list (e.g. the previous
+   * stats window). Consumers must render their loading/empty state instead of the stale
+   * payload.
+   */
+  stale: boolean;
   refresh: () => void;
   setData: Dispatch<SetStateAction<T | null>>;
 }
@@ -36,11 +43,15 @@ export function useResource<T>(
   const [loading, setLoading] = useState(enabled);
   const [refreshing, setRefreshing] = useState(false);
   const [nonce, setNonce] = useState(0);
+  /** Dependency list that produced `data`; `null` until the first load settles. */
+  const [loadedDeps, setLoadedDeps] = useState<ReadonlyArray<unknown> | null>(null);
   const loadedOnce = useRef(false);
   const wasHidden = useRef(false);
   const visible = useDocumentVisible();
 
   const refresh = useCallback(() => setNonce((value) => value + 1), []);
+
+  const stale = isResourceStale(loadedDeps, deps, data !== null);
 
   useEffect(() => {
     if (!enabled) {
@@ -48,6 +59,7 @@ export function useResource<T>(
       return;
     }
     const controller = new AbortController();
+    const requestDeps = deps;
     let active = true;
     const first = !loadedOnce.current;
     if (first) setLoading(true);
@@ -58,6 +70,7 @@ export function useResource<T>(
         if (!active) return;
         loadedOnce.current = true;
         setData(result);
+        setLoadedDeps(requestDeps);
         setError(null);
       })
       .catch((cause: unknown) => {
@@ -97,8 +110,8 @@ export function useResource<T>(
   // Stable identity: consumers that memoise on this object must not re-render on
   // every parent render that produced no new payload.
   return useMemo(
-    () => ({ data, error, loading, refreshing, refresh, setData }),
-    [data, error, loading, refreshing, refresh],
+    () => ({ data, error, loading, refreshing, stale, refresh, setData }),
+    [data, error, loading, refreshing, stale, refresh],
   );
 }
 

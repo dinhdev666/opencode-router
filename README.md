@@ -69,7 +69,7 @@ pnpm dev              # API with watch mode (port 20125)
 pnpm dev:web          # dashboard dev server (proxies /admin and /v1)
 
 # before opening a pull request
-pnpm verify           # typecheck → unit tests → docs drift → build → e2e
+pnpm verify           # typecheck → unit tests → docs drift → checker self-tests → build → e2e
 ```
 
 Open <http://127.0.0.1:20125> → you are redirected to the dashboard login. Default password **`123456`**
@@ -184,7 +184,7 @@ scripts/e2e.ts      full end-to-end acceptance run
 ## Verification
 
 ```bash
-pnpm verify                 # one local gate mirroring CI (typecheck → test → check:docs → build → test:e2e)
+pnpm verify                 # one local gate mirroring CI (typecheck → test → check:docs → self-tests → build → test:e2e)
 pnpm verify --fast          # same gate without build + test:e2e (pre-commit loop)
 pnpm typecheck              # server + dashboard + tests/scripts type checks
 pnpm test                   # vitest unit suite (crypto, repos, stats, SSE, normalization, tooling)
@@ -199,7 +199,8 @@ pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check + PNG
 ```
 
 `pnpm verify` stops at the first failing stage, prints a per-stage timing line and exits non-zero; CI runs the
-same commands as separate steps (`Lint & test`, `Build & e2e`).
+same checks in separate jobs (`Commit messages`, `Lint & test`, `Build & e2e`) plus a `windows-latest` leg
+(`Windows checks`) that catches the pnpm-shim and line-ending failures a Linux-only CI cannot see.
 
 The enforcement scripts ship negative self-tests: `--self-test` builds throw-away fixture trees/commits and
 requires every known bad input (undocumented env var/route/setting, missing route, bad `.env.example` entry,
@@ -213,7 +214,7 @@ disabled check cannot pass.
 | --- | --- | --- |
 | `pnpm dev` / `pnpm start` | Run the server from source / from `dist/` | `HOST`, `PORT`, `DATA_DIR`, `LOG_LEVEL`, `WEB_DIST_DIR` |
 | `pnpm mock` | Standalone mock upstream | `MOCK_PORT` (20196), `MOCK_NAME` (`mock`), `MOCK_KEY` (`sk-dummy-123`) |
-| `pnpm test:e2e` | Full acceptance run | `E2E_PORT` (20197), `E2E_MOCK_A_PORT` (20196), `E2E_MOCK_B_PORT` (20195), `E2E_ALT_PORT` (free port) |
+| `pnpm test:e2e` | Full acceptance run | `E2E_PORT` (20197), `E2E_MOCK_A_PORT` (20196), `E2E_MOCK_B_PORT` (20195), `E2E_ALT_PORT` (free port), `E2E_REQUEST_TIMEOUT_MS` (30000) |
 | `pnpm test:live` | Smoke test a real provider | `LIVE_PORT` (20194), `LIVE_UPSTREAM`/`E2E_UPSTREAM`, `LIVE_KEY`/`E2E_UPSTREAM_KEY`, `LIVE_MODEL`, `LIVE_VISION_MODEL` |
 | `pnpm exec tsx scripts/screenshots.ts` | Chrome/CDP UI check + screenshots | `CHROME_PATH`; `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193), `--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` |
 | `pnpm check:docs` / `pnpm check:env-example` | Documentation and env-template drift | `--self-test` |

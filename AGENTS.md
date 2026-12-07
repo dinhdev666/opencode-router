@@ -40,7 +40,7 @@ React 19 + Tailwind CSS 4. Default port **20125**.
 pnpm install               # install dependencies (Node 22+, pnpm 10+; see .nvmrc)
 pnpm dev                   # API with watch (port 20125, serves web/dist)
 pnpm dev:web               # dashboard dev server (proxies /admin and /v1)
-pnpm verify                # one local gate mirroring CI (typecheck → test → check:docs → build → test:e2e)
+pnpm verify                # one local gate mirroring CI (typecheck → test → check:docs → self-tests → build → test:e2e)
 pnpm verify --fast         # same gate without build + test:e2e (pre-commit loop)
 pnpm typecheck             # server + web + tests/scripts type checks (tsconfig.test.json)
 pnpm test                  # vitest unit suite
@@ -83,6 +83,7 @@ Every knob read by a script (this list is complete; defaults in parentheses):
 | `scripts/e2e.ts` | `E2E_MOCK_A_PORT` (20196) | Mock upstream A port |
 | `scripts/e2e.ts` | `E2E_MOCK_B_PORT` (20195) | Mock upstream B port |
 | `scripts/e2e.ts` | `E2E_ALT_PORT` | Fixed port for the auxiliary SSRF/brute-force server (default: a free ephemeral port) |
+| `scripts/e2e-http.ts` | `E2E_REQUEST_TIMEOUT_MS` (30000) | Per-request deadline applied to every e2e HTTP call (`scripts/e2e.ts`) |
 | `scripts/mock-upstream.ts` | `MOCK_PORT` (20196) | Mock upstream port (`pnpm mock`) |
 | `scripts/mock-upstream.ts` | `MOCK_NAME` (`mock`) | Provider/model name the mock advertises |
 | `scripts/mock-upstream.ts` | `MOCK_KEY` (`sk-dummy-123`) | API key the mock expects |
@@ -92,6 +93,7 @@ Every knob read by a script (this list is complete; defaults in parentheses):
 | `scripts/live-check.ts` | `LIVE_MODEL` (`opencode/flint-40b-free`) | Chat/responses model under test |
 | `scripts/live-check.ts` | `LIVE_VISION_MODEL` (`opencode/hy4-flash-free`) | Vision model under test |
 | `scripts/screenshots.ts` | `CHROME_PATH` | Chrome/Chromium binary (default: the macOS Chrome path) |
+| `scripts/check-commit-messages.mjs` | `PR_TITLE` (unset) | PR title linted alongside the commits (set by CI from `github.event.pull_request.title`) |
 
 `scripts/screenshots.ts` flags: `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193),
 `--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` (fail instead of skipping when

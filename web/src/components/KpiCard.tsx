@@ -47,7 +47,8 @@ export function KpiCard({
         <div className="min-w-0">
           <p className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.12em] t-subtle">
             {label}
-            {live ? <span className="live-dot" aria-label="live" /> : null}
+            {/* A labelled span needs a role to be announced at all (W10). */}
+            {live ? <span className="live-dot" role="img" aria-label="Live" /> : null}
           </p>
           <p className="mt-2 text-[26px] font-semibold leading-none tracking-[-0.03em]" style={{ color: toneColor[tone] }}>
             <AnimatedNumber value={value} format={format} resetKey={resetKey} />

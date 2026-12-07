@@ -33,6 +33,16 @@ function isVisible(element: HTMLElement): boolean {
 const NON_INTERACTIVE_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'META']);
 
 /**
+ * Live regions (the toast stack) must stay announceable and dismissable while a dialog is
+ * open: `inert` would also hide a failure raised by the action the dialog just ran.
+ */
+function isLiveRegion(element: HTMLElement): boolean {
+  if (element.classList.contains('toast-stack')) return true;
+  if (element.hasAttribute('aria-live')) return true;
+  return element.querySelector('[aria-live]') !== null;
+}
+
+/**
  * `aria-modal` alone leaves the page behind the dialog reachable by Tab and by
  * pointer; `inert` removes it from both. The dialog's own ancestors must stay live
  * (they contain the container), so only siblings are inerted, walking up to <body>.
@@ -49,6 +59,7 @@ function inertBackground(container: HTMLElement): () => void {
       // The dismiss backdrop must stay clickable even though it sits outside the dialog.
       if (child.classList.contains('backdrop')) continue;
       if (NON_INTERACTIVE_TAGS.has(child.tagName) || child.hasAttribute('inert')) continue;
+      if (isLiveRegion(child)) continue;
       child.setAttribute('inert', '');
       inerted.push(child);
     }

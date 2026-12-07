@@ -33,7 +33,9 @@ export function AnimatedNumber({
   resetKey,
 }: AnimatedNumberProps): ReactNode {
   const [display, setDisplay] = useState(() => (prefersReducedMotion() ? value : 0));
-  const fromRef = useRef(0);
+  // W12: the value actually on screen. A target that changes mid-animation must ease from
+  // here; using the previous *target* makes the counter jump past a number it never showed.
+  const displayRef = useRef(display);
   const resetRef = useRef(resetKey);
   const frameRef = useRef<number | null>(null);
 
@@ -41,7 +43,8 @@ export function AnimatedNumber({
     const resetKeyChanged = resetRef.current !== resetKey;
     resetRef.current = resetKey;
     const plan = planAnimation({
-      from: fromRef.current,
+      from: displayRef.current,
+      displayed: displayRef.current,
       to: value,
       resetKeyChanged,
       durationMs,
@@ -52,7 +55,7 @@ export function AnimatedNumber({
       frameRef.current = null;
     }
     if (!plan.animate) {
-      fromRef.current = plan.to;
+      displayRef.current = plan.to;
       setDisplay(plan.to);
       return;
     }
@@ -61,17 +64,19 @@ export function AnimatedNumber({
     const tick = (now: number): void => {
       const progress = Math.min(1, (now - startedAt) / durationMs);
       const eased = 1 - Math.pow(1 - progress, 3);
-      setDisplay(from + (to - from) * eased);
+      const next = from + (to - from) * eased;
+      displayRef.current = next;
+      setDisplay(next);
       if (progress < 1) {
         frameRef.current = window.requestAnimationFrame(tick);
       } else {
+        displayRef.current = to;
         frameRef.current = null;
       }
     };
     frameRef.current = window.requestAnimationFrame(tick);
     return () => {
       if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
-      fromRef.current = to;
     };
   }, [value, durationMs, resetKey]);
 

@@ -4,6 +4,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { e2eFetch, setE2ePhase } from './e2e-http.js';
 
 /**
  * Full end-to-end acceptance test for OpenCode Router.
@@ -14,7 +15,8 @@ import { join } from 'node:path';
  * round-robin rotation, 429 failover, dead-provider failover, logging and live SSE events.
  *
  * Usage: pnpm test:e2e
- * Env: E2E_PORT (20197), E2E_MOCK_A_PORT (20196), E2E_MOCK_B_PORT (20195)
+ * Env: E2E_PORT (20197), E2E_MOCK_A_PORT (20196), E2E_MOCK_B_PORT (20195),
+ *      E2E_REQUEST_TIMEOUT_MS (30000, per-request deadline applied by `e2eFetch`)
  * For a real-provider smoke test use `pnpm test:live`.
  */
 
@@ -50,11 +52,15 @@ function record(name: string, ok: boolean, detail: string, ms: number): void {
 
 async function check(name: string, fn: () => Promise<string | void>): Promise<void> {
   const started = performance.now();
+  // The phase labels a timeout raised by `e2eFetch` inside this check.
+  setE2ePhase(name);
   try {
     const detail = await fn();
     record(name, true, detail ?? '', Math.round(performance.now() - started));
   } catch (error) {
     record(name, false, error instanceof Error ? error.message : String(error), Math.round(performance.now() - started));
+  } finally {
+    setE2ePhase('setup');
   }
 }
 
@@ -95,7 +101,7 @@ async function waitForReady(url: string, child: ChildProcess, label: string, tim
       throw new Error(`${label} exited (code=${child.exitCode}, signal=${child.signalCode}) before ${url} became ready`);
     }
     try {
-      const response = await fetch(url);
+      const response = await e2eFetch(url);
       if (response.ok) return;
       lastError = `HTTP ${response.status}`;
     } catch (error) {
@@ -240,7 +246,13 @@ interface SseFeed {
 async function openEventFeed(): Promise<SseFeed> {
   const controller = new AbortController();
   const events: Array<{ event: string; data: Record<string, unknown> }> = [];
-  const response = await fetch(`${BASE}/admin/api/events`, { headers: { cookie }, signal: controller.signal });
+  const response = await e2eFetch(
+    `${BASE}/admin/api/events`,
+    // The feed stays open for the whole run, so it must not inherit the per-request
+    // deadline; `controller.abort()` (in `close()`) remains the only way it ends.
+    { headers: { cookie }, signal: controller.signal },
+    { timeoutMs: null },
+  );
   assert(response.ok, `events endpoint returned ${response.status}`);
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
@@ -337,7 +349,7 @@ async function stop(child: ChildProcess | null): Promise<void> {
 }
 
 async function mockControl(port: number, body: Record<string, unknown>): Promise<void> {
-  await fetch(`http://127.0.0.1:${port}/__control`, {
+  await e2eFetch(`http://127.0.0.1:${port}/__control`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
@@ -345,7 +357,7 @@ async function mockControl(port: number, body: Record<string, unknown>): Promise
 }
 
 async function mockStats(port: number): Promise<{ served: number; total: number }> {
-  const response = await fetch(`http://127.0.0.1:${port}/__stats`);
+  const response = await e2eFetch(`http://127.0.0.1:${port}/__stats`);
   return (await response.json()) as { served: number; total: number };
 }
 
@@ -388,7 +400,7 @@ async function freePort(): Promise<number> {
 
 /** POSTs the default password to an auxiliary server (extra headers allow cookie-flag probes). */
 async function altLoginResponse(base: string, headers: Record<string, string> = {}): Promise<Response> {
-  return fetch(`${base}/admin/api/login`, {
+  return e2eFetch(`${base}/admin/api/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify({ password: '123456' }),
@@ -416,7 +428,7 @@ async function admin(path: string, options: ApiOptions = {}): Promise<Response> 
   const headers: Record<string, string> = {};
   if (options.body !== undefined) headers['content-type'] = 'application/json';
   if (options.auth !== false && cookie) headers.cookie = cookie;
-  return fetch(`${BASE}/admin/api${path}`, {
+  return e2eFetch(`${BASE}/admin/api${path}`, {
     method: options.method ?? (options.body !== undefined ? 'POST' : 'GET'),
     headers: { ...headers, ...(options.headers ?? {}) },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -448,12 +460,12 @@ async function gateway(path: string, options: GatewayOptions): Promise<Response>
     else headers.authorization = `Bearer ${key}`;
   }
   if (options.userAgent) headers['user-agent'] = options.userAgent;
-  return fetch(`${BASE}${path}`, { method: 'POST', headers, body: JSON.stringify(options.body) });
+  return e2eFetch(`${BASE}${path}`, { method: 'POST', headers, body: JSON.stringify(options.body) });
 }
 
 /** Gateway POST with a raw (not re-serialized) body, for malformed-JSON checks. */
 async function gatewayRaw(path: string, body: string, headers: Record<string, string> = {}): Promise<Response> {
-  return fetch(`${BASE}${path}`, {
+  return e2eFetch(`${BASE}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body,
@@ -687,13 +699,13 @@ async function main(): Promise<void> {
 
     /* ------------------------------------------------------------ routing/health */
     await check('GET /health', async () => {
-      const body = (await (await fetch(`${BASE}/health`)).json()) as Record<string, unknown>;
+      const body = (await (await e2eFetch(`${BASE}/health`)).json()) as Record<string, unknown>;
       assert(body.status === 'ok', `unexpected body ${JSON.stringify(body)}`);
       return `name=${body.name}`;
     });
 
     await check('GET /health reports a live uptimeMs', async () => {
-      const body = (await (await fetch(`${BASE}/health`)).json()) as { uptimeMs?: number; startedAt?: number };
+      const body = (await (await e2eFetch(`${BASE}/health`)).json()) as { uptimeMs?: number; startedAt?: number };
       assert(typeof body.uptimeMs === 'number' && body.uptimeMs > 0, `uptimeMs=${body.uptimeMs}`);
       assert(typeof body.startedAt === 'number', `startedAt=${body.startedAt}`);
       assert(body.uptimeMs <= Date.now() - body.startedAt + 1_000, 'uptimeMs is not derived from startedAt');
@@ -701,17 +713,17 @@ async function main(): Promise<void> {
     });
 
     await check('GET / redirects to /dashboard, which redirects to /login when signed out', async () => {
-      const root = await fetch(`${BASE}/`, { redirect: 'manual' });
+      const root = await e2eFetch(`${BASE}/`, { redirect: 'manual' });
       assert(root.status === 302, `expected 302 from /, got ${root.status}`);
       assert(root.headers.get('location') === '/dashboard', `location ${root.headers.get('location')}`);
-      const dashboard = await fetch(`${BASE}/dashboard`, { redirect: 'manual' });
+      const dashboard = await e2eFetch(`${BASE}/dashboard`, { redirect: 'manual' });
       assert(dashboard.status === 302, `expected 302 from /dashboard, got ${dashboard.status}`);
       assert(dashboard.headers.get('location') === '/login', `location ${dashboard.headers.get('location')}`);
       return '302 / → /dashboard → /login';
     });
 
     await check('login page serves the built dashboard shell', async () => {
-      const response = await fetch(`${BASE}/login`);
+      const response = await e2eFetch(`${BASE}/login`);
       const type = response.headers.get('content-type') ?? '';
       const html = await response.text();
       assert(response.ok, `status ${response.status}`);
@@ -722,10 +734,10 @@ async function main(): Promise<void> {
     });
 
     await check('dashboard assets are served', async () => {
-      const html = await (await fetch(`${BASE}/login`)).text();
+      const html = await (await e2eFetch(`${BASE}/login`)).text();
       const asset = /\/assets\/[A-Za-z0-9._-]+\.js/.exec(html)?.[0];
       assert(asset, 'no JS asset referenced in index.html');
-      const assetResponse = await fetch(`${BASE}${asset}`);
+      const assetResponse = await e2eFetch(`${BASE}${asset}`);
       assert(assetResponse.ok, `asset ${asset} → ${assetResponse.status}`);
       return asset;
     });
@@ -790,7 +802,7 @@ async function main(): Promise<void> {
     });
 
     await check('dashboard becomes reachable after login', async () => {
-      const response = await fetch(`${BASE}/dashboard/overview`, { headers: { cookie }, redirect: 'manual' });
+      const response = await e2eFetch(`${BASE}/dashboard/overview`, { headers: { cookie }, redirect: 'manual' });
       const html = await response.text();
       assert(response.status === 200, `expected 200 after login, got ${response.status}`);
       assert(html.includes('id="root"'), 'authenticated dashboard shell missing');
@@ -1059,7 +1071,7 @@ async function main(): Promise<void> {
 
     await check('GET /v1/models returns OpenAI list with metadata', async () => {
       const before = await logTotal();
-      const response = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}` } });
+      const response = await e2eFetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}` } });
       const body = (await response.json()) as { object: string; data: Array<Record<string, unknown>> };
       assert(response.ok, `status ${response.status}`);
       assert(body.object === 'list', 'object must be list');
@@ -1073,7 +1085,7 @@ async function main(): Promise<void> {
     });
 
     await check('GET /v1/models/:id returns the model with a router request id', async () => {
-      const response = await fetch(`${BASE}/v1/models/${MODEL}`, {
+      const response = await e2eFetch(`${BASE}/v1/models/${MODEL}`, {
         headers: { authorization: `Bearer ${gatewayKey}` },
       });
       const body = (await response.json()) as { id?: string; object?: string };
@@ -1085,7 +1097,7 @@ async function main(): Promise<void> {
 
     await check('GET /v1/models/:id unknown → 404 model_not_found + log row', async () => {
       const before = await logTotal();
-      const response = await fetch(`${BASE}/v1/models/opencode/does-not-exist`, {
+      const response = await e2eFetch(`${BASE}/v1/models/opencode/does-not-exist`, {
         headers: { authorization: `Bearer ${gatewayKey}` },
       });
       const body = (await response.json()) as { error?: { code?: string } };
@@ -1249,7 +1261,7 @@ async function main(): Promise<void> {
       upstream.reset();
       let detail = '';
       await withRecorderProvider(upstream, 'rec-headers', async () => {
-        const response = await fetch(`${BASE}/v1/chat/completions`, {
+        const response = await e2eFetch(`${BASE}/v1/chat/completions`, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
@@ -1991,7 +2003,7 @@ async function main(): Promise<void> {
     await check('A-13: wrong method → 405 + Allow, unknown path → 404, one log row each', async () => {
       const before = await logTotal();
 
-      const put = await fetch(`${BASE}/v1/chat/completions`, {
+      const put = await e2eFetch(`${BASE}/v1/chat/completions`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${gatewayKey}`, 'user-agent': 'e2e-a13-put' },
         body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'ping' }] }),
@@ -2001,7 +2013,7 @@ async function main(): Promise<void> {
       assert(put.headers.get('allow') === 'POST', `PUT Allow=${put.headers.get('allow')}`);
       assert(putBody.error?.code === 'method_not_allowed', `PUT code=${putBody.error?.code}`);
 
-      const options = await fetch(`${BASE}/v1/chat/completions`, {
+      const options = await e2eFetch(`${BASE}/v1/chat/completions`, {
         method: 'OPTIONS',
         headers: { authorization: `Bearer ${gatewayKey}`, 'user-agent': 'e2e-a13-options' },
       });
@@ -2009,7 +2021,7 @@ async function main(): Promise<void> {
       assert(options.status === 405, `OPTIONS expected 405, got ${options.status}`);
       assert(options.headers.get('allow') === 'POST', `OPTIONS Allow=${options.headers.get('allow')}`);
 
-      const unknown = await fetch(`${BASE}/v1/nope`, {
+      const unknown = await e2eFetch(`${BASE}/v1/nope`, {
         method: 'GET',
         headers: { authorization: `Bearer ${gatewayKey}`, 'user-agent': 'e2e-a13-unknown' },
       });
@@ -2202,7 +2214,7 @@ async function main(): Promise<void> {
       // `/v1/models*` is logged too (FIX-16). Identify the row by the captured router
       // request id instead of guessing from `attempts === 0`, which also matches
       // rejected/unauthenticated rows.
-      const modelsResponse = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}` } });
+      const modelsResponse = await e2eFetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}` } });
       const modelsRequestId = modelsResponse.headers.get('x-opencode-router-request-id');
       assert(modelsResponse.ok, `models list failed: ${modelsResponse.status}`);
       assert(modelsRequestId, 'models response is missing x-opencode-router-request-id');
@@ -2260,7 +2272,7 @@ async function main(): Promise<void> {
         // counter negative and it returns to 0 when the gateway is idle again.
         const modelsResponses = await Promise.all(
           Array.from({ length: 12 }, () =>
-            fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}`, connection: 'keep-alive' } }),
+            e2eFetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${gatewayKey}`, connection: 'keep-alive' } }),
           ),
         );
         assert(modelsResponses.every((entry) => entry.status === 200), 'a models request failed');
@@ -2292,7 +2304,12 @@ async function main(): Promise<void> {
     await check('SSE live events deliver request lifecycle', async () => {
       const controller = new AbortController();
       const events: string[] = [];
-      const response = await fetch(`${BASE}/admin/api/events`, { headers: { cookie }, signal: controller.signal });
+      // Same as above: this SSE stream lives inside the check and is aborted by it.
+      const response = await e2eFetch(
+        `${BASE}/admin/api/events`,
+        { headers: { cookie }, signal: controller.signal },
+        { timeoutMs: null },
+      );
       assert(response.ok, `events endpoint returned ${response.status}`);
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
@@ -2333,7 +2350,7 @@ async function main(): Promise<void> {
       await withAltServer({ BODY_LIMIT: '512' }, async (base) => {
         const altCookie = await altLogin(base);
         // The gateway refuses traffic without a key; create one on this throw-away server.
-        const keyResponse = await fetch(`${base}/admin/api/keys`, {
+        const keyResponse = await e2eFetch(`${base}/admin/api/keys`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', cookie: altCookie },
           body: JSON.stringify({ name: 'a11' }),
@@ -2341,12 +2358,12 @@ async function main(): Promise<void> {
         assert(keyResponse.ok, `creating the alt gateway key failed: ${keyResponse.status}`);
         const altGatewayKey = ((await keyResponse.json()) as { plaintext: string }).plaintext;
         const altJson = async <T>(path: string): Promise<T> => {
-          const response = await fetch(`${base}/admin/api${path}`, { headers: { cookie: altCookie } });
+          const response = await e2eFetch(`${base}/admin/api${path}`, { headers: { cookie: altCookie } });
           assert(response.ok, `alt ${path} → ${response.status}`);
           return (await response.json()) as T;
         };
         const before = (await altJson<{ total: number }>('/logs?limit=1')).total;
-        const response = await fetch(`${base}/v1/chat/completions`, {
+        const response = await e2eFetch(`${base}/v1/chat/completions`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${altGatewayKey}`, 'user-agent': 'e2e-a11-413' },
           body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'z'.repeat(2_000) }] }),
@@ -2482,7 +2499,7 @@ async function main(): Promise<void> {
       let detail = '';
       await withAltServer({}, async (base) => {
         const altCookie = await altLogin(base);
-        const response = await fetch(`${base}/admin/api/providers/test`, {
+        const response = await e2eFetch(`${base}/admin/api/providers/test`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', cookie: altCookie },
           body: JSON.stringify({ baseUrl: `http://127.0.0.1:${MOCK_A_PORT}/v1`, apiKey: 'x' }),
@@ -2500,7 +2517,7 @@ async function main(): Promise<void> {
       await withAltServer({}, async (base) => {
         const statuses: number[] = [];
         for (let index = 0; index < 11; index += 1) {
-          const response = await fetch(`${base}/admin/api/login`, {
+          const response = await e2eFetch(`${base}/admin/api/login`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ password: `wrong-${index}` }),
@@ -2550,14 +2567,14 @@ async function main(): Promise<void> {
       let detail = '';
       await withAltServer({ ROUTER_SECRET: 'e2e-alt-secret' }, async (base) => {
         const altCookie = await altLogin(base);
-        const rotate = await fetch(`${base}/admin/api/settings/rotate-secret`, {
+        const rotate = await e2eFetch(`${base}/admin/api/settings/rotate-secret`, {
           method: 'POST',
           headers: { cookie: altCookie },
         });
         const body = (await rotate.json()) as { error?: { code?: string } };
         assert(rotate.status === 409, `expected 409, got ${rotate.status}: ${JSON.stringify(body)}`);
         assert(body.error?.code === 'secret_from_env', `unexpected code ${body.error?.code}`);
-        const after = await fetch(`${base}/admin/api/bootstrap`, { headers: { cookie: altCookie } });
+        const after = await e2eFetch(`${base}/admin/api/bootstrap`, { headers: { cookie: altCookie } });
         assert(after.ok, `the refused rotation deleted sessions (bootstrap ${after.status})`);
         detail = '409 secret_from_env, session intact';
       });
@@ -2593,7 +2610,7 @@ async function main(): Promise<void> {
       const revoke = await adminJson<{ ok: boolean; revoked: number }>('/settings/sessions', { method: 'DELETE' });
       assert(revoke.ok === true, 'revoke-all did not report ok');
       assert(revoke.revoked >= 55, `expected >=55 revoked sessions, got ${revoke.revoked}`);
-      const stale = await fetch(`${BASE}/admin/api/bootstrap`, { headers: { cookie: cookies[0]! } });
+      const stale = await e2eFetch(`${BASE}/admin/api/bootstrap`, { headers: { cookie: cookies[0]! } });
       assert(stale.status === 401, `an old session cookie still works (${stale.status})`);
       const current = await admin('/bootstrap');
       assert(current.ok, `the current session was revoked (${current.status})`);
@@ -2665,7 +2682,7 @@ async function main(): Promise<void> {
       await withAltServer({}, async (base) => {
         const altCookie = await altLogin(base);
         const report = (await (
-          await fetch(`${base}/admin/api/diagnostics`, { headers: { cookie: altCookie } })
+          await e2eFetch(`${base}/admin/api/diagnostics`, { headers: { cookie: altCookie } })
         ).json()) as { scheduler: { running: boolean }; storage: { logRows: number }; checks: Array<{ id: string; status: string }> };
         assert(report.scheduler.running === true, 'fresh server scheduler not running');
         assert(report.storage.logRows === 0, `fresh DB has ${report.storage.logRows} log rows`);
@@ -2761,7 +2778,7 @@ async function main(): Promise<void> {
         const altCookie = await altLogin(base);
         const seen: string[] = [];
         for (const [index, baseUrl] of ['http://100.64.0.1/v1', 'http://192.0.0.5/v1', 'http://198.18.0.7/v1'].entries()) {
-          const response = await fetch(`${base}/admin/api/providers`, {
+          const response = await e2eFetch(`${base}/admin/api/providers`, {
             method: 'POST',
             headers: { 'content-type': 'application/json', cookie: altCookie },
             body: JSON.stringify({ id: `ssrf-${index}`, name: 'SSRF', baseUrl, apiKey: MOCK_KEY }),
@@ -2795,7 +2812,7 @@ async function main(): Promise<void> {
           const altCookie = await altLogin(`http://127.0.0.1:${altPort}`);
           const servedBefore = (await mockStats(MOCK_A_PORT)).served;
           for (const path of ['/models/sync', '/providers/legacy-loop/sync-models']) {
-            const response = await fetch(`http://127.0.0.1:${altPort}/admin/api${path}`, {
+            const response = await e2eFetch(`http://127.0.0.1:${altPort}/admin/api${path}`, {
               method: 'POST',
               headers: { 'content-type': 'application/json', cookie: altCookie },
               body: JSON.stringify(path === '/models/sync' ? { providerId: legacyId } : {}),

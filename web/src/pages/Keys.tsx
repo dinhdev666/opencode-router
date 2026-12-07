@@ -39,6 +39,9 @@ export function KeysPage(): ReactNode {
   const [savingEdit, setSavingEdit] = useState(false);
   const [pending, setPending] = useState<PendingAction>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // W11: the confirm dialog has its own in-flight flag. Reusing `busyId` (also set by the
+  // enable/disable toggle) could open it already busy, blocking Escape and the close button.
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const keys = resource.data?.keys ?? [];
   const filtered = useMemo(() => {
@@ -114,7 +117,7 @@ export function KeysPage(): ReactNode {
 
   const runPending = async (): Promise<void> => {
     if (!pending) return;
-    setBusyId(pending.key.id);
+    setConfirmBusy(true);
     try {
       if (pending.kind === 'revoke') {
         await api.keys.revoke(pending.key.id);
@@ -136,7 +139,7 @@ export function KeysPage(): ReactNode {
     } catch (cause) {
       toast.error('Action failed', extractErrorMessage(cause));
     } finally {
-      setBusyId(null);
+      setConfirmBusy(false);
     }
   };
 
@@ -274,13 +277,14 @@ export function KeysPage(): ReactNode {
                               size="sm"
                               icon={key.enabled ? <ShieldOff className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
                               loading={busy}
-                              disabled={revoked}
+                              disabled={revoked || confirmBusy}
                               onClick={() => void toggleEnabled(key)}
                             />
                             <IconButton
                               label="Rename key"
                               size="sm"
                               icon={<Pencil className="h-3.5 w-3.5" />}
+                              disabled={confirmBusy}
                               onClick={() => {
                                 setEditing(key);
                                 setEditName(key.name);
@@ -291,6 +295,7 @@ export function KeysPage(): ReactNode {
                                 label="Rotate key"
                                 size="sm"
                                 icon={<RefreshCw className="h-3.5 w-3.5" />}
+                                disabled={confirmBusy}
                                 onClick={() => setPending({ kind: 'rotate', key })}
                               />
                             ) : null}
@@ -299,6 +304,7 @@ export function KeysPage(): ReactNode {
                                 label="Revoke key"
                                 size="sm"
                                 icon={<TriangleAlert className="h-3.5 w-3.5" />}
+                                disabled={confirmBusy}
                                 onClick={() => setPending({ kind: 'revoke', key })}
                               />
                             ) : null}
@@ -307,6 +313,7 @@ export function KeysPage(): ReactNode {
                               size="sm"
                               variant="ghost"
                               icon={<Trash2 className="h-3.5 w-3.5" />}
+                              disabled={confirmBusy}
                               onClick={() => setPending({ kind: 'delete', key })}
                             />
                           </div>
@@ -382,6 +389,9 @@ export function KeysPage(): ReactNode {
             : 'This is the only time the admin API returns the plaintext value.'
         }
         size="sm"
+        // W2: the plaintext exists nowhere else, so Escape/backdrop/X must not be able to
+        // destroy it — the explicit acknowledgement below is the only way out.
+        busy={freshKey !== null}
         footer={
           <Button variant="primary" onClick={() => setFreshKey(null)}>
             I copied it
@@ -463,7 +473,7 @@ export function KeysPage(): ReactNode {
           )
         }
         confirmLabel={pending?.kind === 'revoke' ? 'Revoke key' : pending?.kind === 'rotate' ? 'Rotate key' : 'Delete key'}
-        loading={busyId !== null}
+        loading={confirmBusy}
         onCancel={() => setPending(null)}
         onConfirm={() => void runPending()}
       />

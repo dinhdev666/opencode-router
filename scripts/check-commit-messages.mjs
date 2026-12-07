@@ -1,7 +1,11 @@
-#!/usr/bin/env node
 /// <reference types="node" />
 /**
  * Conventional Commits linter used by CI (`.github/workflows/ci.yml`).
+ *
+ * Always invoked as `node scripts/check-commit-messages.mjs …` — deliberately no
+ * `#!/usr/bin/env node` hashbang: when vitest imports this module the SSR prelude is
+ * emitted before the source, and on a CRLF checkout the trailing `\r` stops the hashbang
+ * from being recognized, so `pnpm test` died with "Invalid or unexpected token".
  *
  * Usage:
  *   node scripts/check-commit-messages.mjs [<base-sha>] [<head-sha>] [<pr-title>]

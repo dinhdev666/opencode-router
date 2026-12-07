@@ -25,6 +25,7 @@ import { registerAdminRoutes } from '../src/admin/index.js';
 import { SESSION_COOKIE, buildSessionCookie } from '../src/admin/session.js';
 import { registerStatsRoutes } from '../src/admin/stats.js';
 import {
+  EVENTS_HEARTBEAT_MS,
   MAX_EVENTS_STREAMS,
   acquireEventStream,
   activeEventStreamCount,
@@ -268,19 +269,20 @@ describe('audit attribution (FEAT-05)', () => {
     const cookie = await app.login();
     const patched = await app.request('PATCH', '/admin/api/settings', { max_retries: '4' }, cookie);
     expect(patched.statusCode).toBe(200);
-    const body = await app.json<{ items: Array<{ action: string; actor: string; detail: string | null }> }>(
-      'GET',
-      '/admin/api/audit?limit=20',
-      undefined,
-      cookie,
-    );
+    const body = await app.json<{
+      items: Array<{ action: string; actor: string; detail: string | null; target: string | null }>;
+    }>('GET', '/admin/api/audit?limit=20', undefined, cookie);
     const entry = body.items.find((item) => item.action === 'settings.update');
     expect(entry, 'settings.update audit entry missing').toBeDefined();
     expect(entry!.actor).toMatch(/^session:/);
     expect(entry!.detail).toContain('ip=127.0.0.1');
     expect(entry!.detail).toContain('changed=max_retries');
     const login = body.items.find((item) => item.action === 'auth.login');
-    expect(login?.actor).toBe('dashboard');
+    // A3: the public login route has `adminSession === null`, so the actor must be
+    // passed explicitly — otherwise the row cannot be tied to the session it created.
+    expect(login?.actor).toMatch(/^session:/);
+    expect(login?.actor).toBe(`session:${login?.target}`);
+    expect(login?.actor).not.toBe('dashboard');
   });
 });
 
@@ -549,6 +551,88 @@ describe('SSE stream guards (AD-10)', () => {
 
     const revoked = { repo: { getSession: () => null } } as unknown as AppContext;
     expect(eventStreamAuthorized(revoked, session)).toBe(false);
+  });
+
+  it('G4: survives a throwing heartbeat and closes the stream after three failures', async () => {
+    const handlers = new Map<string, (request: unknown, reply: unknown) => Promise<void>>();
+    const scope = {
+      get: (path: string, handler: (request: unknown, reply: unknown) => Promise<void>) => handlers.set(path, handler),
+    } as unknown as FastifyInstance;
+    const noop = (): void => {};
+    const warnings: unknown[] = [];
+    let failHeartbeat = false;
+    const session: SessionRow = {
+      id: 's1',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      lastSeenAt: Date.now(),
+      clientIp: null,
+      userAgent: null,
+    };
+    const ctx = {
+      repo: {
+        getSession: (id: string) => (id === 's1' ? session : null),
+        listLogs: () => {
+          if (failHeartbeat) throw new Error('database is locked');
+          return { total: 0, rows: [] };
+        },
+      },
+      events: { onRequestStart: () => noop, onRequestEnd: () => noop, onProvider: () => noop },
+      logger: { warn: (...args: unknown[]) => warnings.push(args), error: () => {}, info: () => {}, debug: () => {} },
+    } as unknown as AppContext;
+    registerStatsRoutes(scope, ctx);
+    const handler = handlers.get('/events');
+    expect(handler).toBeDefined();
+
+    let onClose: (() => void) | undefined;
+    const raw = {
+      writeHead: () => {},
+      flushHeaders: () => {},
+      write: () => true,
+      once: () => {},
+      off: () => {},
+      end: () => {},
+    };
+    const request = {
+      adminSession: session,
+      raw: {
+        on: (event: string, listener: () => void) => {
+          if (event === 'close') onClose = listener;
+        },
+      },
+    };
+    const reply = { hijack: () => {}, raw };
+
+    vi.useFakeTimers();
+    try {
+      resetEventStreams();
+      // Before the fix the first heartbeat throw escaped the interval callback and
+      // became an uncaught exception; the test would fail before reaching these
+      // assertions.
+      await handler!(request, reply);
+      expect(activeEventStreamCount()).toBe(1);
+      // The database starts failing while the stream is live.
+      failHeartbeat = true;
+
+      await vi.advanceTimersByTimeAsync(EVENTS_HEARTBEAT_MS);
+      await vi.advanceTimersByTimeAsync(EVENTS_HEARTBEAT_MS);
+      // Two tolerated failures: the stream is still open and nothing escaped.
+      expect(warnings).toHaveLength(2);
+      expect(activeEventStreamCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(EVENTS_HEARTBEAT_MS);
+      expect(warnings).toHaveLength(3);
+      expect(activeEventStreamCount()).toBe(0);
+
+      // The interval is cleared, so no further heartbeat runs and no slot leaks.
+      await vi.advanceTimersByTimeAsync(EVENTS_HEARTBEAT_MS * 5);
+      expect(warnings).toHaveLength(3);
+      expect(activeEventStreamCount()).toBe(0);
+      expect(onClose).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+      resetEventStreams();
+    }
   });
 
   it('answers 503 past the cap and frees the slot on disconnect', async () => {

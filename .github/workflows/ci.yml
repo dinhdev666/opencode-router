@@ -96,6 +96,40 @@ jobs:
           pnpm exec tsx scripts/check-env-example.ts --self-test
           node scripts/check-commit-messages.mjs --self-test
 
+  windows:
+    # T11: the Windows-only failure class (pnpm shim resolution, CRLF checkouts) is
+    # structurally invisible on ubuntu-latest, so one leg runs the host-sensitive checks.
+    name: Windows checks
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck (server + dashboard)
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Documentation drift
+        run: pnpm check:docs
+
+      - name: Env template parity
+        run: pnpm check:env-example
+
   build-and-e2e:
     name: Build & e2e
     runs-on: ubuntu-latest

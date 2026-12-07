@@ -4,11 +4,13 @@
  * Runs the same stages as the required GitHub checks in order and stops at the first
  * failure, so a local run and a CI run cannot drift apart silently:
  *
- *   1. typecheck  — server + dashboard + tests/scripts (`pnpm typecheck`)
- *   2. test       — unit suite (`pnpm test`)
- *   3. check:docs — documentation, route, setting and `.env.example` drift
- *   4. build      — `dist/` + `web/dist/`
- *   5. test:e2e   — end-to-end acceptance (real server + mock upstreams)
+ *   1. typecheck       — server + dashboard + tests/scripts (`pnpm typecheck`)
+ *   2. test            — unit suite (`pnpm test`)
+ *   3. check:docs      — documentation, route, setting and `.env.example` drift
+ *   4. self-test:docs  — the doc/env checkers must still reject bad fixtures
+ *   5. self-test:commits — the commit linter must still reject bad messages
+ *   6. build           — `dist/` + `web/dist/`
+ *   7. test:e2e        — end-to-end acceptance (real server + mock upstreams)
  *
  * `--fast` skips `build` and `test:e2e` for a quick pre-commit loop. The e2e stage binds
  * fixed ports; override them with `E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT` when
@@ -36,6 +38,10 @@ export const VERIFY_STAGES: VerifyStage[] = [
   { script: 'typecheck', label: 'typecheck', slow: false },
   { script: 'test', label: 'unit tests', slow: false },
   { script: 'check:docs', label: 'documentation drift', slow: false },
+  // CI's `Lint & test` job also runs the checkers' negative self-tests; running them
+  // locally too means a broken checker is caught here instead of only in CI.
+  { script: 'self-test:docs', label: 'checker self-tests (docs)', slow: false },
+  { script: 'self-test:commits', label: 'checker self-tests (commits)', slow: false },
   { script: 'build', label: 'build', slow: true },
   { script: 'test:e2e', label: 'end-to-end acceptance', slow: true },
 ];
@@ -51,10 +57,39 @@ export interface StageResult {
   durationMs: number;
 }
 
+export interface StageCommand {
+  command: string;
+  args: string[];
+}
+
+/**
+ * The command that runs one npm script the same way CI does.
+ *
+ * On Windows Node cannot spawn the `pnpm` shim (`spawn('pnpm', …)` → `ENOENT`),
+ * `spawn('pnpm.cmd', …, { shell: false })` throws `EINVAL` on Node 22+ and `shell: true`
+ * emits `DEP0190`, so the plan goes through `cmd.exe /d /s /c pnpm run …` instead.
+ * `platform`/`comspec` are parameters so the unit tests can assert both plans on any host.
+ */
+export function stageCommand(
+  script: string,
+  platform: string = process.platform,
+  comspec?: string,
+): StageCommand {
+  if (platform === 'win32') {
+    const shell = comspec === undefined ? process.env.ComSpec : comspec;
+    return {
+      command: shell !== undefined && shell.trim().length > 0 ? shell : 'cmd.exe',
+      args: ['/d', '/s', '/c', 'pnpm', 'run', script],
+    };
+  }
+  return { command: 'pnpm', args: ['run', script] };
+}
+
 function runStage(stage: VerifyStage): Promise<Omit<StageResult, 'stage'>> {
   const started = Date.now();
   return new Promise((resolvePromise) => {
-    const child = spawn('pnpm', ['run', stage.script], { stdio: 'inherit', env: process.env });
+    const { command, args } = stageCommand(stage.script);
+    const child = spawn(command, args, { stdio: 'inherit', env: process.env });
     child.on('error', (error) => {
       console.error(`\n${stage.label}: could not start pnpm — ${error.message}`);
       resolvePromise({ status: 'failed', durationMs: Date.now() - started });

@@ -645,6 +645,16 @@ const server = createServer(async (req, res) => {
   }
 });
 
+server.on('error', (error: NodeJS.ErrnoException) => {
+  // `pnpm mock` used to die with a raw stack when another process held the port.
+  if (error.code === 'EADDRINUSE') {
+    console.error(`mock upstream: port ${PORT} is in use; set MOCK_PORT to a free port`);
+  } else {
+    console.error(`mock upstream: ${error.message}`);
+  }
+  process.exit(1);
+});
+
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`mock upstream "${NAME}" listening on http://127.0.0.1:${PORT}/v1`);
 });
