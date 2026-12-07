@@ -145,6 +145,23 @@ curl http://127.0.0.1:20125/v1/responses \
        "reasoning":{"effort":"low"},"stream":false}'
 ```
 
+## `POST /v1/responses/input_tokens`
+
+OpenAI's token counter for the Responses surface, forwarded to `{provider}/responses/input_tokens` (your
+provider `baseUrl` keeps its `/v1`). Pass-through like `/v1/messages/count_tokens`: rotation, failover and the
+single log row apply, and the counted tokens are **not** recorded as generation usage (the row keeps `0`
+tokens). A client-supplied `stream` field is removed before forwarding.
+
+```bash
+curl http://127.0.0.1:20125/v1/responses/input_tokens \
+  -H "Authorization: Bearer okr-..." -H 'content-type: application/json' \
+  -d '{"model":"opencode/flint-40b-free","input":"Summarize SSE in one line."}'
+```
+
+```json
+{"object":"response.input_tokens","input_tokens":6}
+```
+
 ## `POST /v1/messages`
 
 Anthropic Messages API, forwarded to `{provider}/messages`.
@@ -211,6 +228,25 @@ request (successes and rejections alike).
 ```
 
 `uptimeMs` is the real process uptime (`now - startedAt`), not a placeholder.
+
+## Token usage accounting
+
+Token columns are extracted from whichever surface answered and are logged independently:
+
+| Log column | Chat Completions | Responses | Messages |
+| --- | --- | --- | --- |
+| `inputTokens` | `usage.prompt_tokens` | `usage.input_tokens` | `usage.input_tokens` |
+| `outputTokens` | `usage.completion_tokens` | `usage.output_tokens` | `usage.output_tokens` |
+| `reasoningTokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | — |
+| `cachedTokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens + cache_creation_input_tokens` |
+| `totalTokens` | `usage.total_tokens`, else input + output | `usage.total_tokens` | input + output (Anthropic sends no total) |
+
+For OpenAI surfaces, cached tokens are a **subset of the input tokens** and reasoning tokens a subset of the
+output tokens: the gateway never adds them on top, so a cache hit can never inflate the dashboard totals. For
+Anthropic, `input_tokens` excludes cache reads and writes; the single `cachedTokens` column shows the sum of
+both (`cache_read_input_tokens + cache_creation_input_tokens`), and the derived total for `messages` traffic
+therefore excludes cache tokens. Responses streaming usage is read from any terminal event that carries it
+(`response.completed`, `response.incomplete`, `response.failed`).
 
 ## Streaming
 
