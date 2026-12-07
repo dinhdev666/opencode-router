@@ -117,7 +117,9 @@ function SetupBannerBase({ onNavigate }: { onNavigate?: () => void }): ReactNode
           Readiness
         </Link>
       </div>
-      <div className="px-4 pb-4">
+      {/* `p-4` (not `px-4 pb-4`): the header carries its own background, so the checklist
+          cards need the same 16px breathing room on top as on the sides and bottom. */}
+      <div className="p-4">
         <ReadinessChecklist steps={steps} onNavigate={onNavigate} />
       </div>
     </section>
