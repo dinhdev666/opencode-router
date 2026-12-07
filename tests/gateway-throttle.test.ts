@@ -90,7 +90,10 @@ describe('unauthenticated flood throttle (G4)', () => {
     apiKey = db.repo.createApiKey('tests').plaintext;
     starts = 0;
     ends = 0;
-    resetAuthFailureThrottle();
+    // Freeze the shared bucket's clock: with the real clock a slow (or loaded) runner can
+    // refill a token between two requests and this integration test would never see 429.
+    // The refill arithmetic itself is covered by the deterministic unit tests above.
+    resetAuthFailureThrottle({ now: () => 0 });
     await buildApp();
   });
 
