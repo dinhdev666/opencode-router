@@ -11,8 +11,22 @@ import { HttpError, assertPublicProviderUrl } from './util.js';
 
 export const SYNC_TIMEOUT_MS = 20_000;
 
+/**
+ * A4: the admin probe buffers `GET /models`, so it needs the same kind of cap the
+ * gateway applies to buffered upstream bodies. A zero `upstream_response_max_bytes`
+ * means "unlimited" for proxying, but an admin probe always keeps a finite bound.
+ */
+export const DEFAULT_PROBE_MAX_BYTES = 8 * 1024 * 1024;
+
 export const SETTING_MODELS_SYNCED_AT = 'models_synced_at';
 export const SETTING_MODELS_SYNC_PROVIDER_ID = 'models_sync_provider_id';
+
+/** Effective probe body cap: the configured upstream cap when set, else 8 MiB. */
+export function probeBodyMaxBytes(configured: number | null | undefined): number {
+  return typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_PROBE_MAX_BYTES;
+}
 
 export interface ProviderCredentials {
   baseUrl: string;
@@ -90,6 +104,7 @@ function errorMessageFrom(status: number, body: string, baseUrl: string, secrets
 export async function probeProvider(
   credentials: ProviderCredentials,
   timeoutMs = SYNC_TIMEOUT_MS,
+  maxBytes = DEFAULT_PROBE_MAX_BYTES,
 ): Promise<ProviderProbe> {
   const started = Date.now();
   try {
@@ -121,7 +136,7 @@ export async function probeProvider(
           detail: errorMessageFrom(response.status, body, credentials.baseUrl, [credentials.apiKey]),
         };
       }
-      const payload = await readJsonBody(response.response);
+      const payload = await readJsonBody(response.response, maxBytes);
       const located = locateModels(payload);
       return {
         ok: true,
@@ -184,6 +199,37 @@ function recordProbeFailure(ctx: AppContext, providerId: string, probe: Provider
   });
 }
 
+/** A11: the configured upstream body cap, or the probe default when it is "unlimited". */
+function probeMaxBytes(ctx: AppContext): number {
+  return probeBodyMaxBytes(ctx.repo.getInt('upstream_response_max_bytes', 0));
+}
+
+/**
+ * A11: a failed catalog probe already persisted its counters/cooldown, so the caller
+ * must not record (or log) the same failure again. Carrying the measured numbers in
+ * the error lets `syncAllEnabledProviders` report the real latency and log once.
+ */
+export class SyncProbeFailure extends Error {
+  readonly providerId: string;
+  /** Upstream HTTP status, or 0 for a network/timeout failure. */
+  readonly status: number;
+  readonly latencyMs: number;
+  /** Server-side upstream detail; never returned to clients. */
+  readonly detail: string | null;
+  /** True when `syncProviderModels` already persisted the failure. */
+  readonly recorded: boolean;
+
+  constructor(probe: ProviderProbe, providerId: string, providerName: string, recorded = true) {
+    super(syncFailureMessage(providerName));
+    this.name = 'SyncProbeFailure';
+    this.providerId = providerId;
+    this.status = probe.status;
+    this.latencyMs = probe.latencyMs;
+    this.detail = probe.detail;
+    this.recorded = recorded;
+  }
+}
+
 /**
  * Probes a stored provider and persists the outcome (status counters, cooldown
  * and the `provider:update` SSE event) so the dashboard reflects reality.
@@ -199,6 +245,8 @@ export async function probeAndRecord(
     log: (detail: string, probe: ProviderProbe) => void;
     /** Override the probe deadline (recovery probes are cheap). */
     timeoutMs?: number;
+    /** Override the probe body cap (defaults to `upstream_response_max_bytes`). */
+    maxBytes?: number;
   },
 ): Promise<ProviderProbe> {
   // AD-03: the scheduler probes stored rows directly, so the SSRF guard lives on the
@@ -207,6 +255,7 @@ export async function probeAndRecord(
   const probe = await probeProvider(
     { baseUrl: provider.baseUrl, apiKey: provider.apiKey },
     options.timeoutMs,
+    options.maxBytes ?? probeMaxBytes(ctx),
   );
   if (probe.ok) return probe;
   options.log(probe.detail ?? (probe.error || 'unknown error'), probe);
@@ -227,7 +276,11 @@ export async function syncProviderModels(ctx: AppContext, provider: ProviderRow)
   // here too (a legacy row may predate the guard, the scheduler calls this directly).
   assertPublicProviderUrl(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
 
-  const probe = await probeProvider({ baseUrl: provider.baseUrl, apiKey: provider.apiKey });
+  const probe = await probeProvider(
+    { baseUrl: provider.baseUrl, apiKey: provider.apiKey },
+    SYNC_TIMEOUT_MS,
+    probeMaxBytes(ctx),
+  );
   if (!probe.ok) {
     ctx.logger?.warn?.(
       { providerId: provider.id, status: probe.status, detail: probe.detail },
@@ -236,7 +289,9 @@ export async function syncProviderModels(ctx: AppContext, provider: ProviderRow)
     // Both sync entry points need the failure persisted, so record it here once.
     const configured = ctx.repo.getInt('provider_cooldown_ms', 60_000);
     recordProbeFailure(ctx, provider.id, probe, Math.max(0, Number.isFinite(configured) ? configured : 60_000));
-    throw new Error(syncFailureMessage(provider.name));
+    // A11: carry the measured status/latency so the multi-provider caller does not
+    // log or persist the same failure a second time.
+    throw new SyncProbeFailure(probe, provider.id, provider.name);
   }
 
   if (!probe.catalogLocated) {
@@ -390,12 +445,18 @@ export async function syncAllEnabledProviders(
         }
       } catch (error) {
         // The SSRF guard raises an authored HttpError (client-safe); every other
-        // failure is reported with the generic sync message and logged in detail.
+        // failure is reported with the generic sync message.
         const message = error instanceof HttpError ? error.message : syncFailureMessage(provider.name);
-        ctx.logger?.warn?.(
-          { providerId: provider.id, detail: error instanceof Error ? error.message : String(error) },
-          'provider model sync failed',
-        );
+        // A11: a `SyncProbeFailure` was already logged with its upstream detail and its
+        // counters were already persisted by `syncProviderModels`, so this catch only
+        // reports the measured latency instead of logging the same failure twice.
+        const probeFailure = error instanceof SyncProbeFailure ? error : null;
+        if (probeFailure === null) {
+          ctx.logger?.warn?.(
+            { providerId: provider.id, detail: error instanceof Error ? error.message : String(error) },
+            'provider model sync failed',
+          );
+        }
         outcomes[index] = {
           providerId: provider.id,
           providerName: provider.name,
@@ -406,7 +467,7 @@ export async function syncAllEnabledProviders(
           updated: 0,
           removed: 0,
           total: 0,
-          latencyMs: 0,
+          latencyMs: probeFailure?.latencyMs ?? 0,
         };
       }
     }

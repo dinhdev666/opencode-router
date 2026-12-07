@@ -38,11 +38,24 @@ vi.mock('../src/util/upstream.js', async (importOriginal) => {
         ok: status >= 200 && status < 300,
         headers: new Headers({ 'content-type': 'application/json' }),
         response: {
+          headers: new Headers({ 'content-type': 'application/json' }),
           text: async () => {
             if (upstream.textThrows) throw new Error('socket closed while reading');
             return body;
           },
           json: async () => JSON.parse(body),
+          // A4: the admin probe now reads through the bounded path (`readJsonBody`
+          // streams `response.body`), so the fixture must model a real `Response`.
+          body: new ReadableStream({
+            start(controller) {
+              if (upstream.textThrows) {
+                controller.error(new Error('socket closed while reading'));
+                return;
+              }
+              controller.enqueue(new TextEncoder().encode(body));
+              controller.close();
+            },
+          }),
         },
         dispose: () => {
           upstream.disposed += 1;

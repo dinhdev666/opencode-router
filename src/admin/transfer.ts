@@ -17,19 +17,24 @@ import type {
   ProviderStatus,
 } from '../types.js';
 import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from './sync.js';
+import { resetRotationCursor } from '../gateway/rotation.js';
+import { clearHeartbeatMemo, clearStatsCache } from './stats.js';
 import {
   ADMIN_VERSION,
   HttpError,
   asBool,
-  asInt,
   asString,
+  assertApiKey,
   assertNoControlChars,
   assertPasswordLength,
   assertPublicProviderUrl,
   audit,
   fail,
+  httpBaseUrl,
   jsonBody,
-  optionalInt,
+  optionalStrictInt,
+  strictInt,
+  validateSetting,
 } from './util.js';
 
 /** Identifies the file so a JSON document from anywhere else is rejected up front. */
@@ -55,6 +60,13 @@ export const INTERNAL_SETTING_KEYS: ReadonlySet<string> = new Set([
   SETTING_MODELS_SYNCED_AT,
   SETTING_MODELS_SYNC_PROVIDER_ID,
 ]);
+
+/**
+ * A1: snapshot keys that bypass the PATCH range table on purpose. The dashboard
+ * password hash is not a range-checked value, and the two internal bookkeeping
+ * keys are written by the sync path itself.
+ */
+const RAW_SETTING_KEYS: ReadonlySet<string> = new Set(['dashboard_password_hash', ...INTERNAL_SETTING_KEYS]);
 
 export const PROVIDER_STATUSES: ReadonlySet<ProviderStatus> = new Set<ProviderStatus>([
   'unknown',
@@ -96,25 +108,20 @@ function optionalFlag(value: unknown, field: string, fallback: boolean): boolean
 }
 
 function requireCount(value: unknown, field: string, fallback: number): number {
-  if (value === undefined) return fallback;
-  const parsed = asInt(value);
-  if (parsed === null || parsed < 0) {
-    fail(400, 'invalid_request', `${field} must be a non-negative integer`);
-  }
-  return parsed;
+  return strictInt(value, field, fallback);
 }
 
 function requireTimestamp(value: unknown, field: string, fallback: number): number {
   if (value === undefined || value === null) return fallback;
-  const parsed = asInt(value);
-  if (parsed === null || parsed < 0) {
-    fail(400, 'invalid_request', `${field} must be a non-negative epoch-millisecond integer`);
-  }
-  return parsed;
+  return strictInt(value, field, fallback);
 }
 
+/**
+ * A12: absent/null stays null, but a value that is present and unparsable (or
+ * fractional) is a `400` instead of being silently dropped like an absent one.
+ */
 function optionalTimestamp(value: unknown, field: string): number | null {
-  return optionalInt(value, field);
+  return optionalStrictInt(value, field);
 }
 
 function requireArray(value: unknown, field: string, max: number): unknown[] {
@@ -166,7 +173,16 @@ function parseSettings(value: unknown, currentHash: string): Record<string, stri
     }
     if (typeof raw !== 'string') fail(400, 'invalid_request', `data.settings.${key} must be a string`);
     if (raw.length > 500) fail(400, 'invalid_request', `data.settings.${key} is too long`);
-    settings[key] = raw;
+    if (RAW_SETTING_KEYS.has(key)) {
+      settings[key] = raw;
+      continue;
+    }
+    // A1: one validator for PATCH and import. A snapshot that would make the sweeper
+    // delete every log row (`log_retention_days: "0"`) is refused here, not applied.
+    const validated = validateSetting(key, raw);
+    // Every key that reaches this point exists in DEFAULT_SETTINGS, so the table
+    // always recognises it; a null would mean the two tables drifted.
+    settings[key] = validated ?? raw;
   }
   // An export always carries the hash; if it is missing/empty, keep the current password
   // instead of silently falling back to the shipped default.
@@ -183,10 +199,16 @@ function parseProviders(value: unknown, ctx: AppContext): ProviderRow[] {
     const id = requireField(entry.id, `${field}.id`, 64);
     if (seen.has(id)) fail(400, 'invalid_request', `${field}.id "${id}" is duplicated`);
     seen.add(id);
-    const baseUrl = requireField(entry.baseUrl, `${field}.baseUrl`, 2_000);
+    // Length/control-character gate first, then the same scheme/userinfo checks the
+    // admin routes apply (`httpBaseUrl` returns the normalized, slash-stripped URL).
+    const baseUrl = httpBaseUrl(requireField(entry.baseUrl, `${field}.baseUrl`, 2_000));
     // The SSRF guard still applies to a restore: a snapshot must not smuggle in a URL the
     // current deployment is configured to refuse.
     assertPublicProviderUrl(baseUrl, ctx.config.providerAllowPrivateHosts);
+    // A6: the same header-bound key rules as POST/PATCH /providers, or an imported row
+    // could make every proxied request fail with a 502 invalid_provider_credentials.
+    const apiKey = requireField(entry.apiKey, `${field}.apiKey`, 4_096);
+    assertApiKey(apiKey, `${field}.apiKey`);
     const status = asString(entry.status) ?? 'unknown';
     if (!PROVIDER_STATUSES.has(status as ProviderStatus)) {
       fail(400, 'invalid_request', `${field}.status must be one of ${[...PROVIDER_STATUSES].join(', ')}`);
@@ -196,7 +218,7 @@ function parseProviders(value: unknown, ctx: AppContext): ProviderRow[] {
       id,
       name: requireField(entry.name, `${field}.name`, 120),
       baseUrl,
-      apiKey: requireField(entry.apiKey, `${field}.apiKey`, 4_096),
+      apiKey,
       enabled: optionalFlag(entry.enabled, `${field}.enabled`, true),
       priority: requireCount(entry.priority, `${field}.priority`, 100),
       status: status as ProviderStatus,
@@ -323,6 +345,22 @@ export function resetTransferAttempts(): void {
   transferAttempts.clear();
 }
 
+/** Test helper: how many session buckets the rate limiter currently tracks. */
+export function transferAttemptCount(): number {
+  return transferAttempts.size;
+}
+
+/**
+ * A16: entries are keyed by session id and are only mutated when the same id is seen
+ * again, so a session deleted by logout/password change/revoke-all/import would leave
+ * its bucket behind for the process lifetime. Prune opportunistically on every write.
+ */
+function pruneTransferAttempts(now: number): void {
+  for (const [id, record] of transferAttempts) {
+    if (now - record.firstAt >= TRANSFER_WINDOW_MS) transferAttempts.delete(id);
+  }
+}
+
 /** Seconds to wait, or 0 when another attempt is allowed. */
 function transferRateLimit(sessionId: string | null, now: number): number {
   if (sessionId === null) return 0;
@@ -337,6 +375,7 @@ function transferRateLimit(sessionId: string | null, now: number): number {
 
 function recordTransferFailure(sessionId: string | null, now: number): void {
   if (sessionId === null) return;
+  pruneTransferAttempts(now);
   const record = transferAttempts.get(sessionId);
   if (!record || now - record.firstAt >= TRANSFER_WINDOW_MS) {
     transferAttempts.set(sessionId, { count: 1, firstAt: now });
@@ -399,6 +438,14 @@ export function registerTransferRoutes(scope: FastifyInstance, ctx: AppContext):
     const body = jsonBody(request);
     const snapshot = parseSnapshot(ctx, body.data);
     const counts: SnapshotCounts = ctx.repo.restoreSnapshot(snapshot);
+    // A5: the tables were replaced wholesale, so every process-level view of them must
+    // be dropped in the same request: the ~2 s stats TTL caches, the round-robin cursor
+    // (its index may no longer exist) and the transfer-rate-limit buckets, whose keys
+    // are session ids that this import is about to revoke.
+    clearStatsCache();
+    clearHeartbeatMemo();
+    resetRotationCursor();
+    resetTransferAttempts();
     // A restored snapshot can carry a different password: keep the current session (the
     // operator just proved the password) and revoke every other one.
     const sessionsRevoked = ctx.repo.deleteOtherSessions(request.adminSession?.id ?? null);

@@ -54,6 +54,13 @@ export const MAX_EVENTS_STREAMS = 32;
 /** AD-10: heartbeat cadence; also the session revalidation cadence. */
 export const EVENTS_HEARTBEAT_MS = 5_000;
 
+/** A10: the trailing window every heartbeat reports on. */
+const HEARTBEAT_WINDOW_MS = 60_000;
+/** A10: a memo shorter than the 5 s tick still collapses every client on that tick. */
+const HEARTBEAT_MEMO_TTL_MS = 1_000;
+
+let heartbeatMemo: { windowMs: number; at: number; counts: { requests: number; errors: number } } | null = null;
+
 let openEventStreams = 0;
 
 /** Test/ops helper: forget the concurrent-stream counter. */
@@ -107,25 +114,47 @@ function windowFrom(request: FastifyRequest): { key: string; config: WindowConfi
 }
 
 export function statsHeartbeat(ctx: AppContext): Record<string, number> {
-  const since = Date.now() - 60_000;
-  const requests = ctx.repo.listLogs({ since, limit: 1 }).total;
-  const errors = ctx.repo.listLogs({ since, limit: 1, ok: false }).total;
+  const counts = heartbeatCounts(ctx, HEARTBEAT_WINDOW_MS, Date.now());
   return {
     activeRequests: getActiveRequests(),
-    requestsLast60s: requests,
-    errorsLast60s: errors,
+    requestsLast60s: counts.requests,
+    errorsLast60s: counts.errors,
     ts: Date.now(),
   };
+}
+
+/**
+ * A10: every SSE client runs its heartbeat on the same 5 s tick, so one shared memo
+ * turns up to 32 identical count queries per tick into a single `recentCounts` call.
+ */
+function heartbeatCounts(ctx: AppContext, windowMs: number, now: number): { requests: number; errors: number } {
+  const cached = heartbeatMemo;
+  if (cached && cached.windowMs === windowMs && now - cached.at < HEARTBEAT_MEMO_TTL_MS) {
+    return cached.counts;
+  }
+  const counts = ctx.repo.recentCounts(windowMs);
+  heartbeatMemo = { windowMs, at: now, counts };
+  return counts;
+}
+
+/**
+ * A10: a mutation that changes the trailing window (clear/prune/import) must not leave
+ * a heartbeat showing the pre-mutation numbers for up to a second.
+ */
+export function clearHeartbeatMemo(): void {
+  heartbeatMemo = null;
 }
 
 export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): void {
   scope.get('/bootstrap', async () => {
     const providers = ctx.repo.listProviders();
     const enabledProviders = providers.filter((provider) => provider.enabled);
-    const models = ctx.repo.listModels();
-    const keys = ctx.repo.listApiKeys();
     const keysActive = activeKeyCount(ctx);
     const modelsEnabled = ctx.repo.countEnabledModels();
+    // A9: counting must not materialize the catalog (`listModels` JSON-parses every
+    // row) — the counts are the only thing this endpoint needs.
+    const modelCount = ctx.repo.countModels();
+    const keyCount = ctx.repo.countApiKeys();
     return {
       version: ADMIN_VERSION,
       uptimeMs: Date.now() - ctx.startedAt,
@@ -135,8 +164,8 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
       hasApiKeys: keysActive > 0,
       hasModels: modelsEnabled > 0,
       providerCount: providers.length,
-      modelCount: models.length,
-      keyCount: keys.length,
+      modelCount,
+      keyCount,
       syncedAt: settingTimestamp(ctx, SETTING_MODELS_SYNCED_AT),
       syncProviderId: ctx.repo.getSetting(SETTING_MODELS_SYNC_PROVIDER_ID) || null,
       activeRequests: getActiveRequests(),
@@ -181,9 +210,10 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
       stream: row.stream,
     }));
 
+    // A18: push the `provider.` prefix into SQL instead of loading `limit * 2` audit
+    // rows and discarding most of them in JS.
     const auditItems = ctx.repo
-      .listAudit(limit * 2)
-      .filter((item) => item.action.startsWith('provider.'))
+      .listAuditByActionPrefix('provider', limit)
       .map((item) => ({
         id: item.id,
         type: 'provider' as const,

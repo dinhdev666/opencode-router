@@ -66,6 +66,116 @@ export function asInt(value: unknown): number | null {
   return null;
 }
 
+/**
+ * AD-12: like `asInt` but refuses to round. Imported snapshot numbers are applied
+ * verbatim, so `contextLength: 1.9` must be a `400` instead of silently becoming `1`.
+ */
+export function asStrictInt(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isInteger(value) ? value : null;
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number(value);
+    return Number.isInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/** Unlike `optionalInt`, a present-but-unparsable value is a client error (A12). */
+export function optionalStrictInt(value: unknown, field: string): number | null {
+  if (value === null || value === undefined) return null;
+  const parsed = asStrictInt(value);
+  if (parsed === null || parsed < 0) {
+    fail(400, 'invalid_request', `${field} must be a non-negative integer or null`);
+  }
+  return parsed;
+}
+
+/** Strict integer for a field that is always present (A12). */
+export function strictInt(value: unknown, field: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  const parsed = asStrictInt(value);
+  if (parsed === null || parsed < 0) {
+    fail(400, 'invalid_request', `${field} must be a non-negative integer`);
+  }
+  return parsed;
+}
+
+/* --------------------------------------------------------- settings validation */
+
+export const BOOL_SETTINGS: ReadonlySet<string> = new Set(['auto_sync_models', 'model_allow_unknown']);
+
+export interface IntSetting {
+  min: number;
+  max: number;
+  /** When set, values below it are only valid as exactly `0` (an "off" sentinel). */
+  zeroOrMin?: number;
+}
+
+export const INT_SETTINGS: Record<string, IntSetting> = {
+  max_retries: { min: 1, max: 10 },
+  provider_cooldown_ms: { min: 0, max: 3_600_000 },
+  request_timeout_ms: { min: 1_000, max: 3_600_000 },
+  model_sync_interval_ms: { min: 30_000, max: 86_400_000 },
+  log_retention_days: { min: 1, max: 3_650 },
+  audit_retention_days: { min: 1, max: 3_650 },
+  // GW-05: per-chunk SSE idle deadline, well below the total request timeout.
+  stream_idle_timeout_ms: { min: 1_000, max: 3_600_000 },
+  // 0 means "unlimited"; any real cap must be at least 1 KiB so a normal response fits.
+  upstream_response_max_bytes: { min: 0, max: 1_073_741_824, zeroOrMin: 1_024 },
+};
+
+export const ROTATION_STRATEGIES: ReadonlySet<string> = new Set(['round-robin', 'priority', 'random']);
+
+/**
+ * AD-06: validate every entry *before* anything is written, then apply the whole
+ * patch in one transaction. Returns the canonical value to persist, or null when
+ * the key is not a known setting (reported back as `ignored`).
+ *
+ * A1: `PATCH /admin/api/settings` and `POST /admin/api/settings/import` share this
+ * one table, so a restored snapshot can never install a value the dashboard rejects.
+ */
+export function validateSetting(key: string, value: unknown): string | null {
+  if (BOOL_SETTINGS.has(key)) {
+    const parsed = asBool(value);
+    if (parsed === null) fail(400, 'invalid_request', `${key} must be true or false`);
+    return parsed ? 'true' : 'false';
+  }
+  // Own-property guard: prototype keys ("constructor", "toString", ...) must not
+  // resolve through the prototype chain and be persisted as settings.
+  const range = Object.prototype.hasOwnProperty.call(INT_SETTINGS, key) ? INT_SETTINGS[key] : undefined;
+  if (range) {
+    const parsed = asInt(value);
+    if (parsed === null) fail(400, 'invalid_request', `${key} must be an integer`);
+    if (range.zeroOrMin !== undefined && parsed !== 0 && parsed < range.zeroOrMin) {
+      fail(
+        400,
+        'invalid_request',
+        `${key} must be 0 (unlimited) or between ${range.zeroOrMin} and ${range.max}`,
+      );
+    }
+    if (parsed < range.min || parsed > range.max) {
+      fail(400, 'invalid_request', `${key} must be between ${range.min} and ${range.max}`);
+    }
+    return String(parsed);
+  }
+  if (key === 'rotation_strategy') {
+    const parsed = asString(value);
+    if (!parsed || !ROTATION_STRATEGIES.has(parsed)) {
+      fail(400, 'invalid_request', `rotation_strategy must be one of ${[...ROTATION_STRATEGIES].join(', ')}`);
+    }
+    return parsed;
+  }
+  if (key === 'upstream_user_agent') {
+    const parsed = asString(value);
+    if (!parsed || parsed.length > 200) {
+      fail(400, 'invalid_request', 'upstream_user_agent must be a string of at most 200 characters');
+    }
+    // GW-10: CR/LF would make every upstream `fetch` throw ERR_INVALID_CHAR.
+    assertNoControlChars(parsed, 'upstream_user_agent');
+    return parsed;
+  }
+  return null;
+}
+
 export function stringList(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null;
   const out: string[] = [];
