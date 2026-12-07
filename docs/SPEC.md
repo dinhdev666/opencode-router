@@ -41,7 +41,16 @@ incActiveRequests(); decActiveRequests(); getActiveRequests();
 `hasEnabledModel()` instead of materializing ids). `getInt(key, fallback)` accepts only a strict integer
 (`/^-?\d+$/` after trimming) and returns the fallback for anything else, so a legacy/corrupt row such as
 `'5abc'` can never silently control a timeout.
-`transaction(fn)` runs `fn` inside one SQLite transaction and is re-entrant (nested calls join it).
+`transaction(fn)` runs `fn` inside one SQLite transaction and is re-entrant (nested calls join it). The body
+**must be synchronous**: an `async`/thenable callback throws
+`Repo.transaction() requires a synchronous body…`, because a yielded transaction would let a concurrent
+operation join an open transaction. `touchApiKey(id)` is best-effort and never throws, so a write-lock
+timeout cannot turn an authenticated gateway request into a `500` (its `last_used_at`/`request_count` may lag).
+`hasActiveApiKey()` uses `SELECT EXISTS` (stop at the first matching row on the per-request gateway hot path)
+and `purgeExpiredSessions()` deletes `expires_at <= now`, matching `resolveSession`'s rejection rule exactly.
+Additional helpers: `recentCounts(windowMs)` → `{requests, errors}` in one statement over the trailing window
+(SSE heartbeat), `listAuditByActionPrefix(prefix, limit)` (pushes the `/activity` `provider.` filter into SQL),
+`countModels()` and `countApiKeys()` (bootstrap counts without materializing the catalog).
 `deleteLogsBefore(ts)` and `clearLogs()` delete `request_logs` and `request_attempts` inside one transaction
 and return the `request_logs` row count. `statsOverview` computes p50/p95 from one ordered pass over the
 window's non-null latencies (one windowed statement per call). `Repo.recordProviderFailure` never shortens an
@@ -51,9 +60,12 @@ active cooldown.
 `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON` and `PRAGMA busy_timeout = 5000`, so a second connection
 (dashboard, script or a second server on one data dir) waits for the write lock instead of surfacing
 `SQLITE_BUSY` as `500 internal_error`. `openDatabase` additionally stamps `PRAGMA user_version` with
-`SCHEMA_VERSION` (currently `1`, exported from the schema module and bumped on every migration) only when it
+`SCHEMA_VERSION` (currently `2`, exported from the schema module and bumped on every migration) only when it
 differs, so the boot script stays lock-free for an already-initialized file while
 `/admin/api/diagnostics` can report a data file written by a different build.
+Schema generation 2 adds two indexes for real predicates (created idempotently on an existing file):
+`idx_sessions_last_seen ON sessions (last_seen_at DESC)` (the `listSessions` ordering) and
+`idx_request_logs_ts_provider ON request_logs (ts, provider_id)` (the `statsOverview` provider grouping).
 
 Settings keys with defaults: `dashboard_password_hash`, `rotation_strategy` (`round-robin`),
 `max_retries` (`3`), `provider_cooldown_ms` (`60000`), `request_timeout_ms` (`600000`),
@@ -120,7 +132,9 @@ Any other `Authorization` scheme (for example `Basic …`) counts as no credenti
 
 Authentication runs in a gateway `onRequest` hook **before** the body is parsed: unauthenticated requests
 are rejected without reading or buffering the body and still produce exactly one `request_logs` row plus a
-paired `request:start`/`request:end` event pair.
+paired `request:start`/`request:end` event pair. The one exception is the authentication-failure throttle
+(§ "Auth failure throttle" below): a flood from one IP is answered `429 too_many_requests` **without** a log
+row and without events, so a rejected request cannot be used as a cheap database-write/SSE amplifier.
 `request.ip` is the socket address unless `TRUST_PROXY` is configured, so the admin login brute-force guard
 and `client_ip` logs cannot be spoofed with `X-Forwarded-For` by default.
 
@@ -128,7 +142,17 @@ and `client_ip` logs cannot be spoofed with `X-Forwarded-For` by default.
   message `No gateway API key configured. Create one in the dashboard (API Keys tab).`
 - Key present but unknown/disabled/revoked → `401`, code `invalid_api_key`.
 - Missing header (or a non-Bearer scheme) → `401`, code `missing_api_key`.
-On success call `ctx.repo.touchApiKey(key.id)`.
+On success call `ctx.repo.touchApiKey(key.id)`, throttled in memory to at most once per key per 30 s
+(`API_KEY_TOUCH_INTERVAL_MS`); `api_keys.request_count`/`last_used_at` are best-effort dashboard metadata and
+the authoritative per-request trail is `request_logs.key_id`. The active-key check uses `EXISTS`, so it stops
+at the first matching row.
+
+**Auth failure throttle.** Rejected credentials are counted per `request.ip` in a token bucket in
+`src/gateway/ip-throttle.ts` (capacity 20 failures, refill 1 failure/s). While an IP is over budget the
+gateway answers `429` code `too_many_requests` with a whole-second `Retry-After` header, and that rejection
+deliberately writes **no** `request_logs` row and emits **no** request events — the single documented
+exception to the one-row/one-event-pair rule. A successful authenticated request is unaffected, and the
+bucket resets when the process restarts (like the admin login guard).
 
 Unknown `/v1/*` paths (and bare `/v1`) are **not** handled by the root not-found handler: an authenticated
 catch-all inside the gateway scope requires a key, writes exactly one `request_logs` row/event pair and
@@ -145,8 +169,8 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
 | `POST /v1/responses` | OpenAI Responses API, stream + non-stream |
 | `POST /v1/messages` | Anthropic Messages, stream + non-stream |
 | `POST /v1/messages/count_tokens` | pass-through |
-| `GET /v1/models` | OpenAI list built from enabled DB models (see §2.4) |
-| `GET /v1/models/:id` | single model or `404 model_not_found` |
+| `GET /v1/models` | OpenAI list built from enabled DB models (see §2.4); the Anthropic list shape when the request carries `anthropic-version` |
+| `GET /v1/models/:id` | single model or `404 model_not_found` (Anthropic model object with `anthropic-version`) |
 | `ALL /v1`, `ALL /v1/*` | authenticated catch-all for unknown endpoints (see § Auth) |
 
 ### 2.1 Request pipeline (all three surfaces)
@@ -173,6 +197,14 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    `accept-language`, trace headers); auth/host/content-length/connection always come from the
    router. `anthropic-version: 2023-06-01` is only defaulted for the `messages`/`count_tokens` surfaces;
    a streaming request with no/wildcard `accept` is forwarded as `text/event-stream`.
+   The upstream answer must match the negotiated shape: a streaming request whose `2xx` upstream body is not
+   `text/event-stream` is a **retryable** `502 upstream_not_streaming` (the JSON body is discarded before any
+   header is written), and a buffered request whose upstream answered `text/event-stream` is a **retryable**
+   `502 upstream_unexpected_stream`. Both fail over to the next provider instead of handing the client a body
+   its SDK cannot parse.
+   For `/v1/messages/count_tokens` a client-supplied `stream` field is removed from the forwarded body (the
+   body is marked normalized, so raw bytes are not used) and the counted `input_tokens` is never recorded as
+   generation usage on the log row (token fields stay `0`) even though the row still exists.
 7. Never follow upstream redirects (`redirect: 'manual'`): any `3xx` is a fatal upstream error
    (`502 upstream_redirect`, single attempt, provider cooled down, the provider key is never replayed).
 8. Retry with the next provider when the attempt fails with a retryable status (`isRetryableStatus`: `408`,
@@ -185,11 +217,20 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    (`provider_id`/`provider_name` in the log row plus the `x-opencode-router-*` headers below); only
    pre-attempt rejections carry the request id alone.
 9. Log the request (§2.6) exactly once per client request — `GET /v1/models*` included — and log every
-   attempt via `insertAttempt` (timed-out attempts included).
-10. A `2xx` upstream whose body cannot be read (truncated/RST) is reported as `502 upstream_body_failed`
-    (the upstream status is kept when it is already ≥ 400; a timeout stays `504 upstream_timeout`).
+   attempt via `insertAttempt` (timed-out attempts included). Provider success is only recorded after the
+   upstream body was fully read (buffered surfaces) or the first complete frame was forwarded (streaming), so
+   a provider that answers headers and then truncates the body is never marked healthy.
+10. A `2xx` upstream whose body cannot be read (truncated/RST), or whose body violates the negotiated shape
+    (step 6), is a **retryable** attempt: it gets its `request_attempts` row, cools the provider down like any
+    other retryable failure, and the next candidate is tried. Its specific code is only surfaced when no
+    candidate could serve the request — `502 upstream_body_failed` (the upstream status is kept when it is
+    already ≥ 400; a timeout stays `504 upstream_timeout`), `upstream_not_streaming` or
+    `upstream_unexpected_stream` (single-provider failures therefore still answer the documented 502 instead of
+    a generic `all_providers_failed`).
     A streaming body that exceeds the unterminated-frame cap aborts with `502 upstream_frame_too_large`;
     a buffered body that exceeds `upstream_response_max_bytes` aborts with `502 upstream_response_too_large`.
+    A failure that happens before any upstream header/body byte is written to the client (including a failed
+    `reply.raw.writeHead`) is answered `502 response_write_failed`, never with the upstream `2xx` status.
 11. A request that exceeds `BODY_LIMIT` is rejected with `413`, code `payload_too_large` (the Fastify
     internal `FST_ERR_*` code is never exposed).
 12. A known `/v1/*` path called with an unsupported method answers `405` with an `Allow` header listing the
@@ -229,7 +270,19 @@ never forwarded. `429 all_providers_rate_limited` carries `Retry-After` (whole s
   `x-opencode-router-attempts` count real upstream calls only.
 - Fatal (non-retryable) upstream failures are attributed to the provider that answered, so the log row and
   the router headers are populated even though the request failed.
-- On success: `recordProviderSuccess(id, latencyMs)`.
+- Rotate a synced model's ownership mismatch instead of pinning it: when the requested model is a
+  `source='sync'` row with a non-null `provider_id` and a provider that is **not** the owner answers `404`,
+  the attempt is retried (attempt row, no cooldown, no provider event — the provider is healthy, it simply
+  does not serve that model), the owner is moved to the front of the remaining candidates, and the
+  model→owner pair is remembered in memory for 10 minutes (`MODEL_OWNER_AFFINITY_TTL_MS`, max 500 entries) so
+  subsequent requests for that model try the owner first. A shared catalog therefore keeps pure round-robin
+  distribution (no mismatch is ever observed); manual/unknown models never learn an affinity. If every
+  candidate is exhausted the original upstream `404 model_not_found` shape still reaches the client.
+- On success: `recordProviderSuccess(id, latencyMs)` — recorded only after the response body was consumed
+  (buffered) or the first frame was forwarded (streaming), see §2.1 step 9.
+- `provider:update` events are emitted only on a state transition (the provider status changed or a cooldown
+  lapsed); a routine success on an already-healthy provider emits nothing, so a busy router does not fan out
+  one event per request to every dashboard stream.
 - On retryable failure (incl. `409`): `recordProviderFailure(id, status, message, cooldownMs)` + `events.emitProvider`.
   A cooldown is recorded for a network failure (no status), `408`/`409`/`425`, `429`, `503`, `529`, any other
   `5xx`, and any `3xx`; the provider `status` column stays `cooldown` only for `429`/`503`/`529`/`5xx`.
@@ -239,11 +292,13 @@ never forwarded. `429 all_providers_rate_limited` carries `Retry-After` (whole s
   upstream cannot pin a provider in cooldown indefinitely.
 - A timed-out attempt is recorded (log row + `request_attempts`), cools the provider down and fails over,
   exactly like any other retryable failure.
-- On non-retryable failure (400/401/403/404/422): stop immediately and return the upstream error
-  (mapped through `upstreamErrorFrom`) — do not burn other providers on a client error.
+- On non-retryable failure (400/401/403/404/422, excluding the ownership-mismatch case above): stop immediately
+  and return the upstream error (mapped through `upstreamErrorFrom`) — do not burn other providers on a client error.
 - All attempts exhausted → response status of the last attempt (or `502` for network errors),
   code `all_providers_failed`; if every failure was 429 use `429` + code `all_providers_rate_limited`
-  (with `Retry-After`); if every failure was a timeout use `504` + code `upstream_timeout`.
+  (with `Retry-After`); if every failure was a timeout use `504` + code `upstream_timeout`. When every failed
+  attempt carried the same specific code, that code is preserved instead of the generic aggregate:
+  `invalid_provider_credentials` (502) and the body-read/stream codes from §2.1 step 10.
 - Increment/decrement `incActiveRequests()/decActiveRequests()` once around the whole client request, for
   every gateway route (`GET /v1/models*` and pre-attempt rejections included), so the dashboard's
   active-request counter matches the requests actually in flight.
@@ -256,9 +311,16 @@ never forwarded. `429 all_providers_rate_limited` carries `Retry-After` (whole s
 - If the resolved model has `reasoning.supported === false`: remove the reasoning hint from the
   upstream body (`reasoning_effort`, `reasoning`, `thinking`) — providers reject unknown reasoning on
   non-reasoning models.
-- If supported: replace the requested value with `resolveEffort(requested, model.reasoning.efforts)`;
-  when the client sent none and the model has a `defaultEffort`, keep it unset (provider default) —
+- If supported: replace the requested value with `resolveEffort(requested, model.reasoning.efforts, model.reasoning.defaultEffort)`.
+  A requested value outside the canonical ladder (`EFFORT_LEVELS`) falls back to the model's `defaultEffort`,
+  then `medium`, then the highest advertised effort — never to the cheapest level (a model that advertises
+  `['none','low','high']` must not silently turn reasoning off for an unmappable request).
+  When the client sent none and the model has a `defaultEffort`, keep it unset (provider default) —
   do not invent an effort unless the client asked for one.
+- `reasoning.supported === true` with an **empty** `efforts` list is treated as unmappable: the reasoning hint
+  is removed exactly like the `supported === false` case (chat `reasoning_effort`, responses `reasoning.effort`
+  — a sibling `reasoning.summary` stays — and Anthropic `thinking` is left untouched), because the gateway
+  cannot map the client's value to anything the model advertises.
 - Expose reasoning metadata in `GET /v1/models`.
 
 ### 2.4 `GET /v1/models`
@@ -270,6 +332,10 @@ never forwarded. `429 all_providers_rate_limited` carries `Retry-After` (whole s
   "status":"active","enabled":true}]}
 ```
 Disabled models are omitted; empty DB → `{"object":"list","data":[]}`.
+When the request carries a non-empty `anthropic-version` header (the Anthropic SDK sends it), the same route
+answers the Anthropic list shape instead: `{"data":[{"type":"model","id":…,"display_name":…,"created_at":…}],
+"first_id":…,"last_id":…,"has_more":false,"has_next_page":false}`, and `GET /v1/models/:id` answers the single
+Anthropic model object. Both variants still write exactly one `request_logs` row on the `chat` surface.
 
 ### 2.5 Streaming
 Forward SSE frames as they arrive (flush per frame, `Content-Type: text/event-stream`,
@@ -278,7 +344,8 @@ a frame is decoded only to detect `x_opencode` / parse usage and re-encoded only
 rewritten, so invalid UTF-8 and a leading BOM reach the client unchanged. Every blank-line frame boundary is
 recognized (`\n\n`, `\r\n\r\n`, `\r\n\n`, `\n\r\n`, `\r\r`), and a frame with several `data:` lines is decoded as
 one payload so a multi-line `x_opencode` object is stripped too — including frames whose lines end in a bare
-`CR`. `request_timeout_ms` is a real
+`CR`. The usage extractor uses the same line endings (`\r\n`, `\r`, `\n`), so a bare-CR frame is parsed for
+usage exactly like an LF frame. `request_timeout_ms` is a real
 total deadline that covers the streamed body; `stream_idle_timeout_ms` (default `120000`, min `1000`) is the
 idle gap between reads from the upstream, so a stalled upstream cannot hang the request: while the gateway
 waits for a slow client to `drain`, the idle timer is suspended so a healthy upstream is never aborted as a
@@ -287,8 +354,9 @@ with `ok=false`, code `client_stalled` and status `499` (distinct from `client_a
 actually closed). An unterminated SSE frame is capped at 1 MiB: on breach the upstream is aborted, the log row gets `upstream_frame_too_large`
 with status `502`.
 While forwarding, feed bytes through `SseParser` to extract usage:
-- chat: last chunk `usage` (also add `stream_options.include_usage = true` when the client did not set it;
-  the gateway never fabricates a usage frame the upstream did not send)
+- chat: last chunk `usage` (also add `stream_options.include_usage = true` only when the client did not set
+  `stream_options`/`include_usage` at all; an explicit `false` is forwarded unchanged and its usage stays `0`
+  on the log row. The gateway never fabricates a usage frame the upstream did not send)
 - responses: `response.completed` → `response.usage`
 - messages: `message_delta` → `usage` (`input_tokens`/`output_tokens`, `cache_read_input_tokens`)
 Record `ttfb_ms` (time to first byte) on the log row. Handle client aborts without crashing
@@ -352,7 +420,10 @@ still holding the legacy `30` default is migrated once at boot, see §2 "Legacy 
 - `GET /admin/api/session` → `{authenticated, expiresAt?, version:'1.0.0', uptimeMs, startedAt}` (never 401).
 - `HttpError` messages are returned to the client as-is, including `5xx`; only unexpected errors are masked
   as `500 internal_error` (with driver/stack detail kept server-side). A Fastify validation error is answered
-  as `400 {error:{message:'Invalid request',code:'invalid_request'}}` so route/schema text is never echoed.
+  as `400 {error:{message:'Invalid request',code:'invalid_request'}}` so route/schema text is never echoed,
+  and every other non-`HttpError` 4xx is masked the same way: an internal `FST_ERR_*` code is rewritten to
+  `invalid_request`, so framework/driver text never reaches the dashboard. An authored non-`FST_ERR_` code set
+  by one of our own helpers is preserved.
 
 ### Endpoints (all JSON; errors use `{error:{message,code}}`)
 **Bootstrap / stats**
@@ -369,8 +440,11 @@ still holding the legacy `30` default is migrated once at boot, see §2 "Legacy 
   expires; at most 32 concurrent streams are allowed, above that the endpoint answers `503 too_many_streams`.
   A heartbeat that throws (e.g. a database error inside the count query) is logged, never rethrown, and closes
   only that stream after three consecutive failures — an exception escaping a timer callback would kill the
-  process.
-  `GET /admin/api/stats` is served from a short (~2s) TTL cache.
+  process. The heartbeat counts come from one `recentCounts(60s)` statement, shared by every connected client
+  through a ~1 s memo, instead of two `COUNT(*)` scans per client per tick.
+  `GET /admin/api/stats` is served from a short (~2s) TTL cache, and that cache plus the heartbeat memo are
+  invalidated by the mutations that change the numbers (`DELETE /admin/api/logs`, `POST /admin/api/logs/prune`,
+  `POST /admin/api/settings/import`), so the dashboard cannot keep showing cleared traffic.
 - `GET /admin/api/activity?limit=20` → merged recent log rows + provider state changes. `limit` is validated
   like the logs route (`1..500`; a non-integer or out-of-range value is `400 invalid_request`).
 - `GET /admin/api/diagnostics` → self-check report:
@@ -399,7 +473,9 @@ still holding the legacy `30` default is migrated once at boot, see §2 "Legacy 
   A failed test updates the provider's status/failure counters/`lastError` and emits `provider:update`,
   exactly like a gateway failure. The detailed upstream error text kept for the server log is scrubbed of
   the provider credential (A-05 policy), so a provider echoing the request cannot leak its key into a log
-  line, `providers.last_error` or a client-visible body.
+  line, `providers.last_error` or a client-visible body. The probe body is capped: `upstream_response_max_bytes`
+  when it is non-zero, otherwise 8 MiB (`DEFAULT_PROBE_MAX_BYTES`); a larger catalog fails the probe with a
+  generic client-facing error (detail server-side only) instead of buffering an unbounded body.
 - `POST /admin/api/providers/test {baseUrl, apiKey?, id?}` → same shape, before saving. When `apiKey` is
   omitted and `id` names a stored provider, the stored key is reused **only** when the draft `baseUrl` origin
   equals the stored provider's origin (otherwise `400 api_key_required`); `404` for an unknown `id`, `400`
@@ -421,6 +497,8 @@ still holding the legacy `30` default is migrated once at boot, see §2 "Legacy 
   listing every provider that was synced. Without `providerId` **every enabled provider** is synced (one
   transaction per provider, so one failure does not abort the others) and the top-level counters are the
   sum; with `providerId` only that provider is synced. `400` when no provider exists.
+  A failed provider entry carries the measured `latencyMs` (not `0`) and its probe failure is logged exactly
+  once; the client-facing `error` stays the generic sync message, with upstream detail kept server-side.
   Sync semantics: upsert every model reported upstream with `source='sync'`, `providerId`, and delete
   rows with `source='sync'` from that provider that no longer exist upstream. Manual rows are never deleted.
   A `source='sync'` row already owned by a *different* provider is neither re-attributed nor deleted by this
@@ -498,9 +576,18 @@ still holding the legacy `30` default is migrated once at boot, see §2 "Legacy 
   or malformed fields are rejected with `400 invalid_request` (never partially applied), the snapshot
   `kind`/`version` must match, provider URLs still pass the SSRF guard, duplicates and oversized collections
   (500 providers / 20 000 models / 1 000 keys) are refused, the body is capped at 16 MiB, and an empty
-  `dashboard_password_hash` keeps the current password instead of resetting it. The admin-internal
-  bookkeeping keys an export writes (`models_synced_at`, `models_sync_provider_id`) are accepted so a
-  snapshot always re-imports. Every other dashboard
+  `dashboard_password_hash` keeps the current password instead of resetting it. Every imported setting runs
+  through the **same validator as `PATCH /admin/api/settings`** (`validateSetting`): a range or boolean that
+  the PATCH route rejects (`log_retention_days:'0'`, `request_timeout_ms:'999999999'`,
+  `upstream_response_max_bytes:'1023'`, `auto_sync_models:'lol'`, control characters in `upstream_user_agent`)
+  is a `400` and nothing is applied; booleans are normalized, and only `dashboard_password_hash` plus the two
+  internal bookkeeping keys stay on the raw path. Imported providers obey the `/providers` rules too
+  (`apiKey` printable ASCII ≤ 4096 chars, `baseUrl` http(s) without userinfo), and imported numeric fields
+  must be non-negative integers — a fractional or present-but-unparsable value is a `400` (absent/`null` is
+  still allowed). The admin-internal bookkeeping keys an export writes (`models_synced_at`,
+  `models_sync_provider_id`) are accepted so a snapshot always re-imports. A successful import also invalidates the stats TTL cache and the SSE heartbeat memo, resets
+  the round-robin rotation cursor and drops the transfer rate-limit buckets, so no derived process state keeps
+  pointing at the replaced configuration. Every other dashboard
   session is revoked (the caller's own session stays valid). Audited as `settings.import`.
 - Audit every mutating admin action with `repo.audit(actor, action, target, detail)`: the actor is
   `session:<id>` on session-protected routes, the created session's id on `POST /admin/api/login` (a public
@@ -508,7 +595,11 @@ still holding the legacy `30` default is migrated once at boot, see §2 "Legacy 
   request-less call; the client IP is recorded in the detail. Audit rows are pruned by `audit_retention_days`,
   not by `log_retention_days`.
 - `touchSession` throttling: `sessions.last_seen_at` is refreshed at most once per session per 30s, so the
-  dashboard's polling cannot turn every authenticated GET into a SQLite writer.
+  dashboard's polling cannot turn every authenticated GET into a SQLite writer. The throttle timestamp is
+  recorded only **after** a successful write and the write itself is non-fatal (a failure is logged), so a
+  database hiccup can neither suppress the next 30 s of touches nor turn an authenticated request into a `500`.
+- Expired transfer rate-limit buckets (settings export/import password attempts) are pruned when a failure is
+  recorded, so entries for sessions deleted by logout/rotate/import do not accumulate.
 
 ### Scheduler (`src/admin/scheduler.ts`)
 `startScheduler(ctx)` returns a stop function. It:
@@ -517,7 +608,13 @@ still holding the legacy `30` default is migrated once at boot, see §2 "Legacy 
   enabled provider exists (all enabled providers, see §3 Models);
 - probes providers whose cooldown is active and clears the cooldown when the probe succeeds; at most 3 probes
   run per tick and an in-memory cursor (reset on process restart) rotates through the cooling-down set, so providers beyond the first
-  three are not starved. Probes go through the same SSRF guard as the admin test/sync routes;
+  three are not starved. The candidate filter is `enabled && cooldown_until !== null && cooldown_until <= now`
+  — deliberately **not** the `status` column, because a network/timeout/`408`/`409`/`425`/`3xx` failure stores
+  `status='error'` together with a live cooldown and must still be recoverable. A **failed** recovery probe
+  applies `max(5 min, provider_cooldown_ms)` as its next cooldown (monotonic, so the deadline cannot be
+  shortened), which stops a permanently dead provider from being network-probed every 30 s forever.
+  Probes go through the same SSRF guard as the admin test/sync routes, and the probe body is capped (§3
+  Providers);
 - purges expired sessions every 10 minutes;
 - never throws out of the interval callback (log warnings instead);
 - does not start timers that keep the process alive (`unref()`).
@@ -528,6 +625,10 @@ function wired into graceful shutdown). The sweeper deletes request logs older t
 audit rows older than `audit_retention_days`, then re-arms itself for the next **local midnight** (00:00),
 recomputing the delay each run so a DST change cannot drift the schedule; the timer is `unref()`ed. A failed
 sweep is logged and never thrown. `msUntilNextLocalMidnight(now)` is the pure helper behind the schedule.
+After a successful sweep the sweeper also runs `PRAGMA wal_checkpoint(TRUNCATE)` outside any transaction
+(`checkpointWal`, guarded like the rest of the sweeper) so the `-wal` file does not grow forever between
+restarts; the outcome (`truncated`/`busy`/`skipped`/`failed`) and the frame counts are recorded in the
+`retention sweep complete` log line. The sweep line keeps reporting `{ removed, walCheckpoint, walFrames }`.
 
 ## 4. Dashboard (`web/**`)
 
@@ -600,13 +701,33 @@ server-side session gate first.
 - A modal is dismissed by a target-guarded click on the covering layer, Escape (unless `busy`) or the close
   button; a modal showing a one-time secret (a freshly created/rotated gateway key) is opened `busy`, so the
   only way out is the explicit "I copied it" action.
-- Data tables are keyboard-operable (Logs rows are `role="button"` with Enter/Space), charts and KPI dots
+- Data tables are keyboard-operable: a Logs row is clickable for pointer users and the row's details button is
+  the single keyboard/AT entry point (no `role="button"`/`tabIndex` on the `<tr>`, so a row never nests
+  interactive controls), charts and KPI dots
   expose non-hover semantics, the shell offers a "Skip to content" link, and the Logs search field carries
   `maxLength=200`, mirroring the server limit.
+- A route-level `ErrorBoundary` wraps the shell outlet (keyed by location, so navigating clears the error) and
+  the app-level boundary stays as the last resort: a page crash no longer blanks the sidebar/topbar.
+- Logs supports a URL-persisted absolute/relative time toggle (`?time=absolute`), client-side sorting of the
+  fetched page (`aria-sort` on the headers) and drill-down links: model/provider/key cells and the Overview
+  top-model/recent-error rows navigate to the matching filtered Logs query.
+- Settings blocks saving only on invalid **dirty** keys (an out-of-range stored value is reported as
+  informational and gets a per-field "reset to default" action), and the backup/restore card shows the
+  snapshot's exported-at timestamp and provider/model/key counts next to the current counts and requires a
+  typed confirmation before replacing the live configuration.
 - A resource payload is never rendered under a different key: switching the Overview window or a Logs filter
   shows the loading/empty state while the new payload is in flight (`useResource().stale`).
 - Settings exposes every server-side numeric setting, including `upstream_response_max_bytes`
   (`0` = unlimited, otherwise `1024`…`1073741824`).
+
+### Response security headers
+`buildServer` installs one `onSend` hook (dashboard shell, static assets and `/admin/api/*` responses):
+`x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: same-origin` and a
+`content-security-policy` of `default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self';
+object-src 'none'` with `script-src 'self'` plus the sha256 hash of the shell's inline theme bootstrap,
+`style-src 'self' 'unsafe-inline'`, `img-src 'self' data:` and `font-src 'self'`. `/admin/api/*` responses also
+carry `cache-control: no-store`; the SSE `/admin/api/events` route writes its own headers through `raw.writeHead`
+and is unaffected.
 
 ## 5. Verification requirements
 - `pnpm typecheck` clean (server, dashboard, `tests/**` + `scripts/**` via `tsconfig.test.json`),
@@ -617,10 +738,15 @@ server-side session gate first.
 - `pnpm test` (vitest unit suite) green.
 - `pnpm test:e2e` boots the real server (`src/index.ts`) plus two deterministic mock upstreams on
   `E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT` (defaults 20197/20196/20195). It fails fast when a fixed
+  `E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT`/`E2E_ALT_PORT` overrides are validated (`portFromEnv`), so a
+  non-numeric value fails with `E2E_PORT must be a port number, got "…"` instead of booting a server on
+  `NaN`. It fails fast when a fixed
   port is occupied or a child exits before `/health`, and covers: all three surfaces (stream + non-stream),
   tool calling, vision, reasoning, `include_usage` both directions, `x_opencode` stripping (including an
   injected SSE frame), byte-for-byte fidelity, client abort, round-robin (counters reset), 429/503/dead
-  failover, non-retryable 400 single-attempt, timeout 504, retry-after, single-log-row assertions with a
+  failover, non-retryable 400 single-attempt, timeout 504, retry-after, a `3xx → 502 upstream_redirect`
+  refusal (single attempt, provider cooled down, the provider key is never replayed), the per-session revoke
+  route (`404 session_not_found`, `400 cannot_revoke_current`, success), single-log-row assertions with a
   settle window, revoked/disabled keys, cookie attributes, brute-force 429, admin endpoints and the built
   dashboard shell. Every HTTP call goes through a helper that applies `E2E_REQUEST_TIMEOUT_MS`
   (default `30000`) so a wedged server fails with the phase and URL instead of stalling until the CI
@@ -634,13 +760,31 @@ server-side session gate first.
   `pnpm check:docs --self-test`, `pnpm exec tsx scripts/check-env-example.ts --self-test` and
   `node scripts/check-commit-messages.mjs --self-test`
   prove the gates still reject deliberately broken fixtures, and **negative results are a failure**: if a
-  checker stops reporting a real problem, the self-test fails rather than passing.
+  checker stops reporting a real problem, the self-test fails rather than passing. `--self-test-invert <case>`
+  flips one case's expectation and must therefore exit non-zero with `[inverted expectation]`; an unknown case
+  name fails and prints the valid names instead of silently passing. `check-docs` reads the documented
+  `TRUST_PROXY` default from the exported `TRUST_PROXY_DEFAULT` in `src/config.ts` instead of guessing it from
+  the source text.
   `node scripts/check-commit-messages.mjs <base> <head> [<pr-title>]` lints Conventional Commits, supports
-  `--single <sha>` for a one-commit range and fails on an explicitly supplied but empty range;
+  `--single <sha>` for a one-commit range and fails on an explicitly supplied but empty range; the ignore-list
+  for tooling-generated subjects (`fixup!`, `squash!`, `amend!`, `Revert "…"`, `Initial commit`) applies to
+  **commit records only** — a PR title is user-authored and is always linted. A lone positional revision and a
+  `--single` call combined with positionals are errors, and the default `origin/main..HEAD` range prints an
+  explicit SKIP (exit 0) when the checkout has no `origin/main` ref.
   `pnpm exec tsx scripts/screenshots.ts --strict` runs the headless-Chrome UI check and fails instead of
   skipping when Chrome is missing (`CHROME_PATH` overrides the binary).
-- `pnpm verify` runs `typecheck`, `test`, `check:docs`, `self-test:docs`, `self-test:commits`, `build` and
-  `test:e2e` in order, stopping at the first failure (`--fast` skips `build` and `test:e2e`); it is the single
-  local gate that mirrors CI, including the checkers' negative self-tests. CI additionally runs a
-  `windows-latest` leg (`Windows checks`) with the frozen install, `typecheck`, `test`, `check:docs` and
-  `check:env-example`, because the pnpm-shim and line-ending failure class is invisible on Linux.
+- `pnpm verify` runs `typecheck`, `test`, `check:docs`, `check:env-example`, `self-test:docs`,
+  `self-test:commits`, `lint:commits`, `build`, `smoke` and `test:e2e` in order, stopping at the first failure
+  (`--fast` skips `build` and `test:e2e`; `smoke` stays in the fast gate and prints SKIP when `dist/` is absent
+  but fails when `dist/` exists and cannot boot). It is the single local gate that mirrors CI, including the
+  checkers' negative self-tests, and each stage has a budget mirroring CI's `timeout-minutes` with
+  `SIGINT`/`SIGTERM` forwarded to the running child. `pnpm smoke` (`scripts/smoke-dist.ts`) boots the compiled
+  `dist/src/index.js` on a free port against a throw-away `DATA_DIR` and asserts `GET /health` → `200` with
+  `"status":"ok"`, `/dashboard` → `302` → `/login` and a clean `SIGTERM` shutdown.
+- CI runs the same gate instead of repeating the stage list: the required `Lint & test` job (Node 22.13, the
+  documented floor) and an informational `Node 24 checks` job both run `pnpm verify --fast`, the `Build & e2e`
+  job runs the full `pnpm verify`, and a `windows-latest` leg (`Windows checks`) runs the fast gate through
+  `scripts/verify.ts` (the cmd.exe spawn path) plus `pnpm build`, because the pnpm-shim and line-ending failure
+  class is invisible on Linux. The e2e output is uploaded as a `verify.log` artifact on every run.
+- `pnpm test:live` applies `LIVE_REQUEST_TIMEOUT_MS` (default `60000`) to every request, so a wedged real
+  provider cannot hang the smoke check.

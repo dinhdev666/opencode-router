@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_LOG_FILTERS,
   LOG_RANGE_MS,
+  LOGS_ROUTE,
   logFiltersToQuery,
+  logsHref,
   parseLogFilters,
   serializeLogFilters,
   type LogFilters,
@@ -39,11 +41,28 @@ describe('C-20 Logs filter serialisation', () => {
     page: 4,
     pageSize: 50,
     liveTail: true,
+    timeMode: 'absolute',
   };
 
   it('C-20: filter → query-string → filter is an exact round-trip', () => {
     const queryString = serializeLogFilters(full).toString();
     expect(parseLogFilters(new URLSearchParams(queryString))).toEqual(full);
+  });
+
+  it('C-20: the absolute-time toggle round-trips and a bogus value falls back to relative', () => {
+    const absolute = serializeLogFilters({ ...DEFAULT_LOG_FILTERS, timeMode: 'absolute' }).toString();
+    expect(absolute).toBe('time=absolute');
+    expect(parseLogFilters(new URLSearchParams(absolute)).timeMode).toBe('absolute');
+    expect(parseLogFilters(new URLSearchParams('time=sideways')).timeMode).toBe('relative');
+    expect(serializeLogFilters(DEFAULT_LOG_FILTERS).has('time')).toBe(false);
+  });
+
+  it('C-20: drill-down links point at the /dashboard/logs route and omit defaults', () => {
+    expect(logsHref(DEFAULT_LOG_FILTERS)).toBe(LOGS_ROUTE);
+    expect(logsHref({ ...DEFAULT_LOG_FILTERS, model: 'flint 40b', ok: 'error' })).toBe(
+      `${LOGS_ROUTE}?ok=error&model=flint+40b`,
+    );
+    expect(logsHref({ ...DEFAULT_LOG_FILTERS, keyId: 'k-1', page: 3 })).toBe(`${LOGS_ROUTE}?key=k-1&page=3`);
   });
 
   it('C-20: defaults serialise to an empty query string', () => {

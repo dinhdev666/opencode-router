@@ -4,7 +4,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { e2eFetch, setE2ePhase } from './e2e-http.js';
+import { e2eFetch, optionalPortFromEnv, portFromEnv, setE2ePhase } from './e2e-http.js';
 
 /**
  * Full end-to-end acceptance test for OpenCode Router.
@@ -20,9 +20,11 @@ import { e2eFetch, setE2ePhase } from './e2e-http.js';
  * For a real-provider smoke test use `pnpm test:live`.
  */
 
-const PORT = Number(process.env.E2E_PORT ?? 20197);
-const MOCK_A_PORT = Number(process.env.E2E_MOCK_A_PORT ?? 20196);
-const MOCK_B_PORT = Number(process.env.E2E_MOCK_B_PORT ?? 20195);
+// T17: validated overrides — a typo now fails with `E2E_PORT must be a port number,
+// got "…"` instead of booting a server on `PORT=NaN`.
+const PORT = portFromEnv('E2E_PORT', 20197);
+const MOCK_A_PORT = portFromEnv('E2E_MOCK_A_PORT', 20196);
+const MOCK_B_PORT = portFromEnv('E2E_MOCK_B_PORT', 20195);
 const BASE = `http://127.0.0.1:${PORT}`;
 const MOCK_A = `http://127.0.0.1:${MOCK_A_PORT}/v1`;
 const MOCK_B = `http://127.0.0.1:${MOCK_B_PORT}/v1`;
@@ -369,7 +371,7 @@ async function mockStats(port: number): Promise<{ served: number; total: number 
 async function withAltServer(env: Record<string, string>, fn: (base: string) => Promise<void>): Promise<void> {
   const altDataDir = mkdtempSync(join(tmpdir(), 'okr-e2e-alt-'));
   // The port is picked per run: a fixed one can collide with a stray dev server.
-  const port = Number(process.env.E2E_ALT_PORT ?? (await freePort()));
+  const port = optionalPortFromEnv('E2E_ALT_PORT') ?? (await freePort());
   const base = `http://127.0.0.1:${port}`;
   const child = startServer(altDataDir, {
     port,
@@ -1933,6 +1935,52 @@ async function main(): Promise<void> {
       }
     });
 
+    await check('T7: an upstream 3xx → 502 upstream_redirect, single attempt, cooled down, key never replayed', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      await mockControl(MOCK_B_PORT, { reset: true });
+      // `alwaysStatus` makes the mock answer every request with a bare 3xx (no Location).
+      await mockControl(MOCK_A_PORT, { alwaysStatus: 302 });
+      await adminJson('/settings', { method: 'PATCH', body: { rotation_strategy: 'priority' } });
+      await adminJson('/providers', { body: { id: 'rd-302', name: 'Redirect 302', baseUrl: MOCK_A, apiKey: MOCK_KEY, priority: 1 } });
+      await adminJson('/providers', { body: { id: 'rd-healthy', name: 'Redirect Healthy', baseUrl: MOCK_B, apiKey: MOCK_KEY, priority: 2 } });
+      try {
+        let detail = '';
+        await withOnlyProviders(['rd-302', 'rd-healthy'], async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'redirect me' }], max_tokens: 8 },
+          });
+          const body = (await response.json()) as { error?: { code?: string; message?: string } };
+          assert(response.status === 502, `expected 502, got ${response.status}: ${JSON.stringify(body).slice(0, 200)}`);
+          assert(body.error?.code === 'upstream_redirect', `unexpected code ${body.error?.code}`);
+          const attempts = Number(response.headers.get('x-opencode-router-attempts'));
+          assert(attempts === 1, `a redirect must be fatal for this request, got ${attempts} attempt(s)`);
+          // The provider key must never be replayed to the redirect target or a second provider.
+          const redirectTraffic = await mockStats(MOCK_A_PORT);
+          const healthyTraffic = await mockStats(MOCK_B_PORT);
+          assert(redirectTraffic.total === 1, `expected exactly 1 upstream call, got ${redirectTraffic.total}`);
+          assert(
+            healthyTraffic.total === 0 && healthyTraffic.served === 0,
+            `the redirect burned another provider (${JSON.stringify(healthyTraffic)})`,
+          );
+          // FIX-08: a redirect is a provider misconfiguration, so the provider is cooled down.
+          const providers = await adminJson<{ providers: Array<{ id: string; cooldownUntil: number | null }> }>('/providers');
+          const cooled = providers.providers.find((provider) => provider.id === 'rd-302');
+          assert(cooled !== undefined, 'rd-302 missing from /providers');
+          assert(
+            typeof cooled.cooldownUntil === 'number' && cooled.cooldownUntil > Date.now(),
+            `rd-302 was not cooled down after the redirect (cooldownUntil=${String(cooled.cooldownUntil)})`,
+          );
+          detail = '502 upstream_redirect, attempts=1, mockB untouched, rd-302 cooled down';
+        });
+        return detail;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+        await adminJson('/settings', { method: 'PATCH', body: { rotation_strategy: 'round-robin' } });
+        await adminJson('/providers/rd-302', { method: 'DELETE' });
+        await adminJson('/providers/rd-healthy', { method: 'DELETE' });
+      }
+    });
+
     await check('503 failover: retryable upstream error moves to the next provider', async () => {
       await mockControl(MOCK_A_PORT, { reset: true });
       await mockControl(MOCK_B_PORT, { reset: true });
@@ -2683,6 +2731,45 @@ async function main(): Promise<void> {
       return `revoked=${revoke.revoked}, stale cookie 401, current session intact`;
     });
 
+    await check('T9: per-session revoke by id → 404 unknown, 400 current, ok + audit otherwise', async () => {
+      // The stored cookie value is `okr_session=<sid>.<expiresAt>.<sig>`; the route takes the
+      // raw session id, so the cookie name must be dropped before splitting on '.'.
+      const sidFromCookie = (value: string): string => value.slice(value.indexOf('=') + 1).split('.')[0]!;
+      // Two extra sessions: one is revoked by id, the other proves the route is targeted.
+      const first = await admin('/login', { body: { password: '123456' }, auth: false });
+      const second = await admin('/login', { body: { password: '123456' }, auth: false });
+      assert(first.ok && second.ok, `extra logins failed (${first.status}/${second.status})`);
+      const firstCookie = extractCookie(first.headers.get('set-cookie'));
+      const secondCookie = extractCookie(second.headers.get('set-cookie'));
+      const secondSid = sidFromCookie(secondCookie);
+
+      const missing = await admin('/settings/sessions/does-not-exist', { method: 'DELETE' });
+      const missingBody = (await missing.json()) as { error?: { code?: string } };
+      assert(missing.status === 404, `unknown session expected 404, got ${missing.status}`);
+      assert(missingBody.error?.code === 'session_not_found', `unexpected code ${missingBody.error?.code}`);
+
+      const currentSid = sidFromCookie(cookie);
+      const currentAttempt = await admin(`/settings/sessions/${currentSid}`, { method: 'DELETE' });
+      const currentBody = (await currentAttempt.json()) as { error?: { code?: string } };
+      assert(currentAttempt.status === 400, `revoking the current session expected 400, got ${currentAttempt.status}`);
+      assert(currentBody.error?.code === 'cannot_revoke_current', `unexpected code ${currentBody.error?.code}`);
+
+      const revoke = await adminJson<{ ok: boolean; revoked: number }>(`/settings/sessions/${secondSid}`, { method: 'DELETE' });
+      assert(revoke.ok === true && revoke.revoked === 1, `per-session revoke returned ${JSON.stringify(revoke)}`);
+      const stale = await e2eFetch(`${BASE}/admin/api/bootstrap`, { headers: { cookie: secondCookie } });
+      assert(stale.status === 401, `the revoked session still works (${stale.status})`);
+      const untouched = await e2eFetch(`${BASE}/admin/api/bootstrap`, { headers: { cookie: firstCookie } });
+      assert(untouched.ok, `the other session was revoked too (${untouched.status})`);
+      const stillCurrent = await admin('/bootstrap');
+      assert(stillCurrent.ok, `the current session was revoked (${stillCurrent.status})`);
+      const audit = await adminJson<{ items: Array<{ action: string }> }>('/audit?limit=50');
+      assert(
+        audit.items.some((item) => item.action === 'settings.session.revoke'),
+        'the per-session revoke wrote no audit row',
+      );
+      return '404 session_not_found, 400 cannot_revoke_current, revoked=1, audit row';
+    });
+
     /* ------------------------------------------------- D-16 admin/API coverage */
 
     await check('B-20: /admin/api/diagnostics requires a session and reports the documented shape', async () => {
@@ -2870,7 +2957,7 @@ async function main(): Promise<void> {
         body: { id: legacyId, name: 'Legacy Loopback', baseUrl: `http://127.0.0.1:${MOCK_A_PORT}/v1`, apiKey: MOCK_KEY, enabled: true, priority: 0 },
       });
       try {
-        const altPort = Number(process.env.E2E_ALT_PORT ?? (await freePort()));
+        const altPort = optionalPortFromEnv('E2E_ALT_PORT') ?? (await freePort());
         const alt = startServer(dataDir, { port: altPort, env: { PROVIDER_ALLOW_PRIVATE_HOSTS: 'false' } });
         collect(alt);
         try {

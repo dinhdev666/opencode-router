@@ -5,6 +5,7 @@ import { uuid } from '../util/crypto.js';
 import { ApiError } from '../util/errors.js';
 import { authenticate } from './auth.js';
 import { sendApiError, surfaceForUrl } from './errors.js';
+import { authFailureThrottle } from './ip-throttle.js';
 import { emitRequestStart, recordRequestLog } from './logging.js';
 
 /** Per-request state produced by the pre-body authentication hook. */
@@ -80,6 +81,26 @@ function rejectUnauthenticated(
         });
   const surface = surfaceForUrl(request.url);
   const userAgent = request.headers['user-agent'];
+
+  // G4: a per-IP token bucket bounds the write/event amplification of an unauthenticated
+  // flood. Over budget the request answers 429 + Retry-After without a `request_logs`
+  // row and without the paired request events, so the flood cannot grow the log or fan
+  // out to every dashboard SSE client.
+  const verdict = authFailureThrottle.consume(request.ip);
+  if (!verdict.allowed) {
+    reply.header('retry-after', String(verdict.retryAfterSeconds));
+    sendApiError(
+      reply,
+      surface,
+      new ApiError(
+        'rate_limit_error',
+        'Too many unauthenticated requests from this address. Try again shortly.',
+        { status: 429, code: 'too_many_requests' },
+      ),
+      state.requestId,
+    );
+    return;
+  }
 
   // The active-request counter is owned by the gateway onRequest/onResponse hooks
   // (A-03), so a rejection here is already accounted for.

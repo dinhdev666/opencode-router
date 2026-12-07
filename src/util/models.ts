@@ -21,6 +21,14 @@ export const DEFAULT_REASONING: ModelReasoning = { supported: false, efforts: []
 /** Canonical reasoning effort levels, ordered from cheapest to most expensive. */
 export const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
+/**
+ * A4: provider catalogs are untrusted input; an unbounded model id/name would be
+ * persisted and echoed by every admin/gateway response. 200 characters comfortably
+ * covers real ids (`provider/family-version`) while staying header/log friendly.
+ */
+export const MAX_MODEL_ID_CHARS = 200;
+export const MAX_MODEL_NAME_CHARS = 200;
+
 function toNumber(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string') {
@@ -44,6 +52,9 @@ export function normalizeProviderModel(raw: unknown): NormalizedModel | null {
   const entry = raw as Record<string, unknown>;
   const id = typeof entry.id === 'string' ? entry.id : typeof entry.model === 'string' ? entry.model : null;
   if (!id) return null;
+  // A4: drop an entry whose id is absurdly long instead of persisting it; truncating
+  // would silently alias two different provider models onto one catalog row.
+  if (id.length > MAX_MODEL_ID_CHARS) return null;
 
   const capsRaw = (entry.capabilities ?? {}) as Record<string, unknown>;
   const capabilities: ModelCapabilities = {
@@ -67,9 +78,10 @@ export function normalizeProviderModel(raw: unknown): NormalizedModel | null {
     defaultEffort,
   };
 
+  const rawName = typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : id;
   return {
     id,
-    name: typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : id,
+    name: rawName.length > MAX_MODEL_NAME_CHARS ? rawName.slice(0, MAX_MODEL_NAME_CHARS) : rawName,
     contextLength: toNumber(entry.context_length ?? entry.contextLength),
     maxOutputTokens: toNumber(entry.max_output_tokens ?? entry.maxOutputTokens),
     capabilities,
@@ -96,15 +108,29 @@ export function extractModels(payload: unknown): NormalizedModel[] {
 /**
  * Picks the closest supported effort for a model. Returns null when reasoning is
  * unsupported, otherwise the concrete level the upstream should receive.
+ *
+ * `defaultEffort` is the model's documented default (G16): an off-ladder request must
+ * never silently disable reasoning by landing on `supported[0]` (often `none`).
  */
-export function resolveEffort(requested: string | null, supported: string[]): string | null {
+export function resolveEffort(
+  requested: string | null,
+  supported: string[],
+  defaultEffort: string | null = null,
+): string | null {
   if (supported.length === 0) return null;
   if (requested && supported.includes(requested)) return requested;
   if (!requested) return supported.includes('medium') ? 'medium' : (supported[0] ?? null);
   // Map by ordinal distance so `xhigh` degrades to `high` rather than `none`.
   const order = EFFORT_LEVELS as readonly string[];
   const target = order.indexOf(requested);
-  if (target === -1) return supported[0] ?? null;
+  if (target === -1) {
+    // G16: the client asked for a level outside the canonical ladder. Prefer the
+    // model's declared default, then the middle of the ladder, then the highest level
+    // it advertises — asking for more reasoning must not turn reasoning off.
+    if (defaultEffort !== null && supported.includes(defaultEffort)) return defaultEffort;
+    if (supported.includes('medium')) return 'medium';
+    return highestSupportedEffort(supported);
+  }
   let best = supported[0]!;
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const candidate of supported) {
@@ -115,4 +141,19 @@ export function resolveEffort(requested: string | null, supported: string[]): st
     }
   }
   return best;
+}
+
+/** Highest advertised effort level; unknown labels rank below every canonical one. */
+function highestSupportedEffort(supported: string[]): string | null {
+  const order = EFFORT_LEVELS as readonly string[];
+  let best: string | null = null;
+  let bestIndex = -1;
+  for (const effort of supported) {
+    const index = order.indexOf(effort);
+    if (index >= bestIndex) {
+      best = effort;
+      bestIndex = index;
+    }
+  }
+  return best ?? supported[0] ?? null;
 }

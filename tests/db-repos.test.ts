@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AttemptRow, RequestLogRow } from '../src/types.js';
 import { Repo } from '../src/db/repos.js';
 import { createTestDb, type TestDb } from './helpers.js';
@@ -10,6 +10,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   db.cleanup();
 });
 
@@ -70,6 +71,21 @@ describe('repo: sessions', () => {
     expect(db.repo.deleteOtherSessions(null)).toBe(1);
     expect(db.repo.listSessions()).toHaveLength(0);
   });
+
+  it('A13: purges a session whose expiry equals now, matching resolveSession', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-03-01T00:00:00.000Z'));
+    const now = Date.now();
+
+    db.repo.createSession({ id: 'boundary', ttlMs: 0, clientIp: null, userAgent: null });
+    db.repo.createSession({ id: 'live', ttlMs: 1_000, clientIp: null, userAgent: null });
+    expect(db.repo.getSession('boundary')?.expiresAt).toBe(now);
+
+    // `expires_at < now` would keep the boundary row; `<=` removes it like resolveSession.
+    db.repo.purgeExpiredSessions();
+    expect(db.repo.getSession('boundary')).toBeNull();
+    expect(db.repo.getSession('live')).not.toBeNull();
+  });
 });
 
 describe('repo: stats', () => {
@@ -96,6 +112,50 @@ describe('repo: stats', () => {
   });
 });
 
+describe('repo: recentCounts (A10)', () => {
+  /** Counts executions of any statement touching `request_logs` on a fresh fixture. */
+  function trackRequestLogStatements(target: TestDb): { repo: Repo; executions: () => number } {
+    let executions = 0;
+    const original = target.handle.db.prepare.bind(target.handle.db);
+    (target.handle.db as unknown as { prepare: (sql: string) => unknown }).prepare = (sql: string) => {
+      const statement = original(sql) as {
+        get: (...args: unknown[]) => unknown;
+        all: (...args: unknown[]) => unknown;
+        run: (...args: unknown[]) => unknown;
+      };
+      const touchesLogs = /FROM request_logs/i.test(sql);
+      return new Proxy(statement, {
+        get(inner, property) {
+          const value = Reflect.get(inner, property) as unknown;
+          if (typeof value !== 'function') return value;
+          return (...args: unknown[]) => {
+            if (touchesLogs) executions += 1;
+            return (value as (...rest: unknown[]) => unknown).apply(inner, args);
+          };
+        },
+      });
+    };
+    return { repo: new Repo(target.handle.db), executions: () => executions };
+  }
+
+  it('answers requests and errors for the trailing window in one statement', () => {
+    const spyDb = createTestDb('okr-recent-');
+    try {
+      const spy = trackRequestLogStatements(spyDb);
+      const now = Date.now();
+      spyDb.repo.insertLog(makeLog({ id: 'ok', ts: now - 1_000, ok: true, status: 200 }));
+      spyDb.repo.insertLog(makeLog({ id: 'err', ts: now - 2_000, ok: false, status: 500 }));
+      spyDb.repo.insertLog(makeLog({ id: 'old', ts: now - 120_000, ok: false, status: 500 }));
+
+      const before = spy.executions();
+      expect(spy.repo.recentCounts(60_000)).toEqual({ requests: 2, errors: 1 });
+      expect(spy.executions() - before).toBe(1);
+    } finally {
+      spyDb.cleanup();
+    }
+  });
+});
+
 describe('repo: audit retention', () => {
   it('deleteAuditBefore prunes by timestamp', () => {
     db.repo.audit('dashboard', 'a', null, null);
@@ -103,6 +163,32 @@ describe('repo: audit retention', () => {
     expect(db.repo.deleteAuditBefore(Date.now() - 60_000)).toBe(0);
     expect(db.repo.deleteAuditBefore(Date.now() + 1_000)).toBe(2);
     expect(db.repo.listAudit()).toHaveLength(0);
+  });
+
+  it('A18: listAuditByActionPrefix filters in SQL, newest first, bounded by limit', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-03-01T00:00:00.000Z'));
+    const record = (action: string): void => {
+      vi.setSystemTime(Date.now() + 1_000);
+      db.repo.audit('dashboard', action, null, null);
+    };
+    record('provider.create');
+    record('model.sync');
+    record('provider.update');
+    record('provider.delete');
+
+    expect(db.repo.listAuditByActionPrefix('provider', 2).map((row) => row.action)).toEqual([
+      'provider.delete',
+      'provider.update',
+    ]);
+    expect(db.repo.listAuditByActionPrefix('provider', 100).map((row) => row.action)).toEqual([
+      'provider.delete',
+      'provider.update',
+      'provider.create',
+    ]);
+    expect(db.repo.listAuditByActionPrefix('nothing', 100)).toEqual([]);
+    // The prefix stays a literal, not a LIKE pattern.
+    expect(db.repo.listAuditByActionPrefix('pro%', 100)).toEqual([]);
   });
 });
 
@@ -201,6 +287,38 @@ describe('repo: transactions', () => {
     });
     expect(result).toBe('done');
     expect(db.repo.listModels().map((model) => model.id).sort()).toEqual(['inner', 'outer']);
+  });
+
+  it('A20: rejects an async body with a clear error and writes nothing', () => {
+    expect(() =>
+      db.repo.transaction(async () => {
+        db.repo.upsertModel({ id: 'async-model' });
+        return 'never committed';
+      }),
+    ).toThrow(/synchronous/);
+    expect(db.repo.listModels()).toHaveLength(0);
+  });
+
+  it('A20: rejects an async body nested inside a synchronous transaction', () => {
+    expect(() =>
+      db.repo.transaction(() => {
+        db.repo.upsertModel({ id: 'outer-only' });
+        db.repo.transaction(async () => 'nested');
+      }),
+    ).toThrow(/synchronous/);
+    // The outer transaction rolled back rather than leaving a half-open transaction.
+    expect(db.repo.listModels()).toHaveLength(0);
+    expect(() => db.repo.transaction(() => db.repo.listModels())).not.toThrow();
+  });
+
+  it('A20: rolls back a synchronous body that returns a thenable', () => {
+    expect(() =>
+      db.repo.transaction(() => {
+        db.repo.upsertModel({ id: 'thenable-model' });
+        return Promise.resolve('deferred');
+      }),
+    ).toThrow(/synchronous/);
+    expect(db.repo.listModels()).toHaveLength(0);
   });
 });
 
@@ -340,18 +458,66 @@ describe('repo: schema indexes (OPT-02)', () => {
     );
     for (const index of [
       'idx_sessions_expires',
+      'idx_sessions_last_seen',
       'idx_models_enabled',
       'idx_models_provider',
       'idx_api_keys_active',
       'idx_providers_enabled',
       'idx_request_logs_ts_ok',
+      'idx_request_logs_ts_provider',
     ]) {
       expect(names.has(index), index).toBe(true);
     }
   });
+
+  it('A8: uses idx_sessions_last_seen for the session ordering', () => {
+    const plan = (db.handle.db.prepare('EXPLAIN QUERY PLAN SELECT * FROM sessions ORDER BY last_seen_at DESC LIMIT 50').all() as Array<{ detail: string }>)
+      .map((row) => row.detail)
+      .join(' | ');
+    expect(plan).toContain('idx_sessions_last_seen');
+    expect(plan).not.toContain('TEMP B-TREE');
+  });
+
+  it('A8: uses idx_request_logs_ts_provider as a covering window index', () => {
+    const plan = (sql: string): string =>
+      (db.handle.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>)
+        .map((row) => row.detail)
+        .join(' | ');
+
+    // With the grouping index present SQLite prefers `idx_request_logs_provider` for
+    // the GROUP BY, so force the new index to prove it serves the trailing window with
+    // a covering range seek (`ts>?`) and no table access.
+    const forced = plan(
+      `SELECT provider_id, COUNT(*) FROM request_logs
+       INDEXED BY idx_request_logs_ts_provider
+       WHERE ts >= 0 AND provider_id IS NOT NULL GROUP BY provider_id`,
+    );
+    expect(forced).toContain('COVERING INDEX idx_request_logs_ts_provider');
+
+    // The production shape stays index-served: no full table scan of request_logs.
+    const production = plan(
+      `SELECT COALESCE(provider_id, '') AS provider_id, COUNT(*) AS requests
+       FROM request_logs WHERE ts >= 0 AND provider_id IS NOT NULL
+       GROUP BY provider_id ORDER BY requests DESC LIMIT 12`,
+    );
+    expect(production).toContain('SEARCH request_logs USING');
+  });
 });
 
 describe('repo: hot-path existence helpers (OPT-04)', () => {
+  it('A7: resolves the active-key check with an EXISTS index lookup, not a COUNT scan', () => {
+    const plan = (
+      db.handle.db.prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT EXISTS(SELECT 1 FROM api_keys WHERE enabled = 1 AND revoked_at IS NULL)`,
+      ).all() as Array<{ detail: string }>
+    )
+      .map((row) => row.detail)
+      .join(' | ');
+    expect(plan).toContain('idx_api_keys_active');
+    expect(plan).not.toContain('SCAN api_keys');
+  });
+
   it('keeps hasEnabledModel/countActiveApiKeys consistent with the row lists', () => {
     expect(db.repo.hasEnabledModel()).toBe(false);
     expect(db.repo.countActiveApiKeys()).toBe(0);
@@ -368,6 +534,27 @@ describe('repo: hot-path existence helpers (OPT-04)', () => {
 
     db.repo.updateModel('m1', { enabled: false });
     expect(db.repo.hasEnabledModel()).toBe(false);
+  });
+});
+
+describe('repo: count-only helpers (A9)', () => {
+  it('countModels/countApiKeys count every row, unlike the enabled/active counters', () => {
+    expect(db.repo.countModels()).toBe(0);
+    expect(db.repo.countApiKeys()).toBe(0);
+
+    db.repo.upsertModel({ id: 'a' });
+    db.repo.upsertModel({ id: 'b' });
+    db.repo.updateModel('b', { enabled: false });
+    const { row: key } = db.repo.createApiKey('laptop');
+    db.repo.createApiKey('phone');
+    db.repo.updateApiKey(key.id, { enabled: false, revoked: true });
+
+    expect(db.repo.countModels()).toBe(2);
+    expect(db.repo.countModels()).toBe(db.repo.listModels().length);
+    expect(db.repo.countEnabledModels()).toBe(1);
+    expect(db.repo.countApiKeys()).toBe(2);
+    expect(db.repo.countApiKeys()).toBe(db.repo.listApiKeys().length);
+    expect(db.repo.countActiveApiKeys()).toBe(1);
   });
 });
 

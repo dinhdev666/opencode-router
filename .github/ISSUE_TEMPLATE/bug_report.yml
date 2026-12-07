@@ -1,0 +1,85 @@
+name: Bug report
+description: Something in the gateway, the dashboard or the tooling does not behave as documented.
+title: 'bug: '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please redact every secret
+        (provider keys, gateway keys, session cookies, `ROUTER_SECRET`, `DATA_DIR` paths
+        that leak personal data). Vulnerabilities must **not** be reported here — see
+        [SECURITY.md](../blob/main/SECURITY.md).
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      description: The documented behaviour. Link the relevant section of docs/SPEC.md or docs/API.md when you can.
+      placeholder: '`POST /v1/messages` should return 200 and pass the body through byte-for-byte.'
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: The actual response, error code or dashboard behaviour.
+      placeholder: '500 with code `api_error` and the upstream body re-serialized.'
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Minimal steps, request payloads and configuration needed to reproduce. Say which surface you used (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) and whether streaming was on.
+      placeholder: |
+        1. pnpm install && pnpm build && pnpm start
+        2. Providers → add provider <base URL>
+        3. API Keys → create key
+        4. curl -sS -X POST .../v1/chat/completions -H 'authorization: Bearer okr-...' -d '{...}'
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log rows
+      description: Paste the dashboard **Logs** rows (request id, provider, status, error code) — with keys redacted.
+      render: text
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Output of `git rev-parse --short HEAD` (or the release tag).
+      placeholder: 'e4baab5'
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js version
+      description: Output of `node --version` (the project floor is 22.13).
+      placeholder: 'v22.13.0'
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Area
+      options:
+        - Gateway (`/v1/*`)
+        - Admin API / dashboard
+        - Database or retention
+        - Scripts / CI / tooling
+        - Documentation
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed every real secret from this report.
+          required: true

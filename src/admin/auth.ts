@@ -53,6 +53,17 @@ export function touchSessionThrottled(ctx: AppContext, sessionId: string): void 
   const now = Date.now();
   const previous = sessionTouchTimes.get(sessionId);
   if (previous !== undefined && now - previous < SESSION_TOUCH_INTERVAL_MS) return;
+  // A14: record the throttle only after a successful write. Recording it first meant a
+  // throwing write (SQLITE_BUSY during a long import) suppressed the next 30 s of
+  // touches, and because the guard does not catch, it also turned a successful
+  // authentication into a 500. `last_seen_at` is observability, so a failure is logged
+  // and the request continues.
+  try {
+    ctx.repo.touchSession(sessionId);
+  } catch (error) {
+    ctx.logger?.warn?.({ err: error, sessionId }, 'failed to refresh the session last_seen_at');
+    return;
+  }
   // Bound the map: sessions churn, and a stale entry only costs one extra write.
   if (sessionTouchTimes.size > 512) {
     for (const [id, at] of sessionTouchTimes) {
@@ -60,7 +71,6 @@ export function touchSessionThrottled(ctx: AppContext, sessionId: string): void 
     }
   }
   sessionTouchTimes.set(sessionId, now);
-  ctx.repo.touchSession(sessionId);
 }
 
 /** Test helper: forget the throttle so a fresh scenario writes immediately. */

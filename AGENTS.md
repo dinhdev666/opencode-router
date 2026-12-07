@@ -40,8 +40,8 @@ React 19 + Tailwind CSS 4. Default port **20125**.
 pnpm install               # install dependencies (Node 22+, pnpm 10+; see .nvmrc)
 pnpm dev                   # API with watch (port 20125, serves web/dist)
 pnpm dev:web               # dashboard dev server (proxies /admin and /v1)
-pnpm verify                # one local gate mirroring CI (typecheck → test → check:docs → self-tests → build → test:e2e)
-pnpm verify --fast         # same gate without build + test:e2e (pre-commit loop)
+pnpm verify                # one local gate mirroring CI (typecheck → test → check:docs → check:env-example → self-tests → lint:commits → build → smoke → test:e2e)
+pnpm verify --fast         # same gate without build + test:e2e (pre-commit loop; `smoke` prints SKIP without dist/)
 pnpm typecheck             # server + web + tests/scripts type checks (tsconfig.test.json)
 pnpm test                  # vitest unit suite
 pnpm check:docs            # doc-drift check: env vars, routes, settings vs docs/SPEC.md + docs/API.md + .env.example
@@ -50,8 +50,14 @@ pnpm test:e2e              # full acceptance: real server + deterministic mock u
 pnpm test:live             # smoke test against a real provider (skips on upstream 429)
 pnpm build                 # tsc -> dist/ and vite -> web/dist/
 pnpm start                 # run the compiled server (node dist/src/index.js)
+pnpm smoke                 # boot dist/src/index.js on a free port: /health, /dashboard → /login, clean SIGTERM
 pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check; fails (not SKIP) without Chrome
 ```
+
+`pnpm verify` runs each stage with a budget (mirroring CI's `timeout-minutes`) and forwards
+`SIGINT`/`SIGTERM` to the running child, so Ctrl-C cannot leave an e2e server on the fixed
+ports. The `lint:commits` stage prints an explicit SKIP (exit 0) when the checkout has no
+`origin/main` ref and fails on any real violation.
 
 Negative self-tests (they build throw-away fixtures and must reject every bad case; CI runs
 them in the `Lint & test` job):
@@ -62,7 +68,14 @@ pnpm self-test:commits                       # commit-linter fixtures
 pnpm exec tsx scripts/check-docs.ts --self-test
 pnpm exec tsx scripts/check-env-example.ts --self-test
 node scripts/check-commit-messages.mjs --self-test
+pnpm exec tsx scripts/check-docs.ts --self-test-invert "undocumented env var"          # must FAIL
+pnpm exec tsx scripts/check-env-example.ts --self-test-invert "documented default contradicts the code"
+node scripts/check-commit-messages.mjs --self-test-invert "bad type via --single"
 ```
+
+`--self-test-invert <case>` deliberately flips one case's expectation, so it must exit
+non-zero with `[inverted expectation]` in the output — that proves the self-test is able to
+fail. An unknown case name (a typo) fails and prints the valid names instead of passing.
 
 Commit linting locally:
 
@@ -92,6 +105,7 @@ Every knob read by a script (this list is complete; defaults in parentheses):
 | `scripts/live-check.ts` | `LIVE_KEY` (fallback `E2E_UPSTREAM_KEY`, default `sk-dummy-123`) | Real provider API key |
 | `scripts/live-check.ts` | `LIVE_MODEL` (`opencode/flint-40b-free`) | Chat/responses model under test |
 | `scripts/live-check.ts` | `LIVE_VISION_MODEL` (`opencode/hy4-flash-free`) | Vision model under test |
+| `scripts/live-check.ts` | `LIVE_REQUEST_TIMEOUT_MS` (60000) | Per-request deadline for the live check |
 | `scripts/screenshots.ts` | `CHROME_PATH` | Chrome/Chromium binary (default: the macOS Chrome path) |
 | `scripts/check-commit-messages.mjs` | `PR_TITLE` (unset) | PR title linted alongside the commits (set by CI from `github.event.pull_request.title`) |
 
@@ -115,7 +129,7 @@ Before opening a PR run `pnpm verify` (or at least
 | `src/gateway/` | `/v1/*` auth, rotation, pass-through proxy, `/v1/models` |
 | `src/admin/` | `/admin/api/*` (auth, providers, models, keys, logs, settings), scheduler |
 | `web/` | React 19 + Tailwind dashboard (Vite root, builds to `web/dist`) |
-| `scripts/` | e2e, live check, mock upstream, commit-message linter, doc-drift + `.env.example` checkers, `verify.ts` gate, screenshots |
+| `scripts/` | e2e, live check, mock upstream, commit-message linter, doc-drift + `.env.example` checkers, `verify.ts` gate, `smoke-dist.ts`, screenshots |
 | `tests/` | vitest unit tests (incl. `tooling.test.ts` for the repo scripts) |
 | `docs/` | `SPEC.md` (contract), `API.md` (gateway reference), screenshots |
 | `.github/workflows/` | CI |
@@ -145,14 +159,20 @@ Scopes are optional (examples: `gateway`, `admin`, `web`, `db`, `ci`, `docs`, `r
 `[a-z0-9][a-z0-9._/-]*`. The description must start with a lowercase letter (Unicode-aware: `Ä`, `修正` and
 emoji-leading descriptions are rejected), must not end with a period and the whole subject is ≤ 100 chars.
 Real merge commits are excluded via `git log --no-merges`; `fixup!`/`squash!`/`amend!` and the tooling's own
-`Revert "…"`/`Initial commit` subjects are skipped. The PR title is linted too because squash merges use it
-verbatim, and CI lints pushes to `main` as well as PRs. An explicitly supplied base/head range that contains
-zero commits fails instead of passing an empty check.
+`Revert "…"`/`Initial commit` subjects are skipped **for commit records only** — a PR title is user-authored
+and is written to `main` verbatim by the squash merge, so it is always linted against the convention. CI lints
+pushes to `main` as well as PRs. An explicitly supplied base/head range that contains zero commits fails
+instead of passing an empty check, and a lone positional revision is rejected instead of being silently
+dropped. Without an `origin/main` ref the no-argument range prints an explicit SKIP (exit 0); `--single`
+combined with positional revisions is an error.
 
 ## PR workflow
 
 `main` is protected: direct pushes are rejected. Create a branch, open a PR, wait for
 the required checks (`Commit messages`, `Lint & test`, `Build & e2e`), then squash-merge.
+`Lint & test` stays a single job (the documented floor, Node 22.13) because branch
+protection matches the job name exactly; the extra `Node 24 checks` job runs the same fast
+gate on Node 24 without becoming a required context.
 
 ## What to avoid
 

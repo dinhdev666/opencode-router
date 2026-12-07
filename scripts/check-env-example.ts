@@ -17,25 +17,25 @@
  * Usage:
  *   pnpm check:env-example
  *   tsx scripts/check-env-example.ts --self-test
+ *   tsx scripts/check-env-example.ts --self-test-invert <fixture name>   # must fail
  */
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DOC_FILES, collectConfigDefaults, collectDocumentedDefaults, collectEnvVarUsage } from './check-docs.js';
+import {
+  DOC_FILES,
+  // T16: the runtime-only allow-list and the documented-default floor live in
+  // `check-docs.ts` only, so `pnpm check:docs` and `pnpm check:env-example` (which
+  // `check:docs` embeds) can no longer disagree about them.
+  MIN_DOCUMENTED_DEFAULTS,
+  RUNTIME_ONLY_ENV_KEYS,
+  collectConfigDefaults,
+  collectDocumentedDefaults,
+  collectEnvVarUsage,
+} from './check-docs.js';
 
 const ROOT = resolve(process.cwd());
 export const ENV_EXAMPLE_FILE = '.env.example';
-/**
- * Runtime variables (set by the runner/shell, not by `loadConfig()`) that the template
- * may document without a `src/config.ts` counterpart.
- */
-export const RUNTIME_ONLY_ENV_KEYS = new Set(['NODE_ENV']);
-/**
- * `docs/SPEC.md` must document at least this many env defaults. A lower count means the
- * documented-default table was renamed or reflowed and the comparison silently disabled
- * itself — that is drift too, so it fails instead of passing an empty check.
- */
-export const MIN_DOCUMENTED_DEFAULTS = 4;
 
 export interface EnvExample {
   keys: Map<string, string>;
@@ -218,14 +218,39 @@ export function createEnvExampleFixtures(): EnvFixture[] {
   ];
 }
 
-/** Runs every fixture through the checker and returns the unexpected behaviours. */
-export function runSelfTest(): { failures: string[]; cases: number } {
+export interface EnvSelfTestOptions {
+  /** Replaces one fixture with a deliberately wrong one (unit-test seam). */
+  mutateFixture?: (fixture: EnvFixture) => EnvFixture;
+  /** Flips one case's expectation, proving the self-test itself can fail. */
+  invertCase?: string;
+}
+
+/**
+ * Runs every fixture through the checker and returns the unexpected behaviours.
+ *
+ * `invertCase`/`mutateFixture` are the seams the unit tests (and
+ * `--self-test-invert`) use to prove this self-test is able to fail: without them a
+ * checker that hard-coded `clean = true` would still report success.
+ */
+export function runSelfTest(options: EnvSelfTestOptions = {}): { failures: string[]; cases: number } {
   const failures: string[] = [];
   const fixtures = createEnvExampleFixtures();
+  // T5: an unknown case name used to invert nothing and still exit 0.
+  if (options.invertCase !== undefined && !fixtures.some((fixture) => fixture.name === options.invertCase)) {
+    return {
+      failures: [
+        `unknown --self-test-invert fixture "${options.invertCase}"; valid fixture(s): ${fixtures
+          .map((fixture) => fixture.name)
+          .join(', ')}`,
+      ],
+      cases: fixtures.length,
+    };
+  }
   for (const fixture of fixtures) {
+    const applied = options.mutateFixture ? options.mutateFixture(fixture) : fixture;
     const files: Record<string, string> = { [ENV_EXAMPLE_FILE]: FIXTURE_ENV_EXAMPLE };
     const defaults = new Map(FIXTURE_DEFAULTS);
-    fixture.mutate(files, defaults);
+    applied.mutate(files, defaults);
     let clean = false;
     try {
       const envExample = { keys: parseEnvExample(files[ENV_EXAMPLE_FILE]!), error: null as string | null };
@@ -237,16 +262,24 @@ export function runSelfTest(): { failures: string[]; cases: number } {
       clean = findings.length === 0;
     } catch (error) {
       clean = false;
-      if (fixture.expectClean) failures.push(`${fixture.name}: threw ${error instanceof Error ? error.message : String(error)}`);
+      if (applied.expectClean) failures.push(`${applied.name}: threw ${error instanceof Error ? error.message : String(error)}`);
     }
-    if (clean !== fixture.expectClean) failures.push(`${fixture.name}: expected ${fixture.expectClean ? 'no drift' : 'drift'}, got ${clean ? 'no drift' : 'drift'}`);
+    const inverted = options.invertCase === applied.name;
+    const expectedClean = inverted ? !applied.expectClean : applied.expectClean;
+    if (clean !== expectedClean) {
+      failures.push(
+        `${applied.name}: expected ${expectedClean ? 'no drift' : 'drift'}, got ${clean ? 'no drift' : 'drift'}${inverted ? ' [inverted expectation]' : ''}`,
+      );
+    }
   }
   return { failures, cases: fixtures.length };
 }
 
 function main(): void {
-  if (process.argv.includes('--self-test')) {
-    const { failures, cases } = runSelfTest();
+  if (process.argv.includes('--self-test') || process.argv.includes('--self-test-invert')) {
+    const invertIndex = process.argv.indexOf('--self-test-invert');
+    const invertCase = invertIndex >= 0 ? (process.argv[invertIndex + 1] ?? '') : undefined;
+    const { failures, cases } = runSelfTest({ invertCase });
     for (const failure of failures) console.error(`FAIL  ${failure}`);
     if (failures.length === 0) {
       console.log(`check-env-example self-test passed (${cases} fixture(s)).`);
@@ -259,14 +292,18 @@ function main(): void {
 
   const envExample = loadEnvExample(ROOT);
   const docText = DOC_FILES.map((file) => readFileSync(join(ROOT, file), 'utf8')).join('\n');
-  const { findings, compared } = checkEnvExampleParity(envExample, collectEnvVarUsage(ROOT).keys(), {
-    configDefault: (name) => collectConfigDefaults(ROOT).get(name),
+  // Hoisted (T24): a full recursive `src/**` scan per lookup plus a second scan only to
+  // print the count re-read the tree three times per run.
+  const usage = collectEnvVarUsage(ROOT);
+  const configDefaults = collectConfigDefaults(ROOT);
+  const { findings, compared } = checkEnvExampleParity(envExample, usage.keys(), {
+    configDefault: (name) => configDefaults.get(name),
     documentedDefaults: collectDocumentedDefaults(docText),
     requireDocumentedDefaults: MIN_DOCUMENTED_DEFAULTS,
   });
   console.log(`${ENV_EXAMPLE_FILE} ↔ config parity check\n`);
   console.log(
-    `Checked ${envExample.keys.size} template key(s), ${collectEnvVarUsage(ROOT).size} env var(s) and ${compared} documented default(s).\n`,
+    `Checked ${envExample.keys.size} template key(s), ${usage.size} env var(s) and ${compared} documented default(s).\n`,
   );
   if (findings.length === 0) {
     console.log('No drift found.');

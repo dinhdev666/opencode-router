@@ -203,12 +203,72 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
   }
 }
 
-export async function readJsonBody(response: Response): Promise<unknown> {
-  const text = await response.text();
-  if (text.trim().length === 0) return null;
+/**
+ * Reads a JSON body, optionally bounded by `maxBytes` (A4). A zero/absent cap keeps
+ * the historical unlimited `response.text()` behaviour; a non-zero cap aborts the read
+ * as soon as the upstream exceeds it, so a hostile `/models` catalog cannot exhaust
+ * memory before the caller ever sees it.
+ */
+export async function readJsonBody(response: Response, maxBytes = 0): Promise<unknown> {
+  const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
+  const text = cap === 0 ? await response.text() : await readCappedText(response, cap);
+  // `Response.text()` strips a leading UTF-8 BOM; the buffered path must too, or the
+  // JSON parse fails on a provider that prefixes one.
+  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  if (clean.trim().length === 0) return null;
   try {
-    return JSON.parse(text);
+    return JSON.parse(clean);
   } catch {
-    return text;
+    return clean;
   }
+}
+
+/** Streams a response body into one string, failing once `maxBytes` is exceeded. */
+async function readCappedText(response: Response, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try {
+      await response.body?.cancel();
+    } catch {
+      /* body already gone */
+    }
+    throw responseTooLargeError(maxBytes);
+  }
+  const body = response.body;
+  if (!body) return '';
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      const value = chunk.value;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* upstream already gone */
+        }
+        throw responseTooLargeError(maxBytes);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* already released */
+    }
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function responseTooLargeError(maxBytes: number): ApiError {
+  return new ApiError('api_error', `Upstream response exceeds the ${maxBytes}-byte limit.`, {
+    status: 502,
+    code: 'upstream_response_too_large',
+  });
 }

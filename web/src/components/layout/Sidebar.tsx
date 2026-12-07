@@ -74,7 +74,7 @@ function SidebarBase({ mobileOpen, onClose }: { mobileOpen: boolean; onClose: ()
         <div className="flex items-center gap-2 px-1 text-[10.5px] t-subtle">
           <Zap className="h-3 w-3" aria-hidden />
           <span className="truncate">
-            Port 20125 · <span className="mono">/v1</span> surface
+            Port {window.location.port || (window.location.protocol === 'https:' ? '443' : '80')} · <span className="mono">/v1</span> surface
           </span>
         </div>
       </div>

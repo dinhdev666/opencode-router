@@ -41,10 +41,15 @@ export class SseParser {
 function parseFrame(raw: string): { event: string | null; data: string } | null {
   let event: string | null = null;
   const dataLines: string[] = [];
-  for (const line of raw.split('\n')) {
-    const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
-    if (trimmed.startsWith('event:')) event = trimmed.slice(6).trim();
-    else if (trimmed.startsWith('data:')) dataLines.push(trimmed.slice(5).replace(/^ /, ''));
+  // G7: the gateway's frame scanner accepts LF, CRLF and bare CR terminators, so the
+  // payload parser must split on all three too. Splitting on `\n` only joined a
+  // bare-CR multi-line frame into one bogus data line whose JSON never parsed, so its
+  // usage was silently logged as zero.
+  for (const line of raw.split(/\r\n|\r|\n/)) {
+    if (line.startsWith('event:')) event = line.slice(6).trim();
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+    // The SSE spec treats a field with no colon as a field with an empty value.
+    else if (line === 'data') dataLines.push('');
   }
   if (event === null && dataLines.length === 0) return null;
   return { event, data: dataLines.join('\n') };

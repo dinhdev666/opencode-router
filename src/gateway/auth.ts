@@ -7,6 +7,36 @@ export const NO_API_KEY_MESSAGE =
   'No gateway API key configured. Create one in the dashboard (API Keys tab).';
 
 /**
+ * G19: `last_used_at`/`request_count` are dashboard-only metadata; the per-request
+ * audit trail is `request_logs`, so one `UPDATE api_keys` per key per 30 s is enough
+ * for the hot path (same idea as the admin session touch throttle).
+ */
+export const API_KEY_TOUCH_INTERVAL_MS = 30_000;
+/** Upper bound on tracked key ids; elapsed entries are dropped once it is exceeded. */
+const API_KEY_TOUCH_CACHE_MAX = 4_096;
+const lastTouchedAt = new Map<string, number>();
+
+/** Test seam (and settings-restore hook) for the touch throttle. */
+export function resetApiKeyTouchThrottle(): void {
+  lastTouchedAt.clear();
+}
+
+function touchApiKeyThrottled(ctx: AppContext, keyId: string): void {
+  const now = Date.now();
+  const previous = lastTouchedAt.get(keyId);
+  if (previous !== undefined && now - previous < API_KEY_TOUCH_INTERVAL_MS) return;
+  ctx.repo.touchApiKey(keyId);
+  // Record after a successful write: a throwing UPDATE must not suppress the next
+  // window of touches.
+  lastTouchedAt.set(keyId, now);
+  if (lastTouchedAt.size > API_KEY_TOUCH_CACHE_MAX) {
+    for (const [id, at] of lastTouchedAt) {
+      if (now - at >= API_KEY_TOUCH_INTERVAL_MS) lastTouchedAt.delete(id);
+    }
+  }
+}
+
+/**
  * Reads the gateway key from `Authorization: Bearer <key>` or `x-api-key`.
  * GW-13: any other `Authorization` scheme (Basic, Digest, a bare token) is treated
  * as absent instead of being used verbatim as the key — SPEC §Auth documents
@@ -31,7 +61,7 @@ export function extractApiKey(headers: IncomingHttpHeaders): string | null {
 /**
  * Mandatory gateway authentication. Throws an ApiError (401) when the gateway has
  * no active key at all, when the header is missing, or when the key is unknown,
- * disabled or revoked. Touches the key row on success.
+ * disabled or revoked. Touches the key row on success at most once per 30 s (G19).
  */
 export function authenticate(ctx: AppContext, headers: IncomingHttpHeaders): ApiKeyRow {
   if (!ctx.repo.hasActiveApiKey()) {
@@ -51,6 +81,6 @@ export function authenticate(ctx: AppContext, headers: IncomingHttpHeaders): Api
       code: 'invalid_api_key',
     });
   }
-  ctx.repo.touchApiKey(key.id);
+  touchApiKeyThrottled(ctx, key.id);
   return key;
 }

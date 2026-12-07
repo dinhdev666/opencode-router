@@ -40,6 +40,12 @@ function shuffled(providers: ProviderRow[], random: () => number): ProviderRow[]
 /** Test seam for the random strategy (A-15): production callers keep `Math.random`. */
 export interface RotationOptions {
   random?: () => number;
+  /**
+   * G3: id of the provider that owns the requested model (`models.provider_id`). It is
+   * tried first while every other enabled provider stays available as failover. Null
+   * (manual/unknown models) keeps pure strategy rotation.
+   */
+  ownerProviderId?: string | null;
 }
 
 /**
@@ -87,8 +93,18 @@ export function orderProviders(
   const enabled = enabledProviders(providers);
   if (enabled.length === 0) return { candidates: [], cooldownFallback: false };
   const ordered = orderedProviders(enabled, strategy, options.random);
-  const warm = ordered.filter((provider) => provider.cooldownUntil === null || provider.cooldownUntil <= now);
+  // G3: move the model's owning provider to the front so a vendor-specific model is not
+  // routinely sent to another vendor (which answers 404/400 and burns no failover). The
+  // remaining providers keep their strategy order, so failover still works.
+  const ownerIndex = options.ownerProviderId
+    ? ordered.findIndex((entry) => entry.id === options.ownerProviderId)
+    : -1;
+  const preferred =
+    ownerIndex > 0
+      ? [ordered[ownerIndex]!, ...ordered.slice(0, ownerIndex), ...ordered.slice(ownerIndex + 1)]
+      : ordered;
+  const warm = preferred.filter((provider) => provider.cooldownUntil === null || provider.cooldownUntil <= now);
   if (warm.length > 0) return { candidates: warm, cooldownFallback: false };
-  const leastCooling = [...ordered].sort((a, b) => (a.cooldownUntil ?? 0) - (b.cooldownUntil ?? 0));
+  const leastCooling = [...preferred].sort((a, b) => (a.cooldownUntil ?? 0) - (b.cooldownUntil ?? 0));
   return { candidates: leastCooling, cooldownFallback: true };
 }

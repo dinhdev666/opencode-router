@@ -45,24 +45,18 @@ export function createAdminErrorHandler(
     }
     // HttpError messages are authored for clients (surface-shaped, FEAT-09), so
     // they are returned even for 5xx; only unexpected errors are masked above.
-    // Fastify validation errors carry the failing schema in `message`; the admin
-    // surface must not echo internal schema text, so they are reported as the
-    // documented generic `invalid_request`.
-    const validationFailure =
-      !isHttpError &&
-      ((error as { validation?: unknown }).validation !== undefined ||
-        (error as { code?: string }).code === 'FST_ERR_VALIDATION');
-    const code = isHttpError
-      ? error.code
-      : validationFailure
-        ? 'invalid_request'
-        : ((error as { code?: string }).code ?? (status >= 500 ? 'internal_error' : 'invalid_request'));
-    const message = validationFailure
-      ? 'Invalid request'
-      : error instanceof Error
-        ? error.message
-        : String(error);
-    sendQuietly(reply, status, { error: { message, code } });
+    if (isHttpError) {
+      sendQuietly(reply, status, { error: { message: error.message, code: error.code } });
+      return;
+    }
+    // A15: every other error is framework/driver text written for developers — a
+    // Fastify validation error carries the failing schema, a parser error the raw
+    // header, a plugin error its internal message. All of them are answered with the
+    // documented generic shape instead of echoing `error.message`; a code that is not a
+    // Fastify internal is kept because it is part of the admin contract.
+    const code = (error as { code?: string } | null)?.code;
+    const clientCode = code !== undefined && !code.startsWith('FST_ERR_') ? code : 'invalid_request';
+    sendQuietly(reply, status, { error: { message: 'Invalid request', code: clientCode } });
   };
 }
 

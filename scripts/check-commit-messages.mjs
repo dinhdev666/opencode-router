@@ -11,21 +11,29 @@
  *   node scripts/check-commit-messages.mjs [<base-sha>] [<head-sha>] [<pr-title>]
  *   node scripts/check-commit-messages.mjs --single <sha>
  *   node scripts/check-commit-messages.mjs --self-test
+ *   node scripts/check-commit-messages.mjs --self-test-invert <case name>   # must fail
  *
- * Defaults: `origin/main..HEAD` for the range, no PR-title check.
+ * Defaults: `origin/main..HEAD` for the range, no PR-title check. A checkout without an
+ * `origin/main` ref prints an explicit SKIP and exits 0 when no range was supplied;
+ * an explicitly supplied range that cannot be read or is empty always fails.
  * Exits non-zero and prints every offending message when validation fails.
  *
  * Hardening notes:
  * - merge commits are excluded by Git (`--no-merges`) instead of being guessed from
  *   the subject text, so a hand-written `Merge ...` subject is still linted;
+ * - the tooling ignore-list (`Revert "…"`, `fixup!`, `squash!`, `amend!`,
+ *   `Initial commit`) applies to commit records only: a PR title is user-authored and
+ *   becomes the squash-merge subject on `main`, so it must always match the convention;
  * - the lowercase rule is Unicode-aware: the description must start with a lowercase
  *   letter (`\p{Ll}`), so `feat: Ädd`, `feat: 修正` and `feat: ✨ sparkle` all fail;
  * - an explicitly supplied base+head range that contains zero commits fails instead of
- *   silently passing a check that validated nothing;
+ *   silently passing a check that validated nothing, and a lone positional revision is
+ *   rejected instead of silently discarded;
  * - `--single <sha>` lints exactly that one commit and fails when the sha cannot be
  *   resolved, so CI's all-zero `before` fallback can never lint an empty range;
  * - `--self-test` builds throw-away repositories and requires every known bad message
- *   to be rejected, so the rules above cannot be silently disabled.
+ *   to be rejected, so the rules above cannot be silently disabled; an unknown
+ *   `--self-test-invert` name fails with the list of valid case names.
  */
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -209,14 +217,55 @@ export function emptyRangeFails(base, head) {
   return Boolean(base && head);
 }
 
+/** Base ref used by the no-argument default range. */
+export const DEFAULT_BASE_REF = 'origin/main';
+
+/**
+ * True when the default base ref exists. A checkout without it (a fresh fork, a CI
+ * checkout missing the base ref) has nothing to compare against, so the CLI prints an
+ * explicit SKIP and exits 0 instead of failing the whole `pnpm verify` gate on a missing
+ * ref. An explicitly supplied range is never skipped: it fails when it cannot be read.
+ * @returns {boolean}
+ */
+export function defaultBaseRefAvailable() {
+  try {
+    git(['rev-parse', '--verify', '--quiet', `refs/remotes/${DEFAULT_BASE_REF}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates the CLI argument shape. A single positional revision used to be silently
+ * discarded (the linter fell back to the default range), and positional revisions were
+ * silently ignored next to `--single`.
+ * @param {{ base?: string, head?: string, single?: string }} [args]
+ * @returns {string | null} a human-readable problem, or `null` when the shape is valid.
+ */
+export function argumentProblem({ base, head, single } = {}) {
+  if (single !== undefined && (base !== undefined || head !== undefined)) {
+    return 'base/head revisions cannot be combined with --single';
+  }
+  if ((base === undefined) !== (head === undefined)) {
+    return 'base and head must be provided together; pass both revisions of the range (or use --single <sha>)';
+  }
+  return null;
+}
+
 /**
  * @param {string} subject
  * @param {string} [body] Commit body; `undefined` when the caller only has a title
  *   (the PR title has no body of its own), in which case the footer cannot be checked.
+ * @param {{ allowToolingPrefixes?: boolean }} [options] `allowToolingPrefixes` is for
+ *   commit records only. Tooling (`git revert`, `fixup!`/`squash!`/`amend!` chains,
+ *   GitHub's "Initial commit") authors those subjects, but a PR title is user-authored
+ *   and the squash merge writes it to `main` verbatim, so a title must always match the
+ *   convention.
  * @returns {string[]} human-readable problems; empty when the subject is acceptable.
  */
-export function validateSubject(subject, body) {
-  if (IGNORED_PREFIXES.some((prefix) => subject.startsWith(prefix))) return [];
+export function validateSubject(subject, body, options = {}) {
+  if (options.allowToolingPrefixes === true && IGNORED_PREFIXES.some((prefix) => subject.startsWith(prefix))) return [];
   if (subject.length === 0) return ['empty subject'];
 
   /** @type {string[]} */
@@ -288,7 +337,9 @@ export function lint({ base, head, single, prTitle } = {}) {
   /** @type {Failure[]} */
   const failures = [];
   for (const commit of commits) {
-    const problems = validateSubject(commit.subject, commit.body);
+    // Commit records only: tooling-generated subjects (revert/fixup/Initial commit) are
+    // skipped here, while the PR title below is always validated (T2).
+    const problems = validateSubject(commit.subject, commit.body, { allowToolingPrefixes: true });
     if (problems.length > 0) failures.push({ label: commit.sha.slice(0, 8), subject: commit.subject, problems });
   }
   if (title.length > 0) {
@@ -376,6 +427,8 @@ export function createSelfTestCases(repo) {
     { name: 'range covering a bad commit', base: repo.root, head: repo.bad, expectFailure: true, expect: 'does not match' },
     { name: 'bad PR title', base: repo.root, head: repo.good, title: 'Fix: Some Thing.', expectFailure: true, expect: 'PR title' },
     { name: 'uppercase description', base: repo.root, head: repo.good, title: 'feat: Add sparkle', expectFailure: true, expect: 'lowercase' },
+    // T2: the tooling ignore-list must never cover a PR title (the squash-merge subject).
+    { name: 'PR title with a tooling prefix', base: repo.root, head: repo.good, title: 'fixup! not conventional at all', expectFailure: true, expect: 'PR title' },
   ];
 }
 
@@ -427,6 +480,14 @@ export function runSelfTest({ invertCase } = {}) {
   }
   try {
     const cases = createSelfTestCases(repo);
+    // T5: an unknown case name used to invert nothing and still exit 0, so a typo
+    // silently disabled the proof that the linter rejects bad input.
+    if (invertCase !== undefined && !cases.some((testCase) => testCase.name === invertCase)) {
+      console.error(
+        `unknown --self-test-invert case "${invertCase}"; valid case(s): ${cases.map((testCase) => testCase.name).join(', ')}`,
+      );
+      return 1;
+    }
     const previous = process.cwd();
     setRepoCwd(repo.dir);
     let failed = 0;
@@ -485,7 +546,24 @@ function main(argv) {
 
   const [baseArg, headArg, titleArg] = positional;
   const prTitle = (titleArg ?? process.env.PR_TITLE ?? '').trim();
-  const range = single ? single : commitRange(baseArg, headArg);
+  const singleSha = single.length > 0 ? single : undefined;
+
+  const problem = argumentProblem({ base: baseArg, head: headArg, single: singleSha });
+  if (problem !== null) {
+    console.error(problem);
+    return 1;
+  }
+
+  // No explicit range and no local `origin/main`: there is nothing to compare against.
+  // SKIP (exit 0) is the documented behaviour of `pnpm lint:commits` in a checkout
+  // without the ref; CI always passes an explicit range or `--single`, so this branch
+  // can never hide a real check.
+  if (singleSha === undefined && baseArg === undefined && headArg === undefined && !defaultBaseRefAvailable()) {
+    console.log(`SKIP  commit lint: ${DEFAULT_BASE_REF} is not available in this checkout; nothing to lint.`);
+    return 0;
+  }
+
+  const range = singleSha ?? commitRange(baseArg, headArg);
 
   try {
     const { failures, linted, lintedTitle } = lint({ base: baseArg, head: headArg, single, prTitle });

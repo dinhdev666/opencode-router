@@ -26,6 +26,37 @@ export function nextRetryDelay(attempt: number, random: () => number = Math.rand
   return Math.round(base * (1 + jitter * RETRY_JITTER_RATIO));
 }
 
+/**
+ * Consecutive-failure counter behind the SSE reconnect schedule. It lives here (not
+ * inline in the hook) so the WEB-17 rule — a successful fallback poll re-arms the first,
+ * cheapest retry — is unit-testable without a DOM.
+ */
+export interface RetryBackoff {
+  /** Delay for the next retry, then advances the schedule by one failure. */
+  next(random?: () => number): number;
+  /** Called after a successful connection **or** a successful fallback poll. */
+  reset(): void;
+  /** Consecutive failures recorded so far (0 = the first retry is next). */
+  attempts(): number;
+}
+
+export function createRetryBackoff(): RetryBackoff {
+  let attempt = 0;
+  return {
+    next(random: () => number = Math.random): number {
+      const delay = nextRetryDelay(attempt, random);
+      attempt += 1;
+      return delay;
+    },
+    reset(): void {
+      attempt = 0;
+    },
+    attempts(): number {
+      return attempt;
+    },
+  };
+}
+
 export interface PollOrderGuard {
   /** Issues a monotonic token for a request that is about to start. */
   begin(): number;

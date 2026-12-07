@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Boxes,
   Check,
@@ -122,6 +122,14 @@ export function ModelsPage(): ReactNode {
   const [bulkBusy, setBulkBusy] = useState(false);
   /** Ids with an enable/disable PATCH in flight: the switch is disabled until it settles. */
   const [enabledPending, setEnabledPending] = useState<Set<string>>(new Set());
+  /**
+   * WEB-1: the optimistic enable/disable state lives outside the resource payload, so a
+   * 30 s poll (or a manual refresh) that resolves mid-PATCH can no longer overwrite it
+   * with the pre-PATCH row and visibly flip the switch back.
+   */
+  const [enabledOverrides, setEnabledOverrides] = useState<Record<string, boolean>>({});
+  /** WEB-4: programmatic/stale-closure re-entry guard for the modal save. */
+  const savingRef = useRef(false);
 
   const models = resource.data?.models ?? [];
   // The sync picker needs `enabled`, which GET /models does not carry.
@@ -132,13 +140,14 @@ export function ModelsPage(): ReactNode {
   const filtered = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
     return models.filter((model) => {
+      const enabled = enabledOverrides[model.id] ?? model.enabled;
       if (query && !model.id.toLowerCase().includes(query) && !model.name.toLowerCase().includes(query)) return false;
-      if (enabledFilter === 'enabled' && !model.enabled) return false;
-      if (enabledFilter === 'disabled' && model.enabled) return false;
+      if (enabledFilter === 'enabled' && !enabled) return false;
+      if (enabledFilter === 'disabled' && enabled) return false;
       if (sourceFilter !== 'all' && model.source !== sourceFilter) return false;
       return true;
     });
-  }, [models, debouncedSearch, enabledFilter, sourceFilter]);
+  }, [models, debouncedSearch, enabledFilter, sourceFilter, enabledOverrides]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -146,7 +155,7 @@ export function ModelsPage(): ReactNode {
     () => filtered.slice((safePage - 1) * pageSize, safePage * pageSize),
     [filtered, safePage, pageSize],
   );
-  const enabledCount = models.filter((model) => model.enabled).length;
+  const enabledCount = models.filter((model) => enabledOverrides[model.id] ?? model.enabled).length;
 
   const visibleIds = useMemo(() => pageRows.map((model) => model.id), [pageRows]);
   const allPageSelected = isAllSelected([...selected], visibleIds);
@@ -247,6 +256,8 @@ export function ModelsPage(): ReactNode {
   };
 
   const save = async (): Promise<void> => {
+    // WEB-4: two clicks (or click + Enter) in one render tick must not both POST/PATCH.
+    if (savingRef.current) return;
     if (!form) return;
     const next: Record<string, string> = {};
     if (!editingId && !form.id.trim()) next.id = 'Model id is required, e.g. opencode/flint-40b-free';
@@ -259,6 +270,7 @@ export function ModelsPage(): ReactNode {
     setErrors(next);
     if (Object.keys(next).length > 0) return;
 
+    savingRef.current = true;
     setSaving(true);
     try {
       if (editingId) {
@@ -274,6 +286,7 @@ export function ModelsPage(): ReactNode {
     } catch (cause) {
       toast.error('Save failed', extractErrorMessage(cause));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -333,12 +346,8 @@ export function ModelsPage(): ReactNode {
   const toggleEnabled = async (model: ModelRow, enabled: boolean): Promise<void> => {
     if (enabledPending.has(model.id)) return;
     setEnabledPending((current) => new Set(current).add(model.id));
-    // Optimistic: two fast clicks must not both PATCH from the same stale value.
-    resource.setData((current) =>
-      current
-        ? { ...current, models: current.models.map((row) => (row.id === model.id ? { ...row, enabled } : row)) }
-        : current,
-    );
+    // WEB-1: optimistic state is an override, not a mutation of the polled payload.
+    setEnabledOverrides((current) => ({ ...current, [model.id]: enabled }));
     try {
       await api.models.update(model.id, { enabled });
       refreshReadiness();
@@ -349,6 +358,11 @@ export function ModelsPage(): ReactNode {
       setEnabledPending((current) => {
         const next = new Set(current);
         next.delete(model.id);
+        return next;
+      });
+      setEnabledOverrides((current) => {
+        const next = { ...current };
+        delete next[model.id];
         return next;
       });
     }
@@ -521,7 +535,9 @@ export function ModelsPage(): ReactNode {
                   </tr>
                 </thead>
                 <tbody>
-                  {pageRows.map((model, index) => (
+                  {pageRows.map((model, index) => {
+                    const enabled = enabledOverrides[model.id] ?? model.enabled;
+                    return (
                     <tr key={model.id} data-selected={selected.has(model.id)} className="enter" style={{ ['--i' as string]: index % 8 } as CSSProperties}>
                       <td>
                         <Checkbox checked={selected.has(model.id)} onChange={() => toggleSelection(model.id)} ariaLabel={`Select ${model.id}`} />
@@ -561,22 +577,22 @@ export function ModelsPage(): ReactNode {
                         <button
                           type="button"
                           role="switch"
-                          aria-checked={model.enabled}
+                          aria-checked={enabled}
                           aria-busy={enabledPending.has(model.id) || undefined}
-                          aria-label={`${model.enabled ? 'Disable' : 'Enable'} ${model.id}`}
+                          aria-label={`${enabled ? 'Disable' : 'Enable'} ${model.id}`}
                           disabled={enabledPending.has(model.id)}
-                          onClick={() => void toggleEnabled(model, !model.enabled)}
+                          onClick={() => void toggleEnabled(model, !enabled)}
                           className="relative inline-flex h-[1.2rem] w-[2.1rem] items-center rounded-full border align-middle transition-colors disabled:cursor-wait disabled:opacity-60"
                           style={{
-                            background: model.enabled ? 'var(--accent)' : 'var(--panel-2)',
-                            borderColor: model.enabled ? 'var(--accent)' : 'var(--border-strong)',
+                            background: enabled ? 'var(--accent)' : 'var(--panel-2)',
+                            borderColor: enabled ? 'var(--accent)' : 'var(--border-strong)',
                           }}
                         >
                           <span
                             className="absolute h-[0.85rem] w-[0.85rem] rounded-full transition-all"
                             style={{
-                              left: model.enabled ? 'calc(100% - 0.98rem)' : '0.13rem',
-                              background: model.enabled ? 'var(--accent-fg)' : 'var(--fg-subtle)',
+                              left: enabled ? 'calc(100% - 0.98rem)' : '0.13rem',
+                              background: enabled ? 'var(--accent-fg)' : 'var(--fg-subtle)',
                             }}
                           />
                         </button>
@@ -588,7 +604,8 @@ export function ModelsPage(): ReactNode {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

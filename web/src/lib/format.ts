@@ -42,10 +42,15 @@ export function formatPercent(fraction: number | null | undefined, digits = 1): 
 /** Human duration from milliseconds: `820ms`, `1.4s`, `2m 05s`, `3h 12m`, `4d 6h`. */
 export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
-  const abs = Math.abs(ms);
-  if (abs < 1) return '0ms';
-  if (abs < 1000) return `${Math.round(ms)}ms`;
-  if (abs < 60_000) return `${(ms / 1000).toFixed(abs < 10_000 ? 2 : 1)}s`;
+  if (Math.abs(ms) < 1) return '0ms';
+  // WEB-10: round before branching. Branching on the unrounded value printed `1000ms`
+  // for 999.6 — the one value the sub-second branch promises never to emit — and made a
+  // value that rounds onto a boundary disagree with the boundary itself. `totalSeconds`
+  // below already rounds, so every branch now shares the same rounded magnitude.
+  const rounded = Math.round(ms);
+  const magnitude = Math.abs(rounded);
+  if (magnitude < 1000) return `${rounded}ms`;
+  if (magnitude < 60_000) return `${(ms / 1000).toFixed(magnitude < 10_000 ? 2 : 1)}s`;
   const totalSeconds = Math.round(ms / 1000);
   const days = Math.floor(totalSeconds / 86_400);
   const hours = Math.floor((totalSeconds % 86_400) / 3600);

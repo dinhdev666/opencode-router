@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Activity,
   FlaskConical,
@@ -62,6 +62,8 @@ export function ProvidersPage(): ReactNode {
   const [testing, setTesting] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<Provider | null>(null);
+  /** WEB-4: in-flight ref so a same-tick double submit cannot PATCH/POST twice. */
+  const savingRef = useRef(false);
 
   const providers = resource.data?.providers ?? [];
   const sorted = useMemo(
@@ -141,8 +143,11 @@ export function ProvidersPage(): ReactNode {
   };
 
   const save = async (): Promise<void> => {
+    // WEB-4: a click plus Enter (or a double click) in one tick must not send two PATCHes.
+    if (savingRef.current) return;
     if (!form) return;
     if (!validate(form)) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       if (editingId) {
@@ -180,6 +185,7 @@ export function ProvidersPage(): ReactNode {
       }
       toast.error('Save failed', extractErrorMessage(cause));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -565,9 +571,23 @@ export function ProvidersPage(): ReactNode {
   );
 }
 /**
- * C-15: the cooldown countdown owns the per-second clock, so only this line re-renders
- * each tick instead of every provider card on the page.
+ * C-15/WEB-13: the per-second clock lives in this child, so only the countdown line
+ * re-renders each tick instead of every provider card on the page. The ticker is only
+ * mounted while the card reports a cooldown timestamp.
  */
+function ProviderCooldown({ cooldownUntil, fallback }: { cooldownUntil: number; fallback: ReactNode }): ReactNode {
+  const now = useNow(1000);
+  if (cooldownUntil > now) {
+    return (
+      <p className="mt-3 flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--warn)' }}>
+        <TriangleAlert className="h-3.5 w-3.5" aria-hidden />
+        Cooldown for {formatCountdown(cooldownUntil, now)}
+      </p>
+    );
+  }
+  return <>{fallback}</>;
+}
+
 function ProviderStatusNote({
   cooldownUntil,
   lastError,
@@ -577,27 +597,17 @@ function ProviderStatusNote({
   lastError: string | null;
   lastCheckedAt: number | null;
 }): ReactNode {
-  const now = useNow(1000);
-  if (cooldownUntil && cooldownUntil > now) {
-    return (
-      <p className="mt-3 flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--warn)' }}>
-        <TriangleAlert className="h-3.5 w-3.5" aria-hidden />
-        Cooldown for {formatCountdown(cooldownUntil, now)}
-      </p>
-    );
-  }
-  if (lastError) {
-    return (
-      <p className="hint mt-3 line-clamp-2" title={lastError}>
-        {lastError}
-      </p>
-    );
-  }
-  return (
+  const fallback = lastError ? (
+    <p className="hint mt-3 line-clamp-2" title={lastError}>
+      {lastError}
+    </p>
+  ) : (
     <p className="hint mt-3">
       Last checked <RelativeTime ts={lastCheckedAt} fallback="never" />
     </p>
   );
+  if (!cooldownUntil) return fallback;
+  return <ProviderCooldown cooldownUntil={cooldownUntil} fallback={fallback} />;
 }
 
 /** Relative timestamp that advances on its own slow interval (C-10). */

@@ -15,6 +15,7 @@ import {
   jsonBody,
   parseLogQuery,
 } from './util.js';
+import { clearHeartbeatMemo, clearStatsCache } from './stats.js';
 
 const CSV_COLUMNS: Array<keyof RequestLogRow> = [
   'id',
@@ -121,6 +122,9 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
 
   scope.delete('/logs', async (request) => {
     const removed = ctx.repo.clearLogs();
+    // A10: the TTL caches still hold the pre-mutation aggregate for up to 2 s.
+    clearStatsCache();
+    clearHeartbeatMemo();
     audit(ctx, 'log.clear', null, `removed=${removed}`, request);
     return { ok: true, removed };
   });
@@ -133,6 +137,8 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     }
     const cutoff = Date.now() - parsed * 24 * 60 * 60 * 1000;
     const removed = ctx.repo.deleteLogsBefore(cutoff);
+    clearStatsCache();
+    clearHeartbeatMemo();
     audit(ctx, 'log.prune', null, `days=${parsed} removed=${removed}`, request);
     return { removed };
   });

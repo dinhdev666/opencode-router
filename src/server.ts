@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { AppContext } from './core/context.js';
@@ -13,6 +14,44 @@ function surfaceForUrl(url: string): 'chat' | 'responses' | 'messages' {
   if (url.startsWith('/v1/messages')) return 'messages';
   if (url.startsWith('/v1/responses')) return 'responses';
   return 'chat';
+}
+
+/**
+ * A17: hashes of the inline scripts in the served dashboard shell. Vite's build emits
+ * none, but `web/index.html` ships a pre-paint theme bootstrap inline, so a CSP without
+ * its hash would silently drop the stored theme. The hash is recomputed whenever the
+ * shell file changes on disk (`readShell`), never per response body.
+ */
+const inlineScriptHashes = new Set<string>();
+const INLINE_SCRIPT = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
+
+function rememberInlineScriptHashes(html: string): void {
+  inlineScriptHashes.clear();
+  for (const match of html.matchAll(INLINE_SCRIPT)) {
+    const body = match[1] ?? '';
+    if (body.trim().length === 0) continue;
+    inlineScriptHashes.add(`'sha256-${createHash('sha256').update(body, 'utf8').digest('base64')}'`);
+  }
+}
+
+/**
+ * A17: one policy for the whole app. `default-src 'self'` blocks third-party script and
+ * style origins; the inline theme script is authorised by its hash; the data: allowance
+ * covers the CSS noise texture in `web/src/styles.css`.
+ */
+function contentSecurityPolicy(): string {
+  return [
+    "default-src 'self'",
+    `script-src ${["'self'", ...inlineScriptHashes].join(' ')}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "object-src 'none'",
+  ].join('; ');
 }
 
 export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
@@ -31,6 +70,19 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   ctx.logger = app.log;
 
   await app.register(fastifyCookie);
+
+  // A17: the dashboard holds every provider credential and can download a full backup,
+  // so every response carries the header policy. `cache-control: no-store` is scoped to
+  // `/admin/api/*` (session-scoped data); the SSE stream writes its own headers through
+  // `raw.writeHead` and is not routed through this hook.
+  app.addHook('onSend', async (request, reply, payload) => {
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('x-frame-options', 'DENY');
+    reply.header('referrer-policy', 'same-origin');
+    reply.header('content-security-policy', contentSecurityPolicy());
+    if (request.url.startsWith('/admin/api/')) reply.header('cache-control', 'no-store');
+    return payload;
+  });
 
   const webDist = ctx.config.webDistDir;
   if (!existsSync(webDist)) {
@@ -70,13 +122,19 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     try {
       const { mtimeMs } = statSync(indexHtml);
       if (!shellCache || shellCache.mtimeMs !== mtimeMs) {
-        shellCache = { mtimeMs, html: readFileSync(indexHtml, 'utf8') };
+        const html = readFileSync(indexHtml, 'utf8');
+        shellCache = { mtimeMs, html };
+        // The CSP must authorise exactly the inline scripts of the shell on disk.
+        rememberInlineScriptHashes(html);
       }
       return shellCache.html;
     } catch {
       return null;
     }
   };
+  // Prime the shell (and therefore the CSP hashes) so the very first HTML response is
+  // already covered even if it is not the one that reads the file.
+  readShell();
   const sendSpa = async (_request: unknown, reply: import('fastify').FastifyReply): Promise<void> => {
     const html = existsSync(indexHtml) ? readShell() : null;
     if (html !== null) {

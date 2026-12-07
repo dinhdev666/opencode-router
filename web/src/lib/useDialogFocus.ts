@@ -10,6 +10,8 @@ const FOCUSABLE_SELECTOR = [
   '[contenteditable="true"]',
 ].join(',');
 
+export type DialogInitialFocus = 'content' | 'cancel';
+
 export interface DialogFocusOptions {
   /** Trap/initialise focus only while the dialog is mounted and open. */
   open: boolean;
@@ -18,10 +20,16 @@ export interface DialogFocusOptions {
   /** Keep the focus trap active but ignore Escape (e.g. busy mutations). */
   escapeEnabled?: boolean;
   /**
-   * Prefer the first text field over the header close button. Dialogs without
-   * form controls fall back to the first focusable element either way.
+   * Where focus lands when the dialog opens.
+   *
+   * `content` (default) prefers the first text field and otherwise the first focusable
+   * element — dialogs without form controls therefore open on the header close button.
+   * `cancel` prefers the control marked `data-dialog-initial-focus="cancel"`, so a
+   * destructive confirmation never opens with focus on Close, where a blind Enter would
+   * dismiss it (WEB-8). Both modes fall back to the content rule and keep the trap,
+   * Escape routing and focus restore intact.
    */
-  preferContent?: boolean;
+  initialFocus?: DialogInitialFocus;
 }
 
 function isVisible(element: HTMLElement): boolean {
@@ -80,7 +88,7 @@ export function useDialogFocus<T extends HTMLElement>({
   open,
   onClose,
   escapeEnabled = true,
-  preferContent = true,
+  initialFocus = 'content',
 }: DialogFocusOptions): RefObject<T | null> {
   const containerRef = useRef<T | null>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
@@ -104,10 +112,12 @@ export function useDialogFocus<T extends HTMLElement>({
 
     const initial = (): HTMLElement | null => {
       const nodes = focusable();
-      if (preferContent) {
-        const field = nodes.find((element) => /^(INPUT|SELECT|TEXTAREA)$/.test(element.tagName));
-        if (field) return field;
+      if (initialFocus === 'cancel') {
+        const cancel = nodes.find((element) => element.dataset.dialogInitialFocus === 'cancel');
+        if (cancel) return cancel;
       }
+      const field = nodes.find((element) => /^(INPUT|SELECT|TEXTAREA)$/.test(element.tagName));
+      if (field) return field;
       return nodes[0] ?? null;
     };
 
@@ -152,7 +162,7 @@ export function useDialogFocus<T extends HTMLElement>({
       restoreRef.current = null;
       if (restore && document.contains(restore)) restore.focus({ preventScroll: true });
     };
-  }, [open, preferContent]);
+  }, [open, initialFocus]);
 
   return containerRef;
 }
