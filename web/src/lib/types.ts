@@ -4,7 +4,7 @@
  * because a backend implementation detail may leave it out.
  */
 
-export type Surface = 'chat' | 'responses' | 'messages';
+export type Surface = 'chat' | 'responses' | 'messages' | 'embeddings';
 export type StatsWindow = '1h' | '6h' | '24h' | '7d' | '30d';
 export type ProviderStatus = 'unknown' | 'ok' | 'error' | 'cooldown';
 export type ModelSource = 'sync' | 'manual';
@@ -90,7 +90,20 @@ export interface ApiKey {
   lastUsedAt: number | null;
   createdAt: number;
   revokedAt: number | null;
+  /** C3: requests per minute allowed for this key; `0` means unlimited. */
+  rateLimitRpm: number;
+  /** C3: exact model ids this key may call; an empty array allows every model. */
+  allowedModels: string[];
 }
+
+/** C3 limits accepted by `POST /admin/api/keys`. */
+export interface ApiKeyLimitsInput {
+  rateLimitRpm?: number;
+  allowedModels?: string[];
+}
+
+/** C3 limits accepted by `PATCH /admin/api/keys/:id`; omitted fields keep their value. */
+export type ApiKeyLimitsPatch = ApiKeyLimitsInput;
 
 export interface RequestLog {
   id: string;
@@ -425,7 +438,7 @@ export interface ProviderUpdateEvent {
   ts: number;
 }
 
-export const SURFACES: Surface[] = ['chat', 'responses', 'messages'];
+export const SURFACES: Surface[] = ['chat', 'responses', 'messages', 'embeddings'];
 
 export const DEFAULT_MODEL_CAPABILITIES: ModelCapabilities = {
   tools: true,

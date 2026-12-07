@@ -29,6 +29,7 @@ import { useReadiness, useRealtimeState } from '../lib/readiness';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { api } from '../lib/api';
 import { isSuccessRatePlaceholder, successRateValue } from '../lib/stats-view';
+import { mergeSeries as mergeSeriesLib } from '../lib/overview-series';
 import { DEFAULT_LOG_FILTERS, logsHref, type LogFilters } from '../lib/log-filter';
 import {
   formatCompact,
@@ -40,7 +41,7 @@ import {
   formatTokens,
   surfaceLabel,
 } from '../lib/format';
-import type { ActivityItem, RequestLog, StatsSeriesPoint, StatsWindow } from '../lib/types';
+import type { ActivityItem, StatsWindow } from '../lib/types';
 import { STATS_WINDOWS } from '../lib/types';
 
 const WINDOW_LABELS: Record<StatsWindow, string> = {
@@ -72,37 +73,6 @@ function logsLink(patch: Partial<LogFilters>): string {
   return logsHref({ ...DEFAULT_LOG_FILTERS, ...patch, liveTail: false });
 }
 
-function feedBuckets(feed: RequestLog[], bucketMs: number): StatsSeriesPoint[] {
-  if (feed.length === 0) return [];
-  const buckets = new Map<number, { requests: number; errors: number; tokens: number }>();
-  for (const log of feed) {
-    const key = Math.floor(log.ts / bucketMs) * bucketMs;
-    const bucket = buckets.get(key) ?? { requests: 0, errors: 0, tokens: 0 };
-    bucket.requests += 1;
-    if (!log.ok) bucket.errors += 1;
-    bucket.tokens += log.totalTokens;
-    buckets.set(key, bucket);
-  }
-  return [...buckets.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([t, value]) => ({ t, requests: value.requests, errors: value.errors, tokens: value.tokens }));
-}
-
-/** Merges the server-side series with live SSE observations for the newest bucket. */
-function mergeSeries(series: StatsSeriesPoint[], feed: RequestLog[]): StatsSeriesPoint[] {
-  if (series.length === 0) return feedBuckets(feed, 5_000);
-  const lastStart = series[series.length - 1]!.t;
-  const recent = feed.filter((log) => log.ts >= lastStart);
-  if (recent.length === 0) return series;
-  const liveRequests = recent.length;
-  const liveErrors = recent.filter((log) => !log.ok).length;
-  return series.map((point) =>
-    point.t === lastStart
-      ? { ...point, requests: Math.max(point.requests, liveRequests), errors: Math.max(point.errors, liveErrors) }
-      : point,
-  );
-}
-
 export function OverviewPage(): ReactNode {
   useDocumentTitle('Overview · OpenCode Router');
   const { bootstrap } = useReadiness();
@@ -122,7 +92,7 @@ export function OverviewPage(): ReactNode {
   const statsStale = statsResource.stale;
   const stats = statsStale ? null : statsResource.data;
   const series = stats?.series ?? [];
-  const chartPoints = useMemo(() => mergeSeries(series, realtime.feed), [series, realtime.feed]);
+  const chartPoints = useMemo(() => mergeSeriesLib(series, realtime.feed), [series, realtime.feed]);
   const kpiSpark = useMemo(() => series.map((point) => point.requests), [series]);
   const tokenSpark = useMemo(() => series.map((point) => point.tokens), [series]);
   const errorSpark = useMemo(() => series.map((point) => point.errors), [series]);

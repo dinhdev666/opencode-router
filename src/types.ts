@@ -3,7 +3,11 @@
  * These types are the frozen contract between the DB layer, the gateway and the admin API.
  */
 
-export type Surface = 'chat' | 'responses' | 'messages';
+/**
+ * Gateway API surfaces. `chat`/`responses`/`embeddings` are OpenAI-shaped (their error
+ * envelopes come from the same branch of `ApiError.toJSON`); `messages` is Anthropic.
+ */
+export type Surface = 'chat' | 'responses' | 'messages' | 'embeddings';
 
 export type ProviderStatus = 'unknown' | 'ok' | 'error' | 'cooldown';
 
@@ -63,6 +67,22 @@ export interface ApiKeyRow {
   lastUsedAt: number | null;
   createdAt: number;
   revokedAt: number | null;
+  /** C3: requests allowed per minute for this key; `0` means unlimited. */
+  rateLimitRpm: number;
+  /** C3: exact model ids this key may call; an empty array allows every model. */
+  allowedModels: string[];
+}
+
+/** Optional C3 limits accepted by `Repo.createApiKey`. */
+export interface ApiKeyLimitsInput {
+  rateLimitRpm?: number;
+  allowedModels?: string[];
+}
+
+/** The request-budget / allowlist half of `Repo.updateApiKey`'s patch. */
+export interface ApiKeyLimitsPatch {
+  rateLimitRpm?: number;
+  allowedModels?: string[];
 }
 
 export interface RequestLogRow {

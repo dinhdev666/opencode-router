@@ -67,22 +67,45 @@ export function setTheme(theme: Theme): void {
   applyTheme(theme);
 }
 
+/** Undoes the OS-theme subscription installed by `initTheme` (safe to call when unset). */
+let detachSystemTheme: (() => void) | null = null;
+
+/**
+ * A19: the OS-preference listener used to be an anonymous closure added on every
+ * `initTheme()` (HMR, any future re-init), stacking permanent media-query listeners. Keep
+ * the teardown so re-initialising detaches the previous one instead of leaking it.
+ */
+function watchSystemTheme(): void {
+  detachSystemTheme?.();
+  detachSystemTheme = null;
+  if (typeof window === 'undefined') return;
+  try {
+    const media = window.matchMedia('(prefers-color-scheme: light)');
+    const onChange = (): void => {
+      if (readStored()) return;
+      apply(systemTheme(), false);
+    };
+    media.addEventListener('change', onChange);
+    detachSystemTheme = () => media.removeEventListener('change', onChange);
+  } catch {
+    /* no matchMedia support — the theme still applies, it just stops following the OS */
+  }
+}
+
+/** Removes the OS-theme listener; `initTheme()` calls this before subscribing again. */
+export function disposeTheme(): void {
+  detachSystemTheme?.();
+  detachSystemTheme = null;
+}
+
 /** Called once from main.tsx before React renders. */
 export function initTheme(): Theme {
+  disposeTheme();
   const stored = readStored();
   const theme = stored ?? systemTheme();
   // Only an explicit choice is persisted, so a later OS switch still wins while unset.
   apply(theme, stored !== null);
-  if (stored === null && typeof window !== 'undefined') {
-    try {
-      window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
-        if (readStored()) return;
-        apply(systemTheme(), false);
-      });
-    } catch {
-      /* ignore */
-    }
-  }
+  if (stored === null) watchSystemTheme();
   return theme;
 }
 

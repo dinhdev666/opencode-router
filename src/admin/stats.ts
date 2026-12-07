@@ -293,8 +293,15 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
     const flushQueue = (): void => {
       draining = false;
       while (!closed && queue.length > 0) {
+        // `write()` returning false only signals backpressure: the frame was accepted
+        // into the socket buffer. Keep draining from the next queue head, but stay in
+        // the draining state and re-arm the listener, so frames that arrive before the
+        // socket drains queue up instead of jumping ahead of the ones still waiting.
         const frame = queue.shift()!;
-        if (!writeNow(frame)) return;
+        if (!writeNow(frame)) {
+          if (!closed) pauseForDrain();
+          return;
+        }
       }
     };
 
@@ -319,7 +326,10 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
           cleanup();
           return;
         }
-        // The client is not reading: drop what we queued so memory stays bounded.
+        // The client is not reading: drop what we queued so memory stays bounded. The
+        // pending `drain` listener is removed with the queue it belonged to, or the next
+        // flush cycle would end up with two handlers for one event.
+        raw.off('drain', onDrain);
         queue.length = 0;
         draining = false;
       }, DRAIN_TIMEOUT_MS);

@@ -36,7 +36,8 @@ import { api, extractErrorMessage, setUnauthorizedRedirectsSuspended, ADMIN_BASE
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { formatDateTime, formatDuration, formatNumber, formatRelative, formatUptime, titleCase } from '../lib/format';
 import { settingsValues, type SessionInfo, type SettingsImportResult, type SettingsSnapshot, type SettingsValues } from '../lib/types';
-import { DEFAULTS, NUMERIC_SPECS, validateSettings } from '../lib/settings-form';
+import { DEFAULTS, NUMERIC_SPECS, computeDirtyKeys, validateSettings } from '../lib/settings-form';
+import { sameValues, toDisplaySettings, toServerSettings } from '../lib/settings-units';
 import {
   MAX_SNAPSHOT_BYTES,
   decodeSnapshotContent,
@@ -44,53 +45,14 @@ import {
   type SnapshotParseResult,
 } from '../lib/settings-transfer';
 
-/** Settings edited in seconds while the server stores milliseconds. */
-const SECOND_SETTINGS = new Set(['provider_cooldown_ms', 'request_timeout_ms', 'model_sync_interval_ms', 'stream_idle_timeout_ms']);
-
 const ROTATION_STRATEGIES: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'round-robin', label: 'Round robin' },
   { value: 'priority', label: 'Priority' },
   { value: 'random', label: 'Random' },
 ];
 
-function sameValues(a: SettingsValues, b: SettingsValues): boolean {
-  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
-  for (const key of keys) {
-    if (a[key] !== b[key]) return false;
-  }
-  return true;
-}
-
 function isTrue(value: string | undefined): boolean {
   return value === 'true' || value === '1';
-}
-
-function msToSeconds(value: string): string {
-  const numeric = Number(value);
-  return Number.isFinite(numeric) ? String(Math.round(numeric / 1000)) : '';
-}
-
-function secondsToMs(value: string): string {
-  const numeric = Number(value);
-  return Number.isFinite(numeric) ? String(Math.round(numeric * 1000)) : '';
-}
-
-/** Server units (ms) → the unit the field is edited in (seconds). */
-function toDisplaySettings(values: SettingsValues): SettingsValues {
-  const out: SettingsValues = {};
-  for (const [key, value] of Object.entries(values)) {
-    out[key] = SECOND_SETTINGS.has(key) ? msToSeconds(value) : value;
-  }
-  return out;
-}
-
-/** Edited units (seconds) → the unit the server stores (ms). */
-function toServerSettings(values: SettingsValues): SettingsValues {
-  const out: SettingsValues = {};
-  for (const [key, value] of Object.entries(values)) {
-    out[key] = SECOND_SETTINGS.has(key) ? secondsToMs(value) : value;
-  }
-  return out;
 }
 
 /* ------------------------------------------------ diagnostics panel (C-06, B-20) */
@@ -270,9 +232,13 @@ export function SettingsPage(): ReactNode {
   const [secretInfo, setSecretInfo] = useState<{ sessionsRevoked: number | boolean; notes: string } | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [revoking, setRevoking] = useState(false);
+  /** A19: same-tick double dispatch guard for "revoke every other session". */
+  const revokingRef = useRef(false);
   const [revokeTarget, setRevokeTarget] = useState<SessionInfo | null>(null);
   const [revokingSession, setRevokingSession] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  /** A19: same-tick double dispatch guard for the catalog sync (render state lags a tick). */
+  const syncingRef = useRef(false);
   const [transferAction, setTransferAction] = useState<'export' | 'import' | null>(null);
   const [transferPassword, setTransferPassword] = useState('');
   const [transferError, setTransferError] = useState<string | null>(null);
@@ -294,8 +260,13 @@ export function SettingsPage(): ReactNode {
     () => (settingsView ? toDisplaySettings(settingsValues(settingsView)) : null),
     [settingsView],
   );
+  // A14: `settings` stays a *display* fallback for the untouched form (defaults shown while
+  // the payload is missing). It must never become the baseline of an editable draft, so
+  // `patch`/`dirtyKeys`/`save` below are gated on `serverSettings !== null`.
   const settings = serverSettings ?? DEFAULTS;
   const passwordSet = settingsView?.passwordSet === true;
+  const passwordState: 'unknown' | 'set' | 'default' =
+    settingsView === null ? 'unknown' : passwordSet ? 'set' : 'default';
   const fieldErrors = useMemo(() => validateSettings(draft ?? settings), [draft, settings]);
   const invalidKeys = useMemo(() => Object.keys(fieldErrors), [fieldErrors]);
 
@@ -309,10 +280,7 @@ export function SettingsPage(): ReactNode {
     setBaseline(serverSettings);
   }, [serverSettings, draft, draftDirty]);
 
-  const dirtyKeys = useMemo(() => {
-    if (!draft) return [] as string[];
-    return Object.keys(draft).filter((key) => draft[key] !== settings[key]);
-  }, [draft, settings]);
+  const dirtyKeys = useMemo(() => computeDirtyKeys(draft, serverSettings), [draft, serverSettings]);
 
   // WEB-6: only *changed* keys may block Save. An untouched stored value outside the
   // client mirror is surfaced as information (and can be reset per field, WEB-21) instead
@@ -328,11 +296,14 @@ export function SettingsPage(): ReactNode {
   }, [draft?.rotation_strategy, settings.rotation_strategy]);
 
   const patch = (key: string, value: string): void => {
-    setDraft((current) => ({ ...(current ?? settings), [key]: value }));
+    // A14: a draft may only exist once the server payload has been seeded into it. Seeding
+    // from the client `DEFAULTS` here would make every untouched key "dirty" and PATCH the
+    // client defaults over the live configuration on the next Save.
+    setDraft((current) => (current === null || serverSettings === null ? current : { ...current, [key]: value }));
   };
 
   const save = async (): Promise<void> => {
-    if (!draft || dirtyKeys.length === 0) return;
+    if (!draft || !serverSettings || dirtyKeys.length === 0) return;
     if (invalidDirtyKeys.length > 0) {
       toast.error(
         'Check the highlighted values',
@@ -427,6 +398,8 @@ export function SettingsPage(): ReactNode {
   };
 
   const revokeSessions = async (): Promise<void> => {
+    if (revokingRef.current) return;
+    revokingRef.current = true;
     setRevoking(true);
     try {
       const result = await api.settings.revokeSessions();
@@ -436,6 +409,7 @@ export function SettingsPage(): ReactNode {
     } catch (cause) {
       toast.error('Could not revoke sessions', extractErrorMessage(cause));
     } finally {
+      revokingRef.current = false;
       setRevoking(false);
     }
   };
@@ -474,6 +448,8 @@ export function SettingsPage(): ReactNode {
   };
 
   const syncNow = async (): Promise<void> => {
+    if (syncingRef.current) return;
+    syncingRef.current = true;
     setSyncing(true);
     try {
       const result = await api.models.sync();
@@ -485,6 +461,7 @@ export function SettingsPage(): ReactNode {
     } catch (cause) {
       toast.error('Sync failed', extractErrorMessage(cause));
     } finally {
+      syncingRef.current = false;
       setSyncing(false);
     }
   };
@@ -624,15 +601,23 @@ export function SettingsPage(): ReactNode {
               variant="primary"
               icon={<Save className="h-4 w-4" aria-hidden />}
               loading={saving}
-              disabled={dirtyKeys.length === 0 || invalidDirtyKeys.length > 0}
-              title={invalidDirtyKeys.length > 0 ? 'Fix the highlighted values before saving.' : undefined}
+              disabled={draft === null || dirtyKeys.length === 0 || invalidDirtyKeys.length > 0}
+              title={
+                draft === null
+                  ? 'Waiting for the current settings to load.'
+                  : invalidDirtyKeys.length > 0
+                    ? 'Fix the highlighted values before saving.'
+                    : undefined
+              }
               onClick={() => void save()}
             >
-              {invalidDirtyKeys.length > 0
-                ? `${invalidDirtyKeys.length} invalid`
-                : dirtyKeys.length === 0
-                  ? 'Saved'
-                  : `Save ${dirtyKeys.length} change${dirtyKeys.length === 1 ? '' : 's'}`}
+              {draft === null
+                ? 'Loading settings'
+                : invalidDirtyKeys.length > 0
+                  ? `${invalidDirtyKeys.length} invalid`
+                  : dirtyKeys.length === 0
+                    ? 'Saved'
+                    : `Save ${dirtyKeys.length} change${dirtyKeys.length === 1 ? '' : 's'}`}
             </Button>
           </>
         }
@@ -943,12 +928,24 @@ export function SettingsPage(): ReactNode {
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[12.5px] font-medium t-fg">Dashboard password</span>
-              <Pill tone={passwordSet ? 'ok' : 'warn'}>
-                {passwordSet ? <Check className="h-3 w-3" aria-hidden /> : <TriangleAlert className="h-3 w-3" aria-hidden />}
-                {passwordSet ? 'Password set' : 'Default password'}
+              {/* A18: never advertise the built-in default before the security payload is
+                  known — a router whose password was changed must not be told otherwise. */}
+              <Pill tone={passwordState === 'set' ? 'ok' : passwordState === 'default' ? 'warn' : 'neutral'}>
+                {passwordState === 'set' ? (
+                  <Check className="h-3 w-3" aria-hidden />
+                ) : passwordState === 'default' ? (
+                  <TriangleAlert className="h-3 w-3" aria-hidden />
+                ) : null}
+                {passwordState === 'set'
+                  ? 'Password set'
+                  : passwordState === 'default'
+                    ? 'Default password'
+                    : resource.error
+                      ? 'Password state unavailable'
+                      : 'Checking password state'}
               </Pill>
             </div>
-            {!passwordSet ? (
+            {passwordState === 'default' ? (
               <p className="hint">No dashboard password is stored yet — the built-in default is active until you change it.</p>
             ) : null}
             <div className="space-y-3">

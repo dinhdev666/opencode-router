@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatAxisTime, formatCompact } from '../../lib/format';
 import { nearestSeriesIndex } from '../../lib/series';
+import { summariseSeries } from '../../lib/chart-summary';
 
 export interface AreaPoint {
   t: number;
@@ -203,6 +204,19 @@ export function AreaChart({
     [formatLabel, span],
   );
 
+  // A17: values must be readable without hovering; the accessible name carries totals,
+  // peak and the newest bucket while the pointer tooltip stays as a visual affordance.
+  const summary = useMemo(
+    () =>
+      summariseSeries(series, {
+        formatValue,
+        formatLabel: labelFor,
+        primaryLabel,
+        secondaryLabel,
+      }),
+    [series, formatValue, labelFor, primaryLabel, secondaryLabel],
+  );
+
   const hovered = hover !== null ? series[hover] ?? null : null;
 
   return (
@@ -215,7 +229,7 @@ export function AreaChart({
           height={height}
           viewBox={`0 0 ${Math.max(width, 1)} ${height}`}
           role="img"
-          aria-label={`${primaryLabel} over time`}
+          aria-label={summary}
           onMouseLeave={() => setHover(null)}
           onMouseMove={(event) => {
             const rect = event.currentTarget.getBoundingClientRect();

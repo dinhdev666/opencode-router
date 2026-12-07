@@ -40,6 +40,11 @@ const loginSource = readSource('pages/Login.tsx');
 const settingsSource = readSource('pages/Settings.tsx');
 const sidebarSource = readSource('components/layout/Sidebar.tsx');
 const setupBannerSource = readSource('components/SetupBanner.tsx');
+const hooksSource = readSource('lib/hooks.ts');
+const themeSource = readSource('lib/theme.ts');
+const toastSource = readSource('components/ui/Toast.tsx');
+const barsSource = readSource('components/charts/Bars.tsx');
+const donutSource = readSource('components/charts/Donut.tsx');
 
 /* ------------------------------------------------------------- CSS helpers */
 
@@ -488,7 +493,8 @@ describe('WEB-6 Settings save gate', () => {
     expect(settingsSource).toContain(
       'const invalidDirtyKeys = useMemo(() => dirtyKeys.filter((key) => fieldErrors[key]), [dirtyKeys, fieldErrors]);',
     );
-    expect(settingsSource).toContain('disabled={dirtyKeys.length === 0 || invalidDirtyKeys.length > 0}');
+    // A14 adds the payload gate; WEB-6 intent (only invalid *dirty* keys block Save) stays.
+    expect(settingsSource).toContain('disabled={draft === null || dirtyKeys.length === 0 || invalidDirtyKeys.length > 0}');
     expect(settingsSource).not.toContain('disabled={dirtyKeys.length === 0 || invalidKeys.length > 0}');
     expect(settingsSource).toContain('stored value');
     expect(settingsSource).toContain('changed setting(s) are outside the accepted range.');
@@ -590,5 +596,129 @@ describe('WEB-22 Logs sorting and permalink', () => {
     expect(logsSource).toContain('function SortHeader(');
     expect(logsSource).toContain('permalink={filterHref({ search: detail.data.log.id })}');
     expect(logsSource).toContain('aria-label={`Filter logs by request id ${log.id}`}');
+  });
+});
+
+/* --------------------------------------- A14 … A19 dashboard hardening batch */
+
+describe('A14 settings cannot PATCH client defaults over live settings', () => {
+  it('A14: the draft is gated on the loaded payload and Save is disabled until then', () => {
+    // The dirty-key derivation uses the *server* baseline, never `settings = server ?? DEFAULTS`.
+    expect(settingsSource).toContain('const dirtyKeys = useMemo(() => computeDirtyKeys(draft, serverSettings), [draft, serverSettings]);');
+    expect(settingsSource).toContain('if (!draft || !serverSettings || dirtyKeys.length === 0) return;');
+    // `patch()` cannot seed a draft before the payload exists.
+    expect(settingsSource).toContain('current === null || serverSettings === null ? current :');
+    expect(settingsSource).not.toContain('...(current ?? settings)');
+    // Save is not merely disabled: its label says the payload is still loading.
+    expect(settingsSource).toContain('disabled={draft === null || dirtyKeys.length === 0 || invalidDirtyKeys.length > 0}');
+    expect(settingsSource).toContain("'Waiting for the current settings to load.'");
+  });
+});
+
+describe('A15 Models switch keeps its new state after a successful PATCH', () => {
+  it('A15: the optimistic override survives until a refreshed payload agrees', () => {
+    expect(modelsSource).toContain('setEnabledOverrides((current) => reconcileEnabledOverrides(current, models));');
+    // The success path refreshes the resource instead of letting the 30 s poll catch up.
+    const toggle = /const toggleEnabled = async[\s\S]*?\n  \};/.exec(modelsSource)?.[0] ?? '';
+    expect(toggle).toContain('await api.models.update(model.id, { enabled });');
+    expect(toggle).toContain('resource.refresh();');
+    // The override is deleted only on the failure rollback, never in the `finally`.
+    expect(modelsSource.match(/delete next\[model\.id\]/g)?.length ?? 0).toBe(1);
+    expect(toggle.indexOf('delete next[model.id]')).toBeLessThan(toggle.indexOf('} finally {'));
+  });
+});
+
+describe('A16 copy failures are reported instead of faked', () => {
+  it('A16: useCopy resolves a boolean and tracks the failed state', () => {
+    expect(hooksSource).toContain('copyWithFallback(value, copyEnvironment())');
+    expect(hooksSource).toContain('setFailed(!ok)');
+    expect(hooksSource).toContain('return ok;');
+    expect(hooksSource).toContain('export interface CopyState');
+    expect(hooksSource).toContain('failed: boolean;');
+  });
+
+  it('A16: CopyButton/CopyableId surface the failure (the secret modal stays open)', () => {
+    expect(miscSource).toContain("toast.error('Copy failed'");
+    expect(miscSource).toContain('void copy(value).then((ok) => {');
+    // The rotated signing secret can only be dismissed by the explicit acknowledgement.
+    expect(settingsSource.match(/setNewSecret\(null\)/g)?.length ?? 0).toBe(1);
+    expect(settingsSource).toContain("setNewSecret(null);\n    setSecretInfo(null);");
+    expect(settingsSource).toContain("label=\"Copy secret\"");
+  });
+});
+
+describe('A17 charts expose values without hover', () => {
+  it('A17: every bar is a focusable labelled point and the chart carries a summary', () => {
+    expect(barsSource).toContain('summariseBars(data, formatValue)');
+    expect(barsSource).toContain('aria-label={`Bar chart — ${summary}`}');
+    expect(barsSource).toContain('tabIndex={0}');
+    expect(barsSource).toContain('aria-label={describeBar(datum, formatValue)}');
+    expect(barsSource).toContain('onFocus={() => setActive(index)}');
+    expect(barsSource).toContain('onBlur={() => setActive(null)}');
+    expect(barsSource).toContain('const summary = summariseBars(data, formatValue);');
+  });
+
+  it('A17: the area chart name carries totals/peak/latest and a hidden text fallback', () => {
+    expect(areaChartSource).toContain('summariseSeries(series, {');
+    expect(areaChartSource).toContain('aria-label={summary}');
+    expect(areaChartSource).toContain('const summary = useMemo(');
+    // The static, value-free label is gone.
+    expect(areaChartSource).not.toContain('aria-label={`${primaryLabel} over time`}');
+  });
+
+  it('A17: donut slices are focusable labelled points, not hover-only', () => {
+    expect(donutSource).toContain('role="img"');
+    expect(donutSource).toContain('tabIndex={0}');
+    expect(donutSource).toContain('aria-label={`${segment.slice.label}: ${formatValue(segment.slice.value)}');
+    expect(donutSource).toContain('onFocus={() => setActive(segment.index)}');
+  });
+});
+
+describe('A18 no default-password claim before the payload loads', () => {
+  it('A18: the pill has an unknown state until the settings payload arrives', () => {
+    expect(settingsSource).toContain("const passwordState: 'unknown' | 'set' | 'default' =");
+    expect(settingsSource).toContain("settingsView === null ? 'unknown' : passwordSet ? 'set' : 'default'");
+    expect(settingsSource).toContain("'Checking password state'");
+    // The warning copy only renders for the loaded, confirmed default-password state.
+    expect(settingsSource).toContain("{passwordState === 'default' ? (");
+    expect(settingsSource).not.toContain('{!passwordSet ? (');
+  });
+});
+
+describe('A19 small hardening batch', () => {
+  it('A19: the OS-theme listener is detached before it is replaced', () => {
+    expect(themeSource).toContain('let detachSystemTheme: (() => void) | null = null;');
+    expect(themeSource).toContain("media.removeEventListener('change', onChange)");
+    expect(themeSource).toContain('export function disposeTheme');
+    expect(themeSource).toContain('disposeTheme();\n  const stored = readStored();');
+    expect(themeSource).toContain("detachSystemTheme?.();\n  detachSystemTheme = null;");
+  });
+
+  it('A19: toast timers are cleared on eviction and auto-dismiss pauses on interaction', () => {
+    expect(toastSource).toContain('nextToasts(current, { id, tone, title, message }).visible');
+    expect(toastSource).toContain('for (const id of [...timers.current.keys()])');
+    expect(toastSource).toContain('timers.current.delete(id);');
+    expect(toastSource).toContain('onMouseEnter={() => pause(toast.id)}');
+    expect(toastSource).toContain('onMouseLeave={() => resume(toast.id)}');
+    expect(toastSource).toContain('onFocus={() => pause(toast.id)}');
+    expect(toastSource).toContain('entry.remainingMs = Math.max(0, entry.expiresAt - Date.now());');
+  });
+
+  it('A19: every previously unguarded busy mutation takes a same-tick in-flight ref', () => {
+    expect(modelsSource).toContain('const syncingRef = useRef(false);');
+    expect(modelsSource).toContain('const bulkRef = useRef(false);');
+    expect(modelsSource).toContain('if (syncingRef.current) return;');
+    expect(modelsSource.match(/if \(bulkRef\.current\) return;/g)?.length ?? 0).toBe(2);
+    expect(providersSource).toContain('const actionRef = useRef(false);');
+    expect(providersSource.match(/if \(actionRef\.current\) return;/g)?.length ?? 0).toBe(2);
+    expect(settingsSource).toContain('const syncingRef = useRef(false);');
+    expect(settingsSource).toContain('const revokingRef = useRef(false);');
+    expect(settingsSource).toContain('if (syncingRef.current) return;');
+    expect(settingsSource).toContain('if (revokingRef.current) return;');
+  });
+
+  it('A19: the Drawer backdrop dismissal is target-guarded like Modal', () => {
+    expect(drawerSource).toContain('if (event.target === event.currentTarget) onClose();');
+    expect(drawerSource).not.toContain('<div className="backdrop" onClick={onClose} aria-hidden />');
   });
 });

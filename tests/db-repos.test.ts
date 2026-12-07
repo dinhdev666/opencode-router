@@ -1,6 +1,10 @@
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AttemptRow, RequestLogRow } from '../src/types.js';
+import type { AppContext } from '../src/core/context.js';
+import { setDashboardPassword, verifyDashboardPassword } from '../src/core/seed.js';
 import { Repo } from '../src/db/repos.js';
+import { hashPassword } from '../src/util/crypto.js';
 import { createTestDb, type TestDb } from './helpers.js';
 
 let db: TestDb;
@@ -234,6 +238,139 @@ describe('repo: api key rotation', () => {
     expect(db.repo.findApiKeyByPlaintext(plaintext)).toBeNull();
     expect(db.repo.findApiKeyByPlaintext(replacement)?.id).toBe(row.id);
     expect(db.repo.rotateApiKey('missing', replacement)).toBeNull();
+  });
+});
+
+describe('repo: api key limits (C3)', () => {
+  it('defaults a new key to unlimited / every model and persists both fields', () => {
+    const { row, plaintext } = db.repo.createApiKey('laptop');
+    expect(row.rateLimitRpm).toBe(0);
+    expect(row.allowedModels).toEqual([]);
+    // Every read path maps the columns, not just the insert return value.
+    expect(db.repo.listApiKeys()[0]).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
+    expect(db.repo.getApiKey(row.id)).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
+    expect(db.repo.findApiKeyByPlaintext(plaintext)).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
+
+    const limited = db.repo.createApiKey('phone', { rateLimitRpm: 60, allowedModels: ['a/model'] });
+    expect(limited.row.rateLimitRpm).toBe(60);
+    expect(limited.row.allowedModels).toEqual(['a/model']);
+    // The column is a JSON array; a value with a quote/backslash must round-trip as data.
+    const awkward = ['weird"model', 'back\\slash'];
+    expect(db.repo.createApiKey('awkward', { allowedModels: awkward }).row.allowedModels).toEqual(awkward);
+  });
+
+  it('updates a budget/allowlist, keeps the stored value when a field is omitted and clears on []', () => {
+    const { row } = db.repo.createApiKey('laptop', { rateLimitRpm: 10, allowedModels: ['a/model', 'b/model'] });
+
+    // A name-only patch must not reset the limits.
+    expect(db.repo.updateApiKey(row.id, { name: 'renamed' })).toMatchObject({
+      name: 'renamed',
+      rateLimitRpm: 10,
+      allowedModels: ['a/model', 'b/model'],
+    });
+    // Each field moves independently.
+    expect(db.repo.updateApiKey(row.id, { rateLimitRpm: 0 })).toMatchObject({
+      rateLimitRpm: 0,
+      allowedModels: ['a/model', 'b/model'],
+    });
+    expect(db.repo.updateApiKey(row.id, { allowedModels: [] })).toMatchObject({
+      rateLimitRpm: 0,
+      allowedModels: [],
+    });
+    // Revoking/disabling keeps them too, and the row survives a reload.
+    db.repo.updateApiKey(row.id, { rateLimitRpm: 5, allowedModels: ['c/model'] });
+    db.repo.updateApiKey(row.id, { revoked: true, enabled: false });
+    expect(db.repo.getApiKey(row.id)).toMatchObject({ rateLimitRpm: 5, allowedModels: ['c/model'] });
+    expect(db.repo.updateApiKey('missing', { rateLimitRpm: 1 })).toBeNull();
+  });
+
+  it('keeps the limits across a rotation', () => {
+    const { row } = db.repo.createApiKey('laptop', { rateLimitRpm: 42, allowedModels: ['a/model'] });
+    const rotated = db.repo.rotateApiKey(row.id, 'okr-ffffffffffffffffffffffffffffffff');
+    expect(rotated).toMatchObject({
+      rateLimitRpm: 42,
+      allowedModels: ['a/model'],
+      keyPrefix: 'okr-ffff',
+    });
+  });
+
+  it('reads a malformed or legacy allowlist as an empty list instead of throwing', () => {
+    const columns = (db.handle.db.prepare('PRAGMA table_info(api_keys)').all() as Array<{ name: string }>).map(
+      (row) => row.name,
+    );
+    expect(columns).toContain('rate_limit_rpm');
+    expect(columns).toContain('allowed_models');
+
+    const insert = db.handle.db.prepare(
+      `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count,
+         last_used_at, created_at, revoked_at, rate_limit_rpm, allowed_models)
+       VALUES (?, ?, ?, ?, ?, 1, 0, NULL, ?, NULL, ?, ?)`,
+    );
+    // Each row is a value the mapper must survive: broken JSON, valid JSON of the wrong
+    // shape, a mixed-type array and SQL NULLs in both new columns.
+    insert.run('k-broken', 'broken', 'a'.repeat(64), 'okr-aaaa', 'aaaa', 1, 0, 'not json{');
+    insert.run('k-object', 'object', 'b'.repeat(64), 'okr-bbbb', 'bbbb', 0, 0, '{"model":"a"}');
+    insert.run('k-mixed', 'mixed', 'c'.repeat(64), 'okr-cccc', 'cccc', 5, 0, '["a/model",7,null,"b/model"]');
+    // The columns are NOT NULL, so SQL NULLs can only arrive from a foreign/older layout:
+    // a same-shaped scratch table proves the mapper also tolerates them.
+    const scratch = new DatabaseSync(':memory:');
+    scratch.exec(`CREATE TABLE api_keys (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL, key_prefix TEXT NOT NULL,
+      key_suffix TEXT NOT NULL, enabled INTEGER NOT NULL, request_count INTEGER NOT NULL,
+      last_used_at INTEGER, created_at INTEGER NOT NULL, revoked_at INTEGER,
+      rate_limit_rpm INTEGER, allowed_models TEXT)`);
+    scratch.exec(
+      `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count, created_at)
+       VALUES ('k-null', 'null', '${'d'.repeat(64)}', 'okr-dddd', 'dddd', 1, 0, 0)`,
+    );
+
+    const rows = new Map(db.repo.listApiKeys().map((key) => [key.id, key]));
+    expect(rows.get('k-broken')).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
+    expect(rows.get('k-object')).toMatchObject({ allowedModels: [] });
+    // Strings survive in order; the non-string entries are dropped rather than stringified.
+    expect(rows.get('k-mixed')).toMatchObject({ allowedModels: ['a/model', 'b/model'] });
+    try {
+      expect(new Repo(scratch).getApiKey('k-null')).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
+    } finally {
+      scratch.close();
+    }
+  });
+
+  it('carries both fields through restoreSnapshot and an exact re-export', () => {
+    const now = Date.now();
+    const withLimits = {
+      id: 'k-limited',
+      name: 'limited',
+      keyHash: 'e'.repeat(64),
+      keyPrefix: 'okr-eeee',
+      keySuffix: 'eeee',
+      enabled: true,
+      requestCount: 3,
+      lastUsedAt: null,
+      createdAt: now,
+      revokedAt: null,
+      rateLimitRpm: 120,
+      allowedModels: ['a/model', 'b/model'],
+    };
+    // A snapshot written before C3 has neither field and must still restore.
+    const legacy = { ...withLimits, id: 'k-legacy', name: 'legacy', keyHash: 'f'.repeat(64), rateLimitRpm: 0, allowedModels: [] };
+    db.repo.restoreSnapshot({ settings: {}, providers: [], models: [], apiKeys: [withLimits, legacy] });
+
+    expect(db.repo.getApiKey('k-limited')).toMatchObject({
+      rateLimitRpm: 120,
+      allowedModels: ['a/model', 'b/model'],
+      requestCount: 3,
+    });
+
+    // Re-importing the exported snapshot is byte-for-byte stable for both fields.
+    const exported = db.repo.listApiKeys();
+    db.repo.restoreSnapshot({ settings: {}, providers: [], models: [], apiKeys: exported });
+    expect(db.repo.listApiKeys()).toHaveLength(2);
+    expect(db.repo.getApiKey('k-limited')).toMatchObject({
+      rateLimitRpm: 120,
+      allowedModels: ['a/model', 'b/model'],
+    });
+    expect(db.repo.getApiKey('k-legacy')).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
   });
 });
 
@@ -577,5 +714,67 @@ describe('repo: enabled-model count (A6)', () => {
     db.repo.setModelsEnabled(['b'], true);
     expect(db.repo.countEnabledModels()).toBe(1);
     expect(db.repo.countEnabledModels()).toBe(db.repo.enabledModelIds().length);
+  });
+});
+
+describe('repo: restoreSnapshot keeps the dashboard credential (A11)', () => {
+  function authCtx(): AppContext {
+    return { repo: db.repo, config: { defaultDashboardPassword: '123456' } } as unknown as AppContext;
+  }
+
+  it('keeps the current hash when the snapshot omits it and the shipped default stays invalid', () => {
+    setDashboardPassword(authCtx(), 'operator-chosen');
+    const current = db.repo.getSetting('dashboard_password_hash');
+    expect(current).not.toBe('');
+
+    db.repo.restoreSnapshot({ settings: { max_retries: '4' }, providers: [], models: [], apiKeys: [] });
+
+    expect(db.repo.getSetting('dashboard_password_hash')).toBe(current);
+    expect(verifyDashboardPassword(authCtx(), 'operator-chosen')).toBe(true);
+    // The documented shipped default must not become valid again.
+    expect(verifyDashboardPassword(authCtx(), '123456')).toBe(false);
+  });
+
+  it('keeps the current hash when the snapshot carries an empty string', () => {
+    setDashboardPassword(authCtx(), 'operator-chosen');
+    const current = db.repo.getSetting('dashboard_password_hash');
+
+    db.repo.restoreSnapshot({
+      settings: { dashboard_password_hash: '' },
+      providers: [],
+      models: [],
+      apiKeys: [],
+    });
+
+    expect(db.repo.getSetting('dashboard_password_hash')).toBe(current);
+    expect(verifyDashboardPassword(authCtx(), 'operator-chosen')).toBe(true);
+    expect(verifyDashboardPassword(authCtx(), '123456')).toBe(false);
+  });
+
+  it('still installs an explicit snapshot hash', () => {
+    setDashboardPassword(authCtx(), 'operator-chosen');
+    const imported = hashPassword('imported-password');
+
+    db.repo.restoreSnapshot({
+      settings: { dashboard_password_hash: imported },
+      providers: [],
+      models: [],
+      apiKeys: [],
+    });
+
+    expect(db.repo.getSetting('dashboard_password_hash')).toBe(imported);
+    expect(verifyDashboardPassword(authCtx(), 'imported-password')).toBe(true);
+    expect(verifyDashboardPassword(authCtx(), 'operator-chosen')).toBe(false);
+  });
+});
+
+describe('repo: countActiveSessions (A8/A9)', () => {
+  it('counts only unexpired rows, unlike the 50-row listSessions page', () => {
+    db.repo.createSession({ id: 'live', ttlMs: 60_000, clientIp: null, userAgent: null });
+    db.repo.createSession({ id: 'expired', ttlMs: -1_000, clientIp: null, userAgent: null });
+
+    expect(db.repo.countActiveSessions()).toBe(1);
+    // The list is a page for the dashboard, not an active-session count.
+    expect(db.repo.listSessions()).toHaveLength(2);
   });
 });

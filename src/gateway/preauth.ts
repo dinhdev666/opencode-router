@@ -4,8 +4,10 @@ import type { ApiKeyRow } from '../types.js';
 import { uuid } from '../util/crypto.js';
 import { ApiError } from '../util/errors.js';
 import { authenticate } from './auth.js';
+import { createCorsPreflightHook, installCorsResponseHook } from './cors.js';
 import { sendApiError, surfaceForUrl } from './errors.js';
 import { currentAuthFailureThrottle } from './ip-throttle.js';
+import { currentKeyRateLimiter } from './key-limits.js';
 import { emitRequestStart, recordRequestLog } from './logging.js';
 
 /** Per-request state produced by the pre-body authentication hook. */
@@ -51,6 +53,14 @@ export function createPreAuthHook(ctx: AppContext) {
       return;
     }
     state.key = key;
+    // C3: the per-key request budget is enforced here, before the body is parsed, so a
+    // throttled key neither reads a body nor burns a provider attempt. It is an ordinary
+    // authenticated rejection: one `request_logs` row plus its paired start/end events.
+    const budget = currentKeyRateLimiter().consume(key.id, key.rateLimitRpm);
+    if (!budget.allowed) {
+      rejectRateLimited(ctx, request, reply, state, key, budget.retryAfterSeconds);
+      return;
+    }
     emitRequestStart(ctx, {
       id: state.requestId,
       ts: state.startedAt,
@@ -136,8 +146,56 @@ function rejectUnauthenticated(
   sendApiError(reply, surface, apiError, state.requestId);
 }
 
-/** Reads the state attached by `createPreAuthHook`, guarded for runtime safety. */
-export function gatewayState(request: FastifyRequest): GatewayRequestState {
+/**
+ * C3: refuses an authenticated request whose key exhausted its per-minute budget. Unlike
+ * the auth-failure throttle this is a real client request, so it keeps the ordinary
+ * one-row/one-event-pair accounting (and the `Retry-After` header a client should honour).
+ */
+function rejectRateLimited(
+  ctx: AppContext,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  state: GatewayRequestState,
+  key: ApiKeyRow,
+  retryAfterSeconds: number,
+): void {
+  const surface = surfaceForUrl(request.url);
+  const userAgent = request.headers['user-agent'];
+  const apiError = new ApiError(
+    'rate_limit_error',
+    `Request limit reached for this API key (${key.rateLimitRpm} requests/minute). Retry in ${retryAfterSeconds}s.`,
+    { status: 429, code: 'rate_limit_exceeded' },
+  );
+  reply.header('retry-after', String(retryAfterSeconds));
+  emitRequestStart(ctx, {
+    id: state.requestId,
+    ts: state.startedAt,
+    surface,
+    model: null,
+    stream: false,
+    keyName: key.name,
+  });
+  recordRequestLog(ctx, {
+    requestId: state.requestId,
+    startedAt: state.startedAt,
+    key,
+    model: null,
+    surface,
+    stream: false,
+    status: apiError.status,
+    ok: false,
+    errorCode: apiError.code ?? apiError.type,
+    errorMessage: apiError.message,
+    ttfbMs: null,
+    attempts: 0,
+    clientIp: request.ip ?? null,
+    userAgent: typeof userAgent === 'string' ? userAgent : null,
+  });
+  state.logged = true;
+  sendApiError(reply, surface, apiError, state.requestId);
+}
+
+/** Reads the state attached by `createPreAuthHook`, guarded for runtime safety. */export function gatewayState(request: FastifyRequest): GatewayRequestState {
   const state = request.gateway;
   if (!state) {
     throw new ApiError('api_error', 'Gateway request state is missing.', {
@@ -155,6 +213,12 @@ export function gatewayState(request: FastifyRequest): GatewayRequestState {
  * when the client body is not valid UTF-8.
  */
 export function installGatewayHooks(scope: FastifyInstance, ctx: AppContext): void {
+  // C1: an allowlisted-origin OPTIONS preflight is answered here, before every other
+  // gateway hook: browsers send no API key on a preflight, and counting it as a client
+  // request would inflate activeRequests/request_logs for requests nobody made. Sending
+  // the reply marks the reply `sent`, which stops the remaining onRequest hooks, so the
+  // counter, the API-key check and the log row never run for a preflight.
+  scope.addHook('onRequest', createCorsPreflightHook(ctx));
   // A-03: the whole gateway lifecycle (models routes and pre-attempt rejections
   // included) is bracketed by exactly one inc/dec pair. The counting hook runs
   // before authentication so a rejected request is still counted while in flight.
@@ -171,6 +235,11 @@ export function installGatewayHooks(scope: FastifyInstance, ctx: AppContext): vo
     reply.raw.once('close', release);
   });
   scope.addHook('onRequest', createPreAuthHook(ctx));
+
+  // C1: every non-hijacked `/v1/*` answer (auth/validation errors included) echoes the
+  // allowlisted origin together with `vary: origin`; the hijacked buffered/streamed
+  // proxied replies add the same headers to the head they write themselves.
+  installCorsResponseHook(scope, ctx);
 
   // Encapsulated to this scope: admin keeps its own lenient parser.
   scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (request, body, done) => {

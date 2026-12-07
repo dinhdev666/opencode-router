@@ -361,6 +361,296 @@ describe('POST /admin/api/settings/import', () => {
   });
 });
 
+/* ------------------------------------------------------------------------- C3 */
+
+interface KeyBody {
+  key: {
+    id: string;
+    name: string;
+    rateLimitRpm: number;
+    allowedModels: string[];
+  };
+}
+
+/** Reads an error body without assuming its shape beyond the documented `{error}`. */
+function errorOf(response: LightMyRequestResponse): { code: string; message: string } {
+  const body = JSON.parse(response.body) as { error: { code: string; message: string } };
+  return body.error;
+}
+
+const MODELS = ['opencode/flint-40b-free', 'opencode/hy4-flash-free'];
+
+describe('C3: POST /admin/api/keys limits', () => {
+  it('returns both fields on every read path and defaults to unlimited / all models', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+
+    const created = await app.request('POST', '/admin/api/keys', { name: 'laptop' }, cookie);
+    expect(created.statusCode, created.body).toBe(200);
+    expect((JSON.parse(created.body) as KeyBody).key).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
+
+    const list = await app.request('GET', '/admin/api/keys', undefined, cookie);
+    const listed = JSON.parse(list.body) as { keys: KeyBody['key'][] };
+    expect(listed.keys).toHaveLength(1);
+    expect(listed.keys[0]).toMatchObject({ name: 'laptop', rateLimitRpm: 0, allowedModels: [] });
+    // The plaintext (or any hash material) is still never part of a key view.
+    expect(list.body).not.toContain('keyHash');
+    expect(list.body).not.toContain('plaintext');
+  });
+
+  it('accepts the rpm boundaries 0..100000 and stores the exact numbers', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    for (const rateLimitRpm of [0, 1, 100_000]) {
+      const response = await app.request(
+        'POST',
+        '/admin/api/keys',
+        { name: `key-${rateLimitRpm}`, rateLimitRpm },
+        cookie,
+      );
+      expect(response.statusCode, `rpm ${rateLimitRpm}: ${response.body}`).toBe(200);
+      expect((JSON.parse(response.body) as KeyBody).key.rateLimitRpm).toBe(rateLimitRpm);
+    }
+    // A numeric string is accepted by the shared integer validator and canonicalized.
+    const stringy = await app.request('POST', '/admin/api/keys', { name: 'stringy', rateLimitRpm: '60' }, cookie);
+    expect(stringy.statusCode, stringy.body).toBe(200);
+    expect((JSON.parse(stringy.body) as KeyBody).key.rateLimitRpm).toBe(60);
+  });
+
+  it('refuses an out-of-range, fractional or non-numeric budget and echoes no rejected value', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    const cases: unknown[] = [100_001, -1, 1.5, 'lots', Number.POSITIVE_INFINITY, true, null, {}];
+    for (const rateLimitRpm of cases) {
+      const response = await app.request('POST', '/admin/api/keys', { name: 'bad', rateLimitRpm }, cookie);
+      expect(response.statusCode, `rpm ${String(rateLimitRpm)}: ${response.body}`).toBe(400);
+      const error = errorOf(response);
+      expect(error.code).toBe('invalid_request');
+      // The rejected value must not come back in the message (no echo, no stack trace).
+      expect(error.message).not.toContain('100001');
+      expect(error.message).not.toContain('1.5');
+      expect(error.message).not.toContain('lots');
+      expect(error.message).not.toMatch(/\bat .*\.ts:\d+/);
+    }
+    expect(app.repo.listApiKeys()).toHaveLength(0);
+  });
+
+  it('accepts 200 exact model ids, collapses duplicates and rejects 201', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    const many = Array.from({ length: 200 }, (_, index) => `model/${index}`);
+
+    const ok = await app.request(
+      'POST',
+      '/admin/api/keys',
+      { name: 'many', rateLimitRpm: 10, allowedModels: many },
+      cookie,
+    );
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect((JSON.parse(ok.body) as KeyBody).key.allowedModels).toEqual(many);
+
+    const tooMany = await app.request(
+      'POST',
+      '/admin/api/keys',
+      { name: 'too-many', allowedModels: [...many, 'model/extra'] },
+      cookie,
+    );
+    expect(tooMany.statusCode).toBe(400);
+    expect(errorOf(tooMany).code).toBe('invalid_request');
+
+    const duplicate = await app.request(
+      'POST',
+      '/admin/api/keys',
+      { name: 'dup', allowedModels: [...MODELS, MODELS[0]!, MODELS[1]!] },
+      cookie,
+    );
+    expect(duplicate.statusCode, duplicate.body).toBe(200);
+    expect((JSON.parse(duplicate.body) as KeyBody).key.allowedModels).toEqual(MODELS);
+  });
+
+  it('refuses malformed allowlist entries without echoing the rejected id', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    const oversized = 'm'.repeat(201);
+    const cases: Array<[string, unknown]> = [
+      ['not an array', 'model/a'],
+      ['non-string entry', ['model/a', 7]],
+      ['empty id', ['']],
+      ['whitespace-only id', ['   ']],
+      ['control characters', ['model/a\u0000b']],
+      ['newline in id', ['model/a\nb']],
+      ['oversized id', [oversized]],
+    ];
+    for (const [label, allowedModels] of cases) {
+      const response = await app.request('POST', '/admin/api/keys', { name: 'bad', allowedModels }, cookie);
+      expect(response.statusCode, `${label}: ${response.body}`).toBe(400);
+      expect(errorOf(response).code, label).toBe('invalid_request');
+      expect(response.body, label).not.toContain(oversized);
+      expect(response.body, label).not.toContain('model/a');
+    }
+    expect(app.repo.listApiKeys()).toHaveLength(0);
+  });
+});
+
+describe('C3: PATCH /admin/api/keys/:id limits', () => {
+  it('sets, keeps and clears both fields independently', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    const created = await app.request('POST', '/admin/api/keys', { name: 'laptop' }, cookie);
+    const id = (JSON.parse(created.body) as KeyBody).key.id;
+
+    const limits = await app.request(
+      'PATCH',
+      `/admin/api/keys/${id}`,
+      { rateLimitRpm: 120, allowedModels: MODELS },
+      cookie,
+    );
+    expect(limits.statusCode, limits.body).toBe(200);
+    expect((JSON.parse(limits.body) as KeyBody).key).toMatchObject({ rateLimitRpm: 120, allowedModels: MODELS });
+
+    // A rename-only PATCH must not reset the limits.
+    const renamed = await app.request('PATCH', `/admin/api/keys/${id}`, { name: 'renamed' }, cookie);
+    expect(renamed.statusCode, renamed.body).toBe(200);
+    expect((JSON.parse(renamed.body) as KeyBody).key).toMatchObject({
+      name: 'renamed',
+      rateLimitRpm: 120,
+      allowedModels: MODELS,
+    });
+
+    // An explicit empty array clears the allowlist; rpm 0 goes back to unlimited.
+    const cleared = await app.request(
+      'PATCH',
+      `/admin/api/keys/${id}`,
+      { rateLimitRpm: 0, allowedModels: [] },
+      cookie,
+    );
+    expect(cleared.statusCode, cleared.body).toBe(200);
+    expect((JSON.parse(cleared.body) as KeyBody).key).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
+
+    // The stored row is what the next GET returns.
+    const list = await app.request('GET', '/admin/api/keys', undefined, cookie);
+    expect((JSON.parse(list.body) as { keys: KeyBody['key'][] }).keys[0]).toMatchObject({
+      rateLimitRpm: 0,
+      allowedModels: [],
+    });
+  });
+
+  it('refuses invalid limits on PATCH and leaves the stored row untouched', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    const created = await app.request(
+      'POST',
+      '/admin/api/keys',
+      { name: 'laptop', rateLimitRpm: 30, allowedModels: MODELS },
+      cookie,
+    );
+    const id = (JSON.parse(created.body) as KeyBody).key.id;
+
+    for (const patch of [
+      { rateLimitRpm: 100_001 },
+      { rateLimitRpm: -1 },
+      { rateLimitRpm: 2.5 },
+      { allowedModels: 'model/a' },
+      { allowedModels: ['m'.repeat(201)] },
+      { allowedModels: Array.from({ length: 201 }, (_, index) => `model/${index}`) },
+    ]) {
+      const response = await app.request('PATCH', `/admin/api/keys/${id}`, patch, cookie);
+      expect(response.statusCode, `${JSON.stringify(patch).slice(0, 60)}: ${response.body}`).toBe(400);
+      expect(errorOf(response).code).toBe('invalid_request');
+    }
+    expect(app.repo.getApiKey(id)).toMatchObject({ rateLimitRpm: 30, allowedModels: MODELS });
+    expect(app.repo.updateApiKey('missing', { rateLimitRpm: 1 })).toBeNull();
+  });
+});
+
+describe('C3: snapshot import/export carries the key limits', () => {
+  it('exports both fields and re-imports them unchanged, through the same validators', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    const created = await app.request(
+      'POST',
+      '/admin/api/keys',
+      { name: 'laptop', rateLimitRpm: 120, allowedModels: MODELS },
+      cookie,
+    );
+    expect(created.statusCode, created.body).toBe(200);
+
+    const { snapshot } = await exportSnapshot(app, cookie);
+    expect(snapshot.apiKeys).toHaveLength(1);
+    expect(snapshot.apiKeys[0]).toMatchObject({ name: 'laptop', rateLimitRpm: 120, allowedModels: MODELS });
+
+    // Drift away from the snapshot, then restore it.
+    const id = (JSON.parse(created.body) as KeyBody).key.id;
+    app.repo.updateApiKey(id, { rateLimitRpm: 0, allowedModels: [] });
+    const imported = await app.request(
+      'POST',
+      '/admin/api/settings/import',
+      { password: PASSWORD, data: snapshot },
+      cookie,
+    );
+    expect(imported.statusCode, imported.body).toBe(200);
+    expect(app.repo.getApiKey(id)).toMatchObject({ rateLimitRpm: 120, allowedModels: MODELS });
+
+    // A re-export matches the original snapshot for both fields: stable round-trip.
+    const { snapshot: again } = await exportSnapshot(app, cookie);
+    expect(again.apiKeys[0]).toMatchObject({ rateLimitRpm: 120, allowedModels: MODELS });
+  });
+
+  it('refuses an imported snapshot with limits the routes would reject', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    const created = await app.request(
+      'POST',
+      '/admin/api/keys',
+      { name: 'laptop', rateLimitRpm: 60, allowedModels: MODELS },
+      cookie,
+    );
+    const id = (JSON.parse(created.body) as KeyBody).key.id;
+    const { snapshot } = await exportSnapshot(app, cookie);
+
+    const broken = [
+      { ...snapshot.apiKeys[0]!, rateLimitRpm: 100_001 },
+      { ...snapshot.apiKeys[0]!, rateLimitRpm: 1.5 },
+      { ...snapshot.apiKeys[0]!, allowedModels: 'model/a' },
+      { ...snapshot.apiKeys[0]!, allowedModels: Array.from({ length: 201 }, (_, index) => `model/${index}`) },
+      { ...snapshot.apiKeys[0]!, allowedModels: ['m'.repeat(201)] },
+      { ...snapshot.apiKeys[0]!, allowedModels: ['model/a\u0000b'] },
+    ];
+    for (const apiKey of broken) {
+      const response = await app.request(
+        'POST',
+        '/admin/api/settings/import',
+        { password: PASSWORD, data: { ...snapshot, apiKeys: [apiKey] } },
+        cookie,
+      );
+      expect(response.statusCode, response.body).toBe(400);
+      expect(errorOf(response).code).toBe('invalid_request');
+      // The rejected snapshot changed nothing.
+      expect(app.repo.getApiKey(id)).toMatchObject({ rateLimitRpm: 60, allowedModels: MODELS });
+    }
+  });
+
+  it('accepts a pre-C3 snapshot whose keys omit the fields (unlimited / all models)', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    await app.request('POST', '/admin/api/keys', { name: 'laptop' }, cookie);
+    const { snapshot } = await exportSnapshot(app, cookie);
+
+    const legacyKeys = snapshot.apiKeys.map((key) => {
+      const { rateLimitRpm: _rpm, allowedModels: _models, ...rest } = key;
+      return rest;
+    });
+    const response = await app.request(
+      'POST',
+      '/admin/api/settings/import',
+      { password: PASSWORD, data: { ...snapshot, apiKeys: legacyKeys } },
+      cookie,
+    );
+    expect(response.statusCode, response.body).toBe(200);
+    expect(app.repo.listApiKeys()[0]).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
+  });
+});
+
 describe('GET /admin/api/logs/:id (minimal logging)', () => {
   it('reconstructs the single-attempt timeline for a first-attempt success', async () => {
     const app = await buildApp();

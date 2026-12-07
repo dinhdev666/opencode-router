@@ -12,8 +12,10 @@
 export const AUTH_FAILURE_BUCKET_CAPACITY = 20;
 /** One token is restored per second, i.e. 60 unauthenticated rejections per minute. */
 export const AUTH_FAILURE_REFILL_MS = 1_000;
-/** Upper bound on tracked IPs; the map is pruned with full buckets when exceeded. */
-const MAX_TRACKED_IPS = 4_096;
+/** Upper bound on tracked IPs; the map is swept and hard-capped when exceeded (A4). */
+export const MAX_TRACKED_IPS = 4_096;
+/** Entries examined per sweep, so pruning stays amortised O(1) per `consume()`. */
+const PRUNE_SCAN_BUDGET = 16;
 
 interface Bucket {
   tokens: number;
@@ -62,13 +64,32 @@ export class IpFailureThrottle {
     this.buckets.clear();
   }
 
+  /** Test seam: number of tracked IP buckets (A4 bounds this to `MAX_TRACKED_IPS`). */
+  size(): number {
+    return this.buckets.size;
+  }
+
+  /**
+   * A4: a bucket that would already be fully refilled is indistinguishable from a fresh
+   * one, so it can be evicted. The refill is recomputed here because `tokens` is only
+   * refreshed inside `consume()`; the old `tokens >= capacity` predicate could therefore
+   * never match a bucket that had consumed a single token, and the map grew without bound.
+   * The sweep examines a bounded number of entries per call and a hard cap evicts the
+   * oldest buckets (the Map is insertion-ordered) when the sweep could not free enough.
+   */
   private prune(now: number): void {
-    if (this.buckets.size <= MAX_TRACKED_IPS) return;
+    let examined = 0;
     for (const [key, bucket] of this.buckets) {
-      if (now - bucket.updatedAt >= this.refillMs && bucket.tokens >= this.capacity) {
-        this.buckets.delete(key);
-      }
-      if (this.buckets.size <= MAX_TRACKED_IPS) return;
+      if (examined >= PRUNE_SCAN_BUDGET) break;
+      examined += 1;
+      const refilled =
+        bucket.tokens + Math.max(0, now - bucket.updatedAt) / this.refillMs >= this.capacity;
+      if (refilled) this.buckets.delete(key);
+    }
+    while (this.buckets.size > MAX_TRACKED_IPS) {
+      const oldest = this.buckets.keys().next();
+      if (oldest.done === true) break;
+      this.buckets.delete(oldest.value);
     }
   }
 }

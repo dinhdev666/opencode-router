@@ -24,78 +24,24 @@ import { useReadiness } from '../lib/readiness';
 import { api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useDebounced, useResource } from '../lib/hooks';
 import { isAllSelected, pruneSelection } from '../lib/selection';
+import { reconcileEnabledOverrides } from '../lib/model-overrides';
+import {
+  EMPTY_FORM,
+  buildPayload,
+  formFromModel,
+  toggleValue,
+  withEfforts,
+  type ModelForm,
+} from '../lib/model-form';
 import { formatCompact, formatNumber, formatRelative, titleCase } from '../lib/format';
 import {
-  DEFAULT_MODEL_CAPABILITIES,
-  DEFAULT_MODEL_REASONING,
   EFFORT_LEVELS,
   IO_MODALITIES,
-  type ModelPatch,
   type ModelRow,
 } from '../lib/types';
 
 type EnabledFilter = 'all' | 'enabled' | 'disabled';
 type SourceFilter = 'all' | 'sync' | 'manual';
-
-interface ModelForm {
-  id: string;
-  name: string;
-  contextLength: string;
-  maxOutputTokens: string;
-  tools: boolean;
-  temperature: boolean;
-  input: string[];
-  output: string[];
-  reasoningSupported: boolean;
-  efforts: string[];
-  defaultEffort: string;
-  enabled: boolean;
-}
-
-const EMPTY_FORM: ModelForm = {
-  id: '',
-  name: '',
-  contextLength: '',
-  maxOutputTokens: '',
-  tools: DEFAULT_MODEL_CAPABILITIES.tools,
-  temperature: DEFAULT_MODEL_CAPABILITIES.temperature,
-  input: [...DEFAULT_MODEL_CAPABILITIES.input],
-  output: [...DEFAULT_MODEL_CAPABILITIES.output],
-  reasoningSupported: DEFAULT_MODEL_REASONING.supported,
-  efforts: [],
-  defaultEffort: '',
-  enabled: true,
-};
-
-function formFromModel(model: ModelRow): ModelForm {
-  return {
-    id: model.id,
-    name: model.name,
-    contextLength: model.contextLength === null ? '' : String(model.contextLength),
-    maxOutputTokens: model.maxOutputTokens === null ? '' : String(model.maxOutputTokens),
-    tools: model.capabilities.tools,
-    temperature: model.capabilities.temperature,
-    input: [...model.capabilities.input],
-    output: [...model.capabilities.output],
-    reasoningSupported: model.reasoning.supported,
-    efforts: [...model.reasoning.efforts],
-    defaultEffort: model.reasoning.defaultEffort ?? '',
-    enabled: model.enabled,
-  };
-}
-
-function toggleValue(list: string[], value: string): string[] {
-  return list.includes(value) ? list.filter((entry) => entry !== value) : [...list, value];
-}
-
-/**
- * Keeps the form consistent: the default effort must always be one of the supported
- * efforts, otherwise the `<select>` shows "Provider default" while a stale value is sent.
- */
-function withEfforts(form: ModelForm, efforts: string[]): ModelForm {
-  const defaultEffort = form.defaultEffort && !efforts.includes(form.defaultEffort) ? '' : form.defaultEffort;
-  return { ...form, efforts, defaultEffort };
-}
 
 export function ModelsPage(): ReactNode {
   useDocumentTitle('Models · OpenCode Router');
@@ -130,8 +76,11 @@ export function ModelsPage(): ReactNode {
   const [enabledOverrides, setEnabledOverrides] = useState<Record<string, boolean>>({});
   /** WEB-4: programmatic/stale-closure re-entry guard for the modal save. */
   const savingRef = useRef(false);
+  /** A19: same-tick double dispatch guards for sync/bulk/delete (render state lags a tick). */
+  const syncingRef = useRef(false);
+  const bulkRef = useRef(false);
 
-  const models = resource.data?.models ?? [];
+  const models = useMemo(() => resource.data?.models ?? [], [resource.data]);
   // The sync picker needs `enabled`, which GET /models does not carry.
   const providerResource = useResource((signal) => api.providers.list(signal), []);
   const providerOptions = providerResource.data?.providers ?? [];
@@ -156,6 +105,12 @@ export function ModelsPage(): ReactNode {
     [filtered, safePage, pageSize],
   );
   const enabledCount = models.filter((model) => enabledOverrides[model.id] ?? model.enabled).length;
+
+  // A15: the override outlives the PATCH response; it is dropped only once a refreshed
+  // payload actually reports the value the operator set (a stale poll keeps it alive).
+  useEffect(() => {
+    setEnabledOverrides((current) => reconcileEnabledOverrides(current, models));
+  }, [models]);
 
   const visibleIds = useMemo(() => pageRows.map((model) => model.id), [pageRows]);
   const allPageSelected = isAllSelected([...selected], visibleIds);
@@ -230,31 +185,6 @@ export function ModelsPage(): ReactNode {
     setErrors({});
   };
 
-  const buildPayload = (draft: ModelForm): ModelPatch => {
-    const capabilities = {
-      tools: draft.tools,
-      temperature: draft.temperature,
-      input: draft.input.length > 0 ? draft.input : ['text'],
-      output: draft.output.length > 0 ? draft.output : ['text'],
-    };
-    const reasoning = {
-      supported: draft.reasoningSupported,
-      efforts: draft.reasoningSupported ? draft.efforts : [],
-      defaultEffort:
-        draft.reasoningSupported && draft.defaultEffort && draft.efforts.includes(draft.defaultEffort)
-          ? draft.defaultEffort
-          : null,
-    };
-    return {
-      name: draft.name.trim() || draft.id.trim(),
-      contextLength: draft.contextLength.trim() ? Number(draft.contextLength) : null,
-      maxOutputTokens: draft.maxOutputTokens.trim() ? Number(draft.maxOutputTokens) : null,
-      capabilities,
-      reasoning,
-      enabled: draft.enabled,
-    };
-  };
-
   const save = async (): Promise<void> => {
     // WEB-4: two clicks (or click + Enter) in one render tick must not both POST/PATCH.
     if (savingRef.current) return;
@@ -292,6 +222,8 @@ export function ModelsPage(): ReactNode {
   };
 
   const sync = async (): Promise<void> => {
+    if (syncingRef.current) return;
+    syncingRef.current = true;
     setSyncing(true);
     try {
       const result = await api.models.sync(syncProvider || undefined);
@@ -305,13 +237,16 @@ export function ModelsPage(): ReactNode {
     } catch (cause) {
       toast.error('Sync failed', extractErrorMessage(cause));
     } finally {
+      syncingRef.current = false;
       setSyncing(false);
     }
   };
 
   const runBulk = async (action: 'enable' | 'disable' | 'delete'): Promise<void> => {
+    if (bulkRef.current) return;
     const ids = [...selected];
     if (ids.length === 0) return;
+    bulkRef.current = true;
     setBulkBusy(true);
     try {
       const result = await api.models.bulk(action, ids);
@@ -323,12 +258,15 @@ export function ModelsPage(): ReactNode {
     } catch (cause) {
       toast.error('Bulk action failed', extractErrorMessage(cause));
     } finally {
+      bulkRef.current = false;
       setBulkBusy(false);
     }
   };
 
   const removeOne = async (): Promise<void> => {
+    if (bulkRef.current) return;
     if (!deleteTarget) return;
+    bulkRef.current = true;
     setBulkBusy(true);
     try {
       await api.models.remove(deleteTarget.id);
@@ -339,6 +277,7 @@ export function ModelsPage(): ReactNode {
     } catch (cause) {
       toast.error('Delete failed', extractErrorMessage(cause));
     } finally {
+      bulkRef.current = false;
       setBulkBusy(false);
     }
   };
@@ -350,19 +289,23 @@ export function ModelsPage(): ReactNode {
     setEnabledOverrides((current) => ({ ...current, [model.id]: enabled }));
     try {
       await api.models.update(model.id, { enabled });
+      // A15: refresh the payload, but keep the override until reconciliation sees the
+      // server agree with it. Dropping it here (the old `finally`) re-rendered the
+      // pre-PATCH row and visibly flipped the switch back for up to one poll interval.
+      resource.refresh();
       refreshReadiness();
     } catch (cause) {
       toast.error('Update failed', extractErrorMessage(cause));
       resource.refresh();
+      setEnabledOverrides((current) => {
+        const next = { ...current };
+        delete next[model.id];
+        return next;
+      });
     } finally {
       setEnabledPending((current) => {
         const next = new Set(current);
         next.delete(model.id);
-        return next;
-      });
-      setEnabledOverrides((current) => {
-        const next = { ...current };
-        delete next[model.id];
         return next;
       });
     }

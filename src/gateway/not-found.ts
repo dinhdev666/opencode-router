@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
-import { ApiError } from '../util/errors.js';
+import { ApiError, unknownEndpointMessage } from '../util/errors.js';
 import { sendApiError, surfaceForUrl } from './errors.js';
 import { recordRequestLog } from './logging.js';
 import { gatewayState } from './preauth.js';
@@ -22,6 +22,7 @@ const KNOWN_GATEWAY_ROUTES: readonly KnownRoute[] = [
   { match: (path) => path === '/v1/responses/input_tokens', methods: ['POST'] },
   { match: (path) => path === '/v1/messages', methods: ['POST'] },
   { match: (path) => path === '/v1/messages/count_tokens', methods: ['POST'] },
+  { match: (path) => path === '/v1/embeddings', methods: ['POST'] },
   { match: (path) => path === '/v1/models', methods: ['GET', 'HEAD'] },
   { match: (path) => path.startsWith('/v1/models/'), methods: ['GET', 'HEAD'] },
 ];
@@ -52,7 +53,7 @@ export function registerUnknownGatewayRoutes(app: FastifyInstance, ctx: AppConte
     const allowed = knownMethodsFor(path);
     const error =
       allowed === null
-        ? new ApiError('not_found_error', `Unknown endpoint: ${request.method} ${request.url}`, {
+        ? new ApiError('not_found_error', unknownEndpointMessage(request.method, request.url), {
             code: 'unknown_endpoint',
           })
         : new ApiError(

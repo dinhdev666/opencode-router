@@ -1,9 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AttemptRow, RequestLogRow } from '../src/types.js';
+import { buildDiagnostics } from '../src/admin/diagnostics.js';
+import type { AppContext } from '../src/core/context.js';
 import { openDatabase, type DbHandle } from '../src/db/index.js';
 import { Repo } from '../src/db/repos.js';
 import { SCHEMA_SQL, SCHEMA_VERSION } from '../src/db/schema.js';
@@ -467,12 +470,157 @@ describe('A8: schema indexes are applied idempotently', () => {
     }
   });
 
-  it('ships SCHEMA_VERSION 2 for the two new indexes', () => {
-    expect(SCHEMA_VERSION).toBe(2);
+  it('ships at least generation 2 with the two predicate indexes', () => {
+    // The exact generation moves with every migration (C3 shipped 3); these two indexes
+    // were introduced by generation 2 and must survive later bumps.
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(2);
     expect(SCHEMA_SQL).toContain('CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions (last_seen_at DESC);');
     expect(SCHEMA_SQL).toContain(
       'CREATE INDEX IF NOT EXISTS idx_request_logs_ts_provider ON request_logs (ts, provider_id);',
     );
+  });
+});
+
+/* ------------------------------------------------------------------------ A13 */
+
+describe('A13: a newer data file keeps its schema version', () => {
+  it('does not re-stamp a higher user_version and diagnostics reports the mismatch', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'okr-a13-'));
+    const config = testConfig(dir);
+    try {
+      const first = openDatabase(config);
+      first.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+      first.db.close();
+
+      // Before the fix the second open stamped the file back down to SCHEMA_VERSION and
+      // `/diagnostics` reported `version.schema: ok` for a schema this build cannot read.
+      const second = openDatabase(config);
+      try {
+        const version = Object.values(second.db.prepare('PRAGMA user_version').get() as Record<string, unknown>);
+        expect(version).toContain(SCHEMA_VERSION + 1);
+
+        const ctx = { repo: new Repo(second.db), config, db: second } as unknown as AppContext;
+        const check = buildDiagnostics(ctx).checks.find((entry) => entry.id === 'version.schema');
+        expect(check?.status).toBe('warn');
+        expect(check?.detail).toContain(String(SCHEMA_VERSION + 1));
+        expect(check?.detail).toMatch(/newer/i);
+      } finally {
+        second.db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/* ------------------------------------------------------------------------ C3 */
+
+/**
+ * `SCHEMA_SQL` with the generation-3 `api_keys` columns removed, so a test can build the
+ * data file the previous release left behind (`CREATE TABLE IF NOT EXISTS` would otherwise
+ * create them, and the migration would have nothing to do).
+ */
+const SCHEMA_SQL_V2 = SCHEMA_SQL.replace(
+  /revoked_at    INTEGER,\n  -- C3: per-key request budget[\s\S]*?allowed_models TEXT NOT NULL DEFAULT '\[\]'\n\);/,
+  'revoked_at    INTEGER\n);',
+);
+/** `PRAGMA table_info(api_keys)` column names. */
+function apiKeyColumns(handle: DbHandle): string[] {
+  const rows = handle.db.prepare('PRAGMA table_info(api_keys)').all() as Array<{ name: string }>;
+  return rows.map((row) => row.name);
+}
+
+function userVersionOf(handle: DbHandle): number {
+  const row = handle.db.prepare('PRAGMA user_version').get() as Record<string, unknown>;
+  return Number(Object.values(row)[0]);
+}
+
+describe('C3: api_keys limits migrate an existing database (generation 3)', () => {
+  it('adds the two columns to a v2 file without touching its rows, then stays a no-op', () => {
+    // The fixture must actually be generation 2, or the test would migrate nothing.
+    expect(SCHEMA_SQL_V2).not.toContain('rate_limit_rpm');
+    expect(SCHEMA_SQL_V2).toContain('CREATE TABLE IF NOT EXISTS api_keys (');
+    const dir = mkdtempSync(join(tmpdir(), 'okr-c3-migrate-'));
+    const config = testConfig(dir);
+    try {
+      // 1. Build the v2 file: pre-migration schema plus one populated key row.
+      const v2 = new DatabaseSync(config.dbPath);
+      v2.exec(SCHEMA_SQL_V2);
+      v2.prepare('PRAGMA user_version = 2').run();
+      v2
+        .prepare(
+          `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count,
+             last_used_at, created_at, revoked_at)
+           VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, NULL)`,
+        )
+        .run('k-legacy', 'legacy', 'a'.repeat(64), 'okr-aaaa', 'aaaa', 7, 1_700_000_000_000, 1_600_000_000_000);
+      expect(apiKeyColumns({ db: v2, secret: '' })).not.toContain('rate_limit_rpm');
+      v2.close();
+
+      // 2. Open with the current build: ALTER TABLE + restamp.
+      const migrated = openDatabase(config);
+      try {
+        expect(apiKeyColumns(migrated)).toContain('rate_limit_rpm');
+        expect(apiKeyColumns(migrated)).toContain('allowed_models');
+        expect(userVersionOf(migrated)).toBe(SCHEMA_VERSION);
+
+        // Existing data survives untouched and picks up the documented defaults.
+        const repo = new Repo(migrated.db);
+        const legacy = repo.getApiKey('k-legacy');
+        expect(legacy).toMatchObject({
+          name: 'legacy',
+          enabled: true,
+          requestCount: 7,
+          rateLimitRpm: 0,
+          allowedModels: [],
+        });
+        expect(repo.listApiKeys()).toHaveLength(1);
+      } finally {
+        migrated.db.close();
+      }
+
+      // 3. Re-open the now-current file: the migration is a no-op and nothing is lost.
+      const reopened = openDatabase(config);
+      try {
+        expect(apiKeyColumns(reopened)).toContain('allowed_models');
+        expect(userVersionOf(reopened)).toBe(SCHEMA_VERSION);
+        const fresh = new Repo(reopened.db);
+        expect(fresh.listApiKeys()).toHaveLength(1);
+        // The new columns are writable through the repository afterwards.
+        expect(fresh.updateApiKey('k-legacy', { rateLimitRpm: 25, allowedModels: ['a/model'] })).toMatchObject({
+          rateLimitRpm: 25,
+          allowedModels: ['a/model'],
+        });
+      } finally {
+        reopened.db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('creates the columns on a fresh file and never re-stamps a newer one', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'okr-c3-fresh-'));
+    const config = testConfig(dir);
+    try {
+      const first = openDatabase(config);
+      expect(apiKeyColumns(first)).toContain('rate_limit_rpm');
+      expect(apiKeyColumns(first)).toContain('allowed_models');
+      // A file written by a newer release keeps its stamp; the column migration is guarded
+      // by PRAGMA table_info, so "newer" never means "reshape it anyway".
+      first.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+      first.db.close();
+
+      const second = openDatabase(config);
+      try {
+        expect(userVersionOf(second)).toBe(SCHEMA_VERSION + 1);
+        expect(apiKeyColumns(second)).toContain('allowed_models');
+      } finally {
+        second.db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

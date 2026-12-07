@@ -2,6 +2,7 @@ import type { AppContext } from '../core/context.js';
 import type { ProviderEvent, RequestEndEvent, RequestStartEvent } from '../core/events.js';
 import type { ApiKeyRow, AttemptRow, ProviderRow, RequestLogRow, Surface, Usage } from '../types.js';
 import { uuid } from '../util/crypto.js';
+import { sanitizeErrorMessage } from '../util/errors.js';
 import { emptyUsage } from './usage.js';
 
 /**
@@ -87,6 +88,13 @@ export interface RequestLogInput {
  */
 export function recordRequestLog(ctx: AppContext, input: RequestLogInput): RequestLogRow {
   const usage = input.usage ?? emptyUsage();
+  // A5: this is the single choke point every gateway path writes through, so the
+  // SPEC §2.6 clamp/control-strip/scrub cannot be bypassed by a producer (connection
+  // errors, body/stream failures, write failures) that forgot to sanitize its message.
+  const errorMessage =
+    input.errorMessage === null
+      ? null
+      : sanitizeErrorMessage(input.errorMessage, input.provider ? [input.provider.apiKey] : []);
   const log: RequestLogRow = {
     id: input.requestId,
     ts: input.startedAt,
@@ -100,7 +108,7 @@ export function recordRequestLog(ctx: AppContext, input: RequestLogInput): Reque
     status: input.status,
     ok: input.ok,
     errorCode: input.errorCode,
-    errorMessage: input.errorMessage,
+    errorMessage,
     latencyMs: Date.now() - input.startedAt,
     ttfbMs: input.ttfbMs,
     inputTokens: usage.inputTokens,

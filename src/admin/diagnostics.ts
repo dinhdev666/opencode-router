@@ -159,14 +159,20 @@ function buildChecks(ctx: AppContext): DiagnosticCheck[] {
   const userVersion = queryNumber(ctx, 'PRAGMA user_version') ?? 0;
   const missingTables = REQUIRED_TABLES.filter((table) => !tableExists(ctx, table));
   const schemaOk = userVersion === EXPECTED_SCHEMA_USER_VERSION && missingTables.length === 0;
+  // A13: a higher `user_version` means this build is older than the data file (a rollback
+  // or a shared data dir). `openDatabase` no longer re-stamps it down, so name that case
+  // explicitly instead of calling it "docs may be stale".
+  const schemaDetail = schemaOk
+    ? `schema user_version=${userVersion}, api ${ADMIN_VERSION}`
+    : missingTables.length > 0
+      ? `schema user_version=${userVersion} is missing table(s): ${missingTables.join(', ')}`
+      : userVersion > EXPECTED_SCHEMA_USER_VERSION
+        ? `schema user_version=${userVersion} is newer than this build's ${EXPECTED_SCHEMA_USER_VERSION} (api ${ADMIN_VERSION}); the data file was written by a newer release`
+        : `schema user_version=${userVersion} (expected ${EXPECTED_SCHEMA_USER_VERSION}) for api ${ADMIN_VERSION}; docs may be stale`;
   checks.push({
     id: 'version.schema',
     status: schemaOk ? 'ok' : 'warn',
-    detail: schemaOk
-      ? `schema user_version=${userVersion}, api ${ADMIN_VERSION}`
-      : missingTables.length > 0
-        ? `schema user_version=${userVersion} is missing table(s): ${missingTables.join(', ')}`
-        : `schema user_version=${userVersion} (expected ${EXPECTED_SCHEMA_USER_VERSION}) for api ${ADMIN_VERSION}; docs may be stale`,
+    detail: schemaDetail,
   });
 
   // 6. Clock skew against the newest recorded timestamp.

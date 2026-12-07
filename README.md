@@ -32,8 +32,9 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
 
 ## Features
 
-- **Three native API surfaces**: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`
-  (+ `POST /v1/messages/count_tokens`, `GET /v1/models`) — streaming and non-streaming.
+- **Four native API surfaces**: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`,
+  `POST /v1/embeddings` (+ `POST /v1/messages/count_tokens`, `GET /v1/models`) — streaming and non-streaming
+  (embeddings is buffered-only, like the OpenAI API).
 - **Full pass-through fidelity**: tool calling, vision/image/video/audio/PDF content parts, and reasoning
   (`reasoning_effort`, `reasoning.effort`, Anthropic `thinking`) are preserved end-to-end.
 - **Byte-level pass-through**: request bodies are forwarded unchanged unless reasoning or
@@ -47,7 +48,9 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
   account. A provider that rejects the `prompt_cache_key` cache hint (`400 unsupported_parameter`) is retried
   once without that hint, so standard OpenAI clients keep working against providers without prompt caching.
 - **Gateway API keys are mandatory** (`okr-…`, accepted as `Authorization: Bearer` or `x-api-key`; other
-  `Authorization` schemes are rejected). Rotate a key without changing its id or counters. Rejected
+  `Authorization` schemes are rejected). Rotate a key without changing its id or counters. Each key can carry
+  a **per-minute request budget** (`429 rate_limit_exceeded` + `Retry-After`) and a **model allowlist**
+  (`403 model_not_allowed` before any provider is called). Rejected
   credentials are token-bucketed per client IP (`429` past the budget, without inflating the log), and the
   upstream answer must match the negotiated shape — a JSON body on a streaming call (or an event stream on a
   buffered call) fails over instead of leaving the SDK with an empty completion.
@@ -65,6 +68,10 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
 - **Settings backup & restore**: export every setting, provider, model and gateway key (plus the dashboard
   password hash) to a JSON file and import it back — logs are never included, and both directions re-ask for
   the dashboard password. See *Dashboard → Settings → Backup & restore*.
+- **Four pass-through surfaces**: the three above plus `POST /v1/embeddings` (logged on its own
+  `embeddings` surface), so embedding clients can share the same key, rotation and logs.
+- **Optional CORS** for browser clients (`GATEWAY_CORS_ORIGINS`, exact origins only) and **Prometheus
+  metrics** (`GET /metrics`, token-gated by `METRICS_TOKEN`, never a logged request).
 - **SQLite** storage via Node's built-in `node:sqlite` — no native build step.
 
 ## Requirements
@@ -108,6 +115,8 @@ enabled provider, one enabled model *and* one API key exist (the dashboard shows
 | `SESSION_TTL_MS` | `604800000` | Dashboard session lifetime (7 days) |
 | `TRUST_PROXY` | `false` | Trust `X-Forwarded-*` for `request.ip` (login brute-force guard + `client_ip` logs) — enable only behind a trusted proxy |
 | `PROVIDER_ALLOW_PRIVATE_HOSTS` | `false` | Allow provider test/sync to reach loopback/link-local/private hosts (SSRF guard off) |
+| `GATEWAY_CORS_ORIGINS` | unset | Comma-separated exact browser origins allowed to call `/v1/*` (CORS); unset = disabled. Never `*`; a malformed entry aborts the boot |
+| `METRICS_TOKEN` | unset | Bearer token for the Prometheus `GET /metrics` endpoint; unset = the endpoint answers `404` |
 | `WEB_DIST_DIR` | `<repo>/web/dist` | Directory served as the dashboard build |
 | `PUBLIC_URL` | unset | Optional absolute public base URL of this deployment |
 | `NODE_ENV` | unset | Read by `src/server.ts`: `production` selects the production server behaviour (set by the runner, not by `config.ts`) |
@@ -180,6 +189,9 @@ print(client.chat.completions.create(model="opencode/flint-40b-free",
 
 # Responses surface
 print(client.responses.create(model="opencode/flint-40b-free", input="hello").output_text)
+
+# Embeddings surface (buffered pass-through)
+print(client.embeddings.create(model="opencode/flint-40b-free", input=["hello"]).data[0].embedding)
 ```
 
 ### Anthropic SDK (TypeScript)
@@ -210,6 +222,11 @@ curl http://127.0.0.1:20125/v1/messages \
   -H "x-api-key: okr-..." -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' \
   -d '{"model":"opencode/flint-40b-free","max_tokens":256,"messages":[{"role":"user","content":"hello"}]}'
 
+# embeddings
+curl http://127.0.0.1:20125/v1/embeddings \
+  -H "Authorization: Bearer okr-..." -H 'content-type: application/json' \
+  -d '{"model":"opencode/flint-40b-free","input":["hello"]}'
+
 # models
 curl http://127.0.0.1:20125/v1/models -H "Authorization: Bearer okr-..."
 ```
@@ -219,6 +236,10 @@ provider also carry `x-opencode-router-provider`, `x-opencode-router-name` and `
 errors raised before an attempt (auth, routing, validation) carry the request id only. A `429
 all_providers_rate_limited` answer includes `Retry-After` and `x-opencode-router-cooldown-until`, and relayed
 upstream headers (`retry-after`, `x-ratelimit-*`, `openai-*`, `anthropic-*`, `x-stainless-*`) pass through.
+
+Browser clients are supported opt-in: set `GATEWAY_CORS_ORIGINS` to the exact origins allowed to call
+`/v1/*` (never `*`) and the gateway answers preflights and exposes the router headers to those origins, while
+dashboard sessions and CSRF rules stay untouched. See [docs/SPEC.md](docs/SPEC.md) §2.8.
 
 See [docs/API.md](docs/API.md) for the full gateway reference and [docs/SPEC.md](docs/SPEC.md) for the
 dashboard/admin API contract.
@@ -259,9 +280,10 @@ pnpm self-test:commits      # negative self-tests for the commit-message linter
 pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check + PNG screenshots
 ```
 
-`pnpm verify` stops at the first failing stage, prints a per-stage timing line and exits non-zero. Every stage
-has a budget mirroring CI's `timeout-minutes`, and `SIGINT`/`SIGTERM` are forwarded to the running child, so
-Ctrl-C cannot leave an e2e server on the fixed ports. The `lint:commits` stage prints an explicit SKIP when the
+`pnpm verify` stops at the first failing stage, prints a per-stage timing line and exits non-zero. Each stage is
+spawned as its own process-group leader and `SIGINT`/`SIGTERM` is forwarded to the whole group (escalating to
+`SIGKILL` after a five-second grace period) with the gate waiting for the group to exit, so Ctrl-C cannot leave
+an e2e server or a mock upstream on the fixed ports. The `lint:commits` stage prints an explicit SKIP when the
 checkout has no `origin/main` ref.
 
 CI calls the same gate instead of repeating the command list in YAML: the required `Lint & test` job runs
@@ -277,6 +299,8 @@ contradicting documented default, bad commit type, uppercase description, traili
 `BREAKING CHANGE:` footer, empty range, unknown `--single` sha, tooling-prefixed PR title) to be rejected. CI
 runs them, so a silently disabled check cannot pass. `--self-test-invert <case>` flips one case on purpose and
 must exit non-zero — that proves the self-test can fail; a misspelled case name fails and lists the valid names.
+Every self-test additionally enforces a fixture floor (docs 19, env 7, commits 11 cases) and that each expected
+case registered and ran, so an emptied or truncated fixture list fails instead of passing vacuously.
 
 ### Scripts reference
 

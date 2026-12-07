@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_LOG_FILTERS,
   LOG_RANGE_MS,
@@ -16,7 +16,53 @@ import { authReducer, initialAuthState, type AuthState } from '../web/src/lib/au
 import { planAnimation } from '../web/src/lib/animation.js';
 import { nearestSeriesIndex } from '../web/src/lib/series.js';
 import { isResourceStale, sameDeps } from '../web/src/lib/resource-state.js';
-import { DEFAULTS, NUMERIC_SPECS, validateSettings } from '../web/src/lib/settings-form.js';
+import { DEFAULTS, NUMERIC_SPECS, computeDirtyKeys, validateSettings } from '../web/src/lib/settings-form.js';
+import {
+  SECOND_SETTINGS,
+  msToSeconds,
+  sameValues,
+  secondsToMs,
+  toDisplaySettings,
+  toServerSettings,
+} from '../web/src/lib/settings-units.js';
+import { reconcileEnabledOverrides } from '../web/src/lib/model-overrides.js';
+import { EMPTY_FORM, buildPayload, formFromModel, withEfforts } from '../web/src/lib/model-form.js';
+import { copyWithFallback } from '../web/src/lib/clipboard.js';
+import { ariaSortFor, sortLogs, sortValue, toggleSort } from '../web/src/lib/log-sort.js';
+import { FEED_FALLBACK_BUCKET_MS, feedBuckets, mergeSeries } from '../web/src/lib/overview-series.js';
+import { describeBar, summariseBars, summariseSeries } from '../web/src/lib/chart-summary.js';
+import { TOAST_LIFETIME, nextToasts } from '../web/src/lib/toast-policy.js';
+import type { RequestLog, StatsSeriesPoint } from '../web/src/lib/types.js';
+
+/** Full `RequestLog` fixture: the log helpers take real rows, not shaped casts. */
+function logRow(overrides: Partial<RequestLog> = {}): RequestLog {
+  return {
+    id: 'r-1',
+    ts: 1_700_000_000_000,
+    keyId: null,
+    keyName: null,
+    providerId: null,
+    providerName: null,
+    model: null,
+    surface: 'chat',
+    stream: false,
+    status: 200,
+    ok: true,
+    errorCode: null,
+    errorMessage: null,
+    latencyMs: null,
+    ttfbMs: null,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    reasoningTokens: 0,
+    cachedTokens: 0,
+    attempts: 1,
+    clientIp: null,
+    userAgent: null,
+    ...overrides,
+  };
+}
 import {
   MAX_SNAPSHOT_BYTES,
   SNAPSHOT_KIND,
@@ -395,5 +441,360 @@ describe('catalog sync defaults', () => {
     expect(NUMERIC_SPECS.model_sync_interval_ms?.hint).toContain('3 hours');
     expect(NUMERIC_SPECS.model_sync_interval_ms?.min).toBe(30);
     expect(NUMERIC_SPECS.model_sync_interval_ms?.max).toBe(86400);
+  });
+});
+
+/* ---------------------------------------------- A14 / A15 / A16 / A17 / A19 */
+
+describe('A14 settings dirty keys cannot be derived without the server baseline', () => {
+  it('A14: a null baseline yields no dirty keys, so nothing can be PATCHed', () => {
+    // The regression: `settings = serverSettings ?? DEFAULTS` made a client-seeded draft
+    // look dirty for every key whose live value differs from the client default.
+    expect(computeDirtyKeys(null, null)).toEqual([]);
+    expect(computeDirtyKeys({ ...DEFAULTS }, null)).toEqual([]);
+    expect(computeDirtyKeys(null, { ...DEFAULTS })).toEqual([]);
+  });
+
+  it('A14: dirty keys are computed against the loaded server payload', () => {
+    const server = { ...DEFAULTS, request_timeout_ms: '900', log_retention_days: '30' };
+    const draft = { ...server, log_retention_days: '7' };
+    expect(computeDirtyKeys(draft, server)).toEqual(['log_retention_days']);
+    expect(computeDirtyKeys(server, server)).toEqual([]);
+    // Hydrating with the client DEFAULTS against a real payload lists only the keys whose
+    // live value differs — exactly the accidental overwrite this helper now prevents by
+    // returning `[]` until the payload exists.
+    expect(computeDirtyKeys({ ...DEFAULTS }, server)).toEqual(['request_timeout_ms', 'log_retention_days']);
+  });
+
+  it('A14: a server-only key is never reported as a client change', () => {
+    const server = { ...DEFAULTS, future_setting: 'x' };
+    expect(computeDirtyKeys({ ...DEFAULTS }, server)).toEqual([]);
+  });
+});
+
+describe('B5 Settings seconds↔ms conversion', () => {
+  it('B5: only the documented keys convert; other values pass through untouched', () => {
+    expect([...SECOND_SETTINGS].sort()).toEqual([
+      'model_sync_interval_ms',
+      'provider_cooldown_ms',
+      'request_timeout_ms',
+      'stream_idle_timeout_ms',
+    ]);
+    const server = { rotation_strategy: 'priority', provider_cooldown_ms: '60000', log_retention_days: '3' };
+    expect(toDisplaySettings(server)).toEqual({
+      rotation_strategy: 'priority',
+      provider_cooldown_ms: '60',
+      log_retention_days: '3',
+    });
+    expect(toServerSettings({ provider_cooldown_ms: '60', rotation_strategy: 'priority' })).toEqual({
+      provider_cooldown_ms: '60000',
+      rotation_strategy: 'priority',
+    });
+  });
+
+  it('B5: rounding is explicit and non-numeric values become empty, never NaN', () => {
+    expect(msToSeconds('1500')).toBe('2');
+    expect(msToSeconds('1499')).toBe('1');
+    // `Number('') === 0`, so an emptied field maps to zero; the form rejects it before Save.
+    expect(msToSeconds('')).toBe('0');
+    expect(secondsToMs('')).toBe('0');
+    expect(msToSeconds('abc')).toBe('');
+    expect(msToSeconds('Infinity')).toBe('');
+    expect(secondsToMs('1.5')).toBe('1500');
+    expect(secondsToMs('nope')).toBe('');
+  });
+
+  it('B5: round-tripping a whole-second value is lossless', () => {
+    const display = toDisplaySettings({ request_timeout_ms: '600000' });
+    expect(display.request_timeout_ms).toBe('600');
+    expect(toServerSettings(display).request_timeout_ms).toBe('600000');
+  });
+
+  it('B5: sameValues compares the union of both key sets', () => {
+    expect(sameValues({ a: '1' }, { a: '1' })).toBe(true);
+    expect(sameValues({ a: '1' }, { a: '1', b: '2' })).toBe(false);
+    expect(sameValues({ a: '1' }, { a: '2' })).toBe(false);
+  });
+});
+
+describe('A15 optimistic enable overrides survive a stale payload', () => {
+  const rows = [
+    { id: 'm-1', enabled: false },
+    { id: 'm-2', enabled: true },
+  ];
+
+  it('A15: an override stays while the payload still reports the pre-PATCH value', () => {
+    const overrides = { 'm-1': true };
+    expect(reconcileEnabledOverrides(overrides, rows)).toBe(overrides);
+  });
+
+  it('A15: the override is dropped once the payload agrees', () => {
+    expect(reconcileEnabledOverrides({ 'm-1': true }, [{ id: 'm-1', enabled: true }])).toEqual({});
+    expect(reconcileEnabledOverrides({ 'm-2': false }, [{ id: 'm-2', enabled: false }])).toEqual({});
+  });
+
+  it('A15: an override for a row that no longer exists is dropped', () => {
+    expect(reconcileEnabledOverrides({ gone: true }, rows)).toEqual({});
+  });
+
+  it('A15: no overrides returns the same object (no re-render churn per poll)', () => {
+    const overrides = {};
+    expect(reconcileEnabledOverrides(overrides, rows)).toBe(overrides);
+    expect(reconcileEnabledOverrides({ 'm-1': true }, [{ id: 'm-1', enabled: false }])).toEqual({ 'm-1': true });
+  });
+});
+
+describe('B5 Model form payload', () => {
+  it('B5: empty numeric fields become null and the name falls back to the id', () => {
+    const payload = buildPayload({ ...EMPTY_FORM, id: 'opencode/flint-40b-free', contextLength: '  ' });
+    expect(payload.name).toBe('opencode/flint-40b-free');
+    expect(payload.contextLength).toBeNull();
+    expect(payload.maxOutputTokens).toBeNull();
+    expect(payload.contextLength).not.toBe(0);
+  });
+
+  it('B5: empty modalities are coerced to text on both sides', () => {
+    const payload = buildPayload({ ...EMPTY_FORM, input: [], output: [] });
+    expect(payload.capabilities?.input).toEqual(['text']);
+    expect(payload.capabilities?.output).toEqual(['text']);
+  });
+
+  it('B5: reasoning off prunes the efforts and the default effort', () => {
+    const payload = buildPayload({
+      ...EMPTY_FORM,
+      reasoningSupported: false,
+      efforts: ['low', 'high'],
+      defaultEffort: 'low',
+    });
+    expect(payload.reasoning).toEqual({ supported: false, efforts: [], defaultEffort: null });
+  });
+
+  it('B5: a default effort outside the supported list is sent as null', () => {
+    expect(
+      buildPayload({ ...EMPTY_FORM, reasoningSupported: true, efforts: ['high'], defaultEffort: 'low' }).reasoning,
+    ).toEqual({ supported: true, efforts: ['high'], defaultEffort: null });
+    expect(
+      buildPayload({ ...EMPTY_FORM, reasoningSupported: true, efforts: ['high'], defaultEffort: 'high' }).reasoning,
+    ).toEqual({ supported: true, efforts: ['high'], defaultEffort: 'high' });
+  });
+
+  it('B5: withEfforts clears a default effort that is no longer supported', () => {
+    const form = { ...EMPTY_FORM, reasoningSupported: true, efforts: ['low', 'high'], defaultEffort: 'low' };
+    expect(withEfforts(form, ['high']).defaultEffort).toBe('');
+    expect(withEfforts(form, ['low', 'high']).defaultEffort).toBe('low');
+  });
+
+  it('B5: formFromModel round-trips null numerics to empty strings', () => {
+    const form = formFromModel({
+      id: 'm-1',
+      name: 'M',
+      providerId: null,
+      contextLength: null,
+      maxOutputTokens: 4096,
+      capabilities: { tools: true, temperature: false, input: ['text'], output: ['text'] },
+      reasoning: { supported: false, efforts: [], defaultEffort: null },
+      enabled: false,
+      source: 'manual',
+      createdAt: 0,
+      updatedAt: 0,
+    });
+    expect(form.contextLength).toBe('');
+    expect(form.maxOutputTokens).toBe('4096');
+    expect(form.enabled).toBe(false);
+  });
+});
+
+describe('A16 clipboard copy failure semantics', () => {
+  it('A16: the Clipboard API result decides success', async () => {
+    const writeText = vi.fn(async () => undefined);
+    await expect(copyWithFallback('sk-1', { clipboard: { writeText } })).resolves.toBe(true);
+    expect(writeText).toHaveBeenCalledWith('sk-1');
+  });
+
+  it('A16: a rejected clipboard request falls back to the legacy path', async () => {
+    const legacyCopy = vi.fn(() => true);
+    await expect(
+      copyWithFallback('sk-1', {
+        clipboard: { writeText: async () => Promise.reject(new Error('NotAllowedError')) },
+        legacyCopy,
+      }),
+    ).resolves.toBe(true);
+    expect(legacyCopy).toHaveBeenCalledWith('sk-1');
+  });
+
+  it('A16: both paths failing reports false and never rejects', async () => {
+    await expect(
+      copyWithFallback('sk-1', {
+        clipboard: { writeText: async () => Promise.reject(new Error('NotAllowedError')) },
+        legacyCopy: () => false,
+      }),
+    ).resolves.toBe(false);
+    await expect(copyWithFallback('sk-1', {})).resolves.toBe(false);
+    await expect(
+      copyWithFallback('sk-1', {
+        legacyCopy: () => {
+          throw new Error('execCommand is not a function');
+        },
+      }),
+    ).resolves.toBe(false);
+  });
+
+  it('A16: a legacy throw after a clipboard rejection is still a clean false', async () => {
+    const result = await copyWithFallback('sk-1', {
+      clipboard: { writeText: async () => Promise.reject(new Error('denied')) },
+      legacyCopy: () => {
+        throw new Error('denied');
+      },
+    });
+    expect(result).toBe(false);
+  });
+});
+
+describe('B5 Logs sorting', () => {
+  // Already in the server order (ts desc).
+  const rows = [
+    logRow({ id: 'slow', ts: 300, latencyMs: 900, totalTokens: 5, status: 500 }),
+    logRow({ id: 'mid', ts: 200, latencyMs: null, totalTokens: 20, status: 404 }),
+    logRow({ id: 'fast', ts: 100, latencyMs: 10, totalTokens: 50, status: 200 }),
+  ];
+
+  it('B5: the server order (ts desc) is kept untouched', () => {
+    expect(sortLogs(rows, { key: 'ts', dir: 'desc' }).map((row) => row.id)).toEqual(['slow', 'mid', 'fast']);
+  });
+
+  it('B5: null values always sort last, in both directions', () => {
+    expect(sortLogs(rows, { key: 'latencyMs', dir: 'asc' }).map((row) => row.id)).toEqual(['fast', 'slow', 'mid']);
+    expect(sortLogs(rows, { key: 'latencyMs', dir: 'desc' }).map((row) => row.id)).toEqual(['slow', 'fast', 'mid']);
+  });
+
+  it('B5: direction flips the ordering of real values', () => {
+    expect(sortLogs(rows, { key: 'totalTokens', dir: 'asc' }).map((row) => row.id)).toEqual(['slow', 'mid', 'fast']);
+    expect(sortLogs(rows, { key: 'totalTokens', dir: 'desc' }).map((row) => row.id)).toEqual(['fast', 'mid', 'slow']);
+    expect(sortValue(rows[0]!, 'status')).toBe(500);
+  });
+
+  it('B5: a header click starts a new column descending and flips the active one', () => {
+    expect(toggleSort({ key: 'ts', dir: 'desc' }, 'status')).toEqual({ key: 'status', dir: 'desc' });
+    expect(toggleSort({ key: 'status', dir: 'desc' }, 'status')).toEqual({ key: 'status', dir: 'asc' });
+    expect(ariaSortFor({ key: 'status', dir: 'asc' }, 'status')).toBe('ascending');
+    expect(ariaSortFor({ key: 'status', dir: 'asc' }, 'ts')).toBe('none');
+  });
+
+  it('B5: the input array is not mutated and ties keep their order', () => {
+    const tied = [logRow({ id: 'a', status: 200 }), logRow({ id: 'b', status: 200 })];
+    const sorted = sortLogs(tied, { key: 'status', dir: 'asc' });
+    expect(sorted.map((row) => row.id)).toEqual(['a', 'b']);
+    expect(tied.map((row) => row.id)).toEqual(['a', 'b']);
+  });
+});
+
+describe('B5 Overview feed buckets and live merge', () => {
+  function point(t: number, requests: number, errors: number, tokens = 0): StatsSeriesPoint {
+    return { t, requests, errors, tokens };
+  }
+
+  it('B5: the feed is counted into aligned buckets, sorted oldest first', () => {
+    const buckets = feedBuckets(
+      [
+        logRow({ ts: 12_000, ok: true, totalTokens: 3 }),
+        logRow({ ts: 12_500, ok: false, totalTokens: 4 }),
+        logRow({ ts: 25_000, ok: true, totalTokens: 5 }),
+      ],
+      5_000,
+    );
+    expect(buckets).toEqual([point(10_000, 2, 1, 7), point(25_000, 1, 0, 5)]);
+    expect(feedBuckets([], 5_000)).toEqual([]);
+  });
+
+  it('B5: an empty server series falls back to 5 s buckets from the feed', () => {
+    expect(FEED_FALLBACK_BUCKET_MS).toBe(5_000);
+    const merged = mergeSeries([], [logRow({ ts: 12_000, ok: true, totalTokens: 1 })]);
+    expect(merged).toEqual([point(10_000, 1, 0, 1)]);
+  });
+
+  it('B5: live observations are merged with Math.max, never summed', () => {
+    const series = [point(0, 10, 1), point(60_000, 4, 0)];
+    const feed = [
+      logRow({ ts: 61_000, ok: false, totalTokens: 0 }),
+      logRow({ ts: 62_000, ok: false, totalTokens: 0 }),
+    ];
+    expect(mergeSeries(series, feed)[1]).toEqual(point(60_000, 4, 2));
+    // A server bucket that already counted more than the feed keeps its larger value.
+    expect(mergeSeries(series, [logRow({ ts: 61_000, ok: true, totalTokens: 0 })])[1]).toEqual(
+      point(60_000, 4, 0),
+    );
+  });
+
+  it('B5: a feed with nothing in the newest bucket leaves the series untouched', () => {
+    const series = [point(0, 10, 1), point(60_000, 4, 0)];
+    expect(mergeSeries(series, [logRow({ ts: 1_000, ok: true, totalTokens: 0 })])).toEqual(series);
+  });
+});
+
+describe('A17 chart value summaries', () => {
+  it('A17: a bar summary names every label and value', () => {
+    const data = [
+      { label: '200', value: 12 },
+      { label: '500', value: 3 },
+    ];
+    expect(summariseBars(data, String)).toBe('200: 12; 500: 3');
+    expect(summariseBars([], String)).toBe('no data');
+    expect(describeBar(data[1]!, String)).toBe('500: 3');
+  });
+
+  it('A17: a series summary carries totals, peak and the newest bucket', () => {
+    const points = [
+      { t: 0, value: 10, secondary: 1 },
+      { t: 60_000, value: 4, secondary: 2 },
+    ];
+    const summary = summariseSeries(points, {
+      formatValue: (value) => String(value),
+      formatLabel: (t) => `t+${t / 1000}`,
+      primaryLabel: 'Requests',
+      secondaryLabel: 'Errors',
+    });
+    expect(summary).toContain('14 total');
+    expect(summary).toContain('10 peak');
+    expect(summary).toContain('latest 4 at t+60');
+    expect(summary).toContain('Errors total 3, latest 2');
+  });
+
+  it('A17: an empty series and a single point are still summarised', () => {
+    expect(summariseSeries([], { formatValue: String, formatLabel: String })).toBe(
+      'Requests over time: no data in this window.',
+    );
+    const single = summariseSeries([{ t: 5, value: 7 }], { formatValue: String, formatLabel: String });
+    expect(single).toContain('7 total');
+    expect(single).not.toContain('Errors');
+  });
+});
+
+describe('A19 toast eviction policy', () => {
+  it('A19: the oldest toast is evicted past the cap and its id is reported', () => {
+    const current = [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }];
+    const { visible, evicted } = nextToasts(current, { id: 5 });
+    expect(visible.map((toast) => toast.id)).toEqual([2, 3, 4, 5]);
+    expect(evicted).toEqual([1]);
+  });
+
+  it('A19: nothing is evicted while the cap is not exceeded', () => {
+    const { visible, evicted } = nextToasts([{ id: 1 }], { id: 2 });
+    expect(visible.map((toast) => toast.id)).toEqual([1, 2]);
+    expect(evicted).toEqual([]);
+  });
+
+  it('A19: error toasts are the longest lived', () => {
+    expect(TOAST_LIFETIME.error).toBeGreaterThan(TOAST_LIFETIME.warning);
+    expect(TOAST_LIFETIME.error).toBeGreaterThan(TOAST_LIFETIME.success);
+  });
+});
+
+describe('C2 embeddings surface in the Logs filter', () => {
+  it('C2: embeddings is a selectable surface and round-trips through the URL', () => {
+    const filters: LogFilters = { ...DEFAULT_LOG_FILTERS, surface: 'embeddings' };
+    expect(serializeLogFilters(filters).get('surface')).toBe('embeddings');
+    expect(parseLogFilters(new URLSearchParams('surface=embeddings')).surface).toBe('embeddings');
+    expect(logFiltersToQuery(filters).surface).toBe('embeddings');
+    expect(logsHref(filters)).toBe(`${LOGS_ROUTE}?surface=embeddings`);
   });
 });

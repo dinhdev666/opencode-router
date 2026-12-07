@@ -1,12 +1,15 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_BASE_REF,
   MAX_SUBJECT_LENGTH,
+  COMMIT_SELF_TEST_CASE_NAMES,
+  MIN_COMMIT_SELF_TEST_CASES,
   argumentProblem,
   buildFixtureRepo,
   commitRange,
@@ -20,6 +23,8 @@ import {
 } from '../scripts/check-commit-messages.mjs';
 import {
   DOC_FILES,
+  DOC_SELF_TEST_CASE_NAMES,
+  MIN_DOC_SELF_TEST_CASES,
   collectConfigDefaults,
   collectDocumentedDefaults,
   collectDocumentedEndpoints,
@@ -38,6 +43,8 @@ import {
   writeFixtureTree,
 } from '../scripts/check-docs.js';
 import {
+  ENV_SELF_TEST_CASE_NAMES,
+  MIN_ENV_SELF_TEST_CASES,
   checkEnvExampleParity,
   createEnvExampleFixtures,
   loadEnvExample,
@@ -55,7 +62,17 @@ import {
 import { DEFAULT_LIVE_REQUEST_TIMEOUT_MS, LIVE_REQUEST_TIMEOUT_MS, extractSessionCookie } from '../scripts/live-check.js';
 import { EXPECTED, SHOTS, chromeVersion, ensureChrome, isChromeVersionOutput } from '../scripts/screenshots.js';
 import { runSmokeDist } from '../scripts/smoke-dist.js';
-import { STAGE_KILL_GRACE_MS, VERIFY_STAGES, planStages, stageCommand } from '../scripts/verify.js';
+import {
+  STAGE_KILL_GRACE_MS,
+  VERIFY_STAGES,
+  planStages,
+  killStageTree,
+  runStage,
+  stageCommand,
+  stageSpawnOptions,
+  terminateActiveStage,
+  type VerifyStage,
+} from '../scripts/verify.js';
 
 /* --------------------------------------------------------------------- fixtures */
 
@@ -63,6 +80,8 @@ const tempRoots: string[] = [];
 /** HTTP servers and mock children a test started; both are torn down after it. */
 const openServers: Server[] = [];
 const spawnedChildren: ChildProcess[] = [];
+/** B2 stage children: detached (own process group), so cleanup must signal the whole group. */
+const stageChildren: ChildProcess[] = [];
 
 function makeRoot(prefix: string): string {
   const root = mkdtempSync(join(tmpdir(), prefix));
@@ -102,8 +121,93 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-/** Resolves once the child prints output matching `pattern`. */
-function waitForOutput(child: ChildProcess, pattern: RegExp, timeoutMs = 20_000): Promise<void> {
+/** Polls until `file` holds non-empty text and returns it (B2 fixture handshake). */
+async function waitForFileContent(file: string, timeoutMs = 15_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const text = readFileSync(file, 'utf8').trim();
+      if (text.length > 0) return text;
+    } catch {
+      // Not written yet.
+    }
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${file}`);
+    await new Promise((resolvePoll) => setTimeout(resolvePoll, 25));
+  }
+}
+
+/** True when something accepts a TCP connection on `port`. */
+function portOpen(port: number): Promise<boolean> {
+  return new Promise((resolveProbe) => {
+    const socket = connect({ port, host: '127.0.0.1' });
+    const done = (open: boolean): void => {
+      socket.destroy();
+      resolveProbe(open);
+    };
+    socket.setTimeout(1_000);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+/** Polls until the port is open/closed (B2: no lingering listener after the kill). */
+async function waitForPort(port: number, open: boolean, timeoutMs = 15_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if ((await portOpen(port)) === open) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolvePoll) => setTimeout(resolvePoll, 25));
+  }
+}
+
+/** Polls until the pid no longer exists (B2: the grandchild is really reaped). */
+async function waitForProcessGone(pid: number, timeoutMs = 15_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    if (!alive) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolvePoll) => setTimeout(resolvePoll, 25));
+  }
+}
+
+/**
+ * B2 fixtures: `parent` spawns `grandchild`, which holds `port`; both ignore `SIGTERM`
+ * when the mode argument says so. The parent writes the grandchild pid to `readyFile`.
+ */
+function writeStageTreeFixture(root: string): { parent: string; ready: string } {
+  const parent = join(root, 'stage-parent.mjs');
+  writeFixtureFile(
+    root,
+    'stage-parent.mjs',
+    `import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const [, , port, mode, readyFile] = process.argv;
+if (mode === 'ignore-sigterm') process.on('SIGTERM', () => undefined);
+const grandchild = spawn(process.execPath, [new URL('./stage-grandchild.mjs', import.meta.url).pathname, port, mode], { stdio: 'inherit' });
+writeFileSync(readyFile, String(grandchild.pid));
+grandchild.on('exit', () => process.exit(0));
+`,
+  );
+  writeFixtureFile(
+    root,
+    'stage-grandchild.mjs',
+    `import { createServer } from 'node:http';
+const [, , port, mode] = process.argv;
+if (mode === 'ignore-sigterm') process.on('SIGTERM', () => undefined);
+createServer((_request, response) => response.end('ok')).listen(Number(port), '127.0.0.1');
+`,
+  );
+  return { parent, ready: join(root, 'stage.pid') };
+}
+
+/** Resolves once the child prints output matching `pattern`. */function waitForOutput(child: ChildProcess, pattern: RegExp, timeoutMs = 20_000): Promise<void> {
   return new Promise((resolve, reject) => {
     let seen = '';
     const timer = setTimeout(() => reject(new Error(`timed out waiting for ${pattern}; saw: ${seen}`)), timeoutMs);
@@ -158,6 +262,9 @@ afterEach(() => {
   }
   for (const child of spawnedChildren.splice(0)) {
     if (child.exitCode === null) child.kill();
+  }
+  for (const child of stageChildren.splice(0)) {
+    if (child.exitCode === null) killStageTree(child, 'SIGKILL');
   }
   for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -422,6 +529,55 @@ describe('D-01/D-14: commit-linter self-test', () => {
     expect(lines.some((line) => line.includes('rejected:'))).toBe(true);
     expect(lines.some((line) => line.includes('accepted 1 commit(s)'))).toBe(true);
     expect(typeof createSelfTestCases).toBe('function');
+  });
+
+  it('B1: an empty case list fails instead of passing vacuously', () => {
+    const errors: string[] = [];
+    const error = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      expect(runCommitSelfTest({ createCases: () => [] })).toBe(1);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    // The old runner printed "passed (0 case(s))" and exited 0 for exactly this input.
+    expect(errors.join('\n')).toContain('no self-test cases were registered');
+    expect(errors.join('\n')).toContain('pass vacuously');
+  });
+
+  it('B1: a truncated case list fails with the names that did not run', () => {
+    const errors: string[] = [];
+    const error = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      expect(
+        runCommitSelfTest({
+          createCases: (repo) => createSelfTestCases(repo).filter((testCase) => testCase.name !== 'bad type via --single'),
+        }),
+      ).toBe(1);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    expect(errors.join('\n')).toContain('expected case(s) did not run');
+    expect(errors.join('\n')).toContain('bad type via --single');
+  });
+
+  it('B1: the declared required case names are all registered', () => {
+    expect(MIN_COMMIT_SELF_TEST_CASES).toBeGreaterThan(0);
+    const repo = buildFixtureRepo();
+    try {
+      const names = createSelfTestCases(repo).map((testCase) => testCase.name);
+      expect(names.length).toBeGreaterThanOrEqual(MIN_COMMIT_SELF_TEST_CASES);
+      for (const name of COMMIT_SELF_TEST_CASE_NAMES) expect(names).toContain(name);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -809,6 +965,29 @@ describe('D-14: check-docs self-test', () => {
     const names = createDocCheckFixtures().map((fixture) => fixture.name);
     expect(names).toContain('TRUST_PROXY code default flipped');
   });
+
+  it('B1: an empty fixture list fails instead of passing vacuously', () => {
+    const { failures, cases } = runDocsSelfTest({ createFixtures: () => [] });
+    expect(cases).toBe(0);
+    // The old runner printed "passed (0 fixture(s))" and exited 0 for exactly this input.
+    expect(failures.join('\n')).toContain('no fixtures were registered');
+    expect(failures.join('\n')).toContain('pass vacuously');
+  });
+
+  it('B1: a truncated fixture list fails with the names that did not run', () => {
+    const { failures } = runDocsSelfTest({
+      createFixtures: () => createDocCheckFixtures().filter((fixture) => fixture.name !== 'TRUST_PROXY code default flipped'),
+    });
+    expect(failures.join('\n')).toContain('expected case(s) did not run');
+    expect(failures.join('\n')).toContain('TRUST_PROXY code default flipped');
+  });
+
+  it('B1: the declared required fixture names are all registered', () => {
+    expect(MIN_DOC_SELF_TEST_CASES).toBeGreaterThan(0);
+    const names = createDocCheckFixtures().map((fixture) => fixture.name);
+    expect(names.length).toBeGreaterThanOrEqual(MIN_DOC_SELF_TEST_CASES);
+    for (const name of DOC_SELF_TEST_CASE_NAMES) expect(names).toContain(name);
+  });
 });
 
 /* ------------------------------------------------------------ .env.example parity */
@@ -927,6 +1106,29 @@ describe('D-05: .env.example parity', () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]).toContain('unknown --self-test-invert fixture');
     expect(failures[0]).toContain('consistent template');
+  });
+
+  it('B1: an empty fixture list fails instead of passing vacuously', () => {
+    const { failures, cases } = runEnvSelfTest({ createFixtures: () => [] });
+    expect(cases).toBe(0);
+    // The old runner printed "passed (0 fixture(s))" and exited 0 for exactly this input.
+    expect(failures.join('\n')).toContain('no fixtures were registered');
+    expect(failures.join('\n')).toContain('pass vacuously');
+  });
+
+  it('B1: a truncated fixture list fails with the names that did not run', () => {
+    const { failures } = runEnvSelfTest({
+      createFixtures: () => createEnvExampleFixtures().filter((fixture) => fixture.name !== 'stale key no code reads'),
+    });
+    expect(failures.join('\n')).toContain('expected case(s) did not run');
+    expect(failures.join('\n')).toContain('stale key no code reads');
+  });
+
+  it('B1: the declared required fixture names are all registered', () => {
+    expect(MIN_ENV_SELF_TEST_CASES).toBeGreaterThan(0);
+    const names = createEnvExampleFixtures().map((fixture) => fixture.name);
+    expect(names.length).toBeGreaterThanOrEqual(MIN_ENV_SELF_TEST_CASES);
+    for (const name of ENV_SELF_TEST_CASE_NAMES) expect(names).toContain(name);
   });
 });
 
@@ -1245,6 +1447,75 @@ describe('T2/D-15: verify stage planning', () => {
       expect(stage.timeoutMs).toBeGreaterThan(0);
     }
     expect(STAGE_KILL_GRACE_MS).toBeGreaterThan(0);
+  });
+});
+
+describe('B2: verify signals the whole stage process group', () => {
+  /** A stage that is never planned; `runStage` only uses its label and budget here. */
+  const fixtureStage: VerifyStage = { script: 'fixture-stage', label: 'fixture stage', slow: true, timeoutMs: 60_000 };
+
+  it('spawns each stage as its own process-group leader on POSIX', () => {
+    // `detached` → `setsid`: without it `process.kill(-pid, …)` would target the gate's
+    // own group (or nothing), which is exactly how e2e children used to survive Ctrl-C.
+    expect(stageSpawnOptions('linux').detached).toBe(true);
+    expect(stageSpawnOptions('darwin').detached).toBe(true);
+    expect(stageSpawnOptions('linux').stdio).toBe('inherit');
+    // Windows has no process groups; `killStageTree` walks the tree with taskkill instead.
+    expect(stageSpawnOptions('win32').detached).toBe(false);
+  });
+
+  it('SIGTERM to the running stage group reaps the grandchild and frees the port', async () => {
+    if (process.platform === 'win32') return; // POSIX process groups only
+    const port = await freePort();
+    const root = makeRoot('okr-verify-stage-');
+    const { parent, ready } = writeStageTreeFixture(root);
+    const run = runStage(fixtureStage, {
+      command: { command: process.execPath, args: [parent, String(port), 'graceful', ready] },
+      graceMs: 2_000,
+      onSpawn: (child) => stageChildren.push(child),
+    });
+    const grandchildPid = Number(await waitForFileContent(ready));
+    expect(await waitForPort(port, true)).toBe(true);
+    // This is the exact `SIGINT`/`SIGTERM` forwarding path a Ctrl-C takes.
+    expect(terminateActiveStage('SIGTERM')).toBe(true);
+    const result = await run;
+    expect(result.status).toBe('failed');
+    // `runStage` resolves only after the group is gone, so the assertions below must hold.
+    expect(await waitForProcessGone(grandchildPid)).toBe(true);
+    expect(await waitForPort(port, false)).toBe(true);
+  });
+
+  it('escalates to SIGKILL when the stage tree ignores SIGTERM', async () => {
+    if (process.platform === 'win32') return; // POSIX process groups only
+    const port = await freePort();
+    const root = makeRoot('okr-verify-stage-');
+    const { parent, ready } = writeStageTreeFixture(root);
+    const errors: string[] = [];
+    const error = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    try {
+      const run = runStage(fixtureStage, {
+        command: { command: process.execPath, args: [parent, String(port), 'ignore-sigterm', ready] },
+        graceMs: 300,
+        treeGoneTimeoutMs: 15_000,
+        onSpawn: (child) => stageChildren.push(child),
+      });
+      const grandchildPid = Number(await waitForFileContent(ready));
+      expect(await waitForPort(port, true)).toBe(true);
+      expect(terminateActiveStage('SIGTERM')).toBe(true);
+      const result = await run;
+      expect(result.status).toBe('failed');
+      expect(errors.join('\n')).toContain('SIGKILL');
+      expect(await waitForProcessGone(grandchildPid)).toBe(true);
+      expect(await waitForPort(port, false)).toBe(true);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it('returns false when no stage is running', () => {
+    expect(terminateActiveStage('SIGTERM')).toBe(false);
   });
 });
 

@@ -112,6 +112,8 @@ export function surfaceLabel(surface: string | null | undefined): string {
       return 'Responses';
     case 'messages':
       return 'Messages';
+    case 'embeddings':
+      return 'Embeddings';
     default:
       return titleCase(surface ?? 'unknown');
   }

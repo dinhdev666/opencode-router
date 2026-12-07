@@ -33,6 +33,10 @@ services:
       # A provider running on the Docker host (http://host.docker.internal:20123/v1) is a
       # private host, so the SSRF guard must be disabled explicitly before the first boot:
       # PROVIDER_ALLOW_PRIVATE_HOSTS: "true"
+      # Exact browser origins allowed to call /v1/* (CORS); unset = disabled. Never "*":
+      # each entry must be a bare http(s) origin, e.g. https://app.example.com
+      # GATEWAY_CORS_ORIGINS: https://app.example.com
+      # METRICS_TOKEN: change-me
       NODE_ENV: production
     volumes:
       # SQLite database, WAL files and the generated signing secret live here. A fresh

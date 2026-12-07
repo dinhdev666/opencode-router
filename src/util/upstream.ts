@@ -1,4 +1,4 @@
-import { ApiError, scrubSecrets } from './errors.js';
+import { ApiError, sanitizeErrorMessage, scrubSecrets } from './errors.js';
 
 /**
  * Joins a provider base URL with an upstream path, keeping a query string that is
@@ -186,21 +186,117 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
     detach();
     const rawMessage = error instanceof Error ? error.message : String(error);
     // GW-12 + A-05: neither the composed URL nor the runtime's own message may echo
-    // `https://user:pass@host`, a query-string secret or the provider key itself.
-    const message = scrubSecrets(redactMessage(rawMessage, url), [req.apiKey]);
+    // `https://user:pass@host`, a query-string secret or the provider key itself, and
+    // the result is clamped/control-stripped so a producer cannot bypass SPEC §2.6.
+    const message = sanitizeErrorMessage(scrubSecrets(redactMessage(rawMessage, url), [req.apiKey]));
     const safeUrl = redactUrl(url);
     if (abortReason === 'client aborted') {
       throw new ApiError('connection_error', 'Client aborted the request.', { code: 'client_aborted' });
     }
     if (abortReason !== null) {
-      throw new ApiError('timeout_error', `Upstream request to ${safeUrl} timed out: ${message}`, {
-        code: 'upstream_timeout',
-      });
+      throw new ApiError(
+        'timeout_error',
+        sanitizeErrorMessage(`Upstream request to ${safeUrl} timed out: ${message}`),
+        { code: 'upstream_timeout' },
+      );
     }
-    throw new ApiError('connection_error', `Cannot reach upstream provider at ${safeUrl}: ${message}`, {
-      code: 'upstream_unreachable',
-    });
+    throw new ApiError(
+      'connection_error',
+      sanitizeErrorMessage(`Cannot reach upstream provider at ${safeUrl}: ${message}`),
+      { code: 'upstream_unreachable' },
+    );
   }
+}
+
+/** Built-in ceiling for an upstream *error* body read (A3); only ~500 chars are ever used. */
+export const ERROR_BODY_MAX_BYTES = 256 * 1024;
+
+function normaliseCap(maxBytes: number): number {
+  return Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
+}
+
+async function cancelBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    /* body already gone */
+  }
+}
+
+/**
+ * Streams a response body through a byte counter. A cap of `0` means unlimited (the
+ * historical `arrayBuffer()` behaviour); otherwise the upstream is cancelled as soon as
+ * the cap is crossed and the offending chunk is kept as a truncated prefix.
+ */
+async function readBodyBytes(
+  response: Response,
+  maxBytes: number,
+): Promise<{ body: Buffer; exceeded: boolean }> {
+  const cap = normaliseCap(maxBytes);
+  if (cap === 0) return { body: Buffer.from(await response.arrayBuffer()), exceeded: false };
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > cap) {
+    await cancelBody(response);
+    return { body: Buffer.alloc(0), exceeded: true };
+  }
+  const body = response.body;
+  if (!body) return { body: Buffer.alloc(0), exceeded: false };
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let exceeded = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      const value = chunk.value;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = cap - total;
+      if (value.byteLength > remaining) {
+        if (remaining > 0) {
+          chunks.push(Buffer.from(value.subarray(0, remaining)));
+          total = cap;
+        }
+        exceeded = true;
+        try {
+          await reader.cancel();
+        } catch {
+          /* upstream already gone */
+        }
+        break;
+      }
+      chunks.push(Buffer.from(value));
+      total += value.byteLength;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* already released */
+    }
+  }
+  return { body: Buffer.concat(chunks), exceeded };
+}
+
+/**
+ * A2: buffers a response body while enforcing `maxBytes`, cancelling the upstream as
+ * soon as the cap is crossed instead of after the whole body was materialized. Throws
+ * the documented `upstream_response_too_large` ApiError when the cap is exceeded.
+ */
+export async function readCappedBody(response: Response, maxBytes: number): Promise<Buffer> {
+  const cap = normaliseCap(maxBytes);
+  const { body, exceeded } = await readBodyBytes(response, cap);
+  if (exceeded) throw responseTooLargeError(cap);
+  return body;
+}
+
+/**
+ * A3: reads at most `maxBytes` of a response body and returns the prefix. Used for
+ * upstream error bodies, where only the leading characters are ever surfaced.
+ */
+export async function readTruncatedText(response: Response, maxBytes: number): Promise<string> {
+  const { body } = await readBodyBytes(response, maxBytes);
+  return body.toString('utf8');
 }
 
 /**
@@ -210,8 +306,8 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
  * memory before the caller ever sees it.
  */
 export async function readJsonBody(response: Response, maxBytes = 0): Promise<unknown> {
-  const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
-  const text = cap === 0 ? await response.text() : await readCappedText(response, cap);
+  const cap = normaliseCap(maxBytes);
+  const text = cap === 0 ? await response.text() : (await readCappedBody(response, cap)).toString('utf8');
   // `Response.text()` strips a leading UTF-8 BOM; the buffered path must too, or the
   // JSON parse fails on a provider that prefixes one.
   const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
@@ -221,49 +317,6 @@ export async function readJsonBody(response: Response, maxBytes = 0): Promise<un
   } catch {
     return clean;
   }
-}
-
-/** Streams a response body into one string, failing once `maxBytes` is exceeded. */
-async function readCappedText(response: Response, maxBytes: number): Promise<string> {
-  const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    try {
-      await response.body?.cancel();
-    } catch {
-      /* body already gone */
-    }
-    throw responseTooLargeError(maxBytes);
-  }
-  const body = response.body;
-  if (!body) return '';
-  const reader = body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      const value = chunk.value;
-      if (!value || value.byteLength === 0) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        try {
-          await reader.cancel();
-        } catch {
-          /* upstream already gone */
-        }
-        throw responseTooLargeError(maxBytes);
-      }
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      /* already released */
-    }
-  }
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 function responseTooLargeError(maxBytes: number): ApiError {
