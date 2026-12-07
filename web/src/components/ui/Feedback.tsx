@@ -8,7 +8,10 @@ export function Skeleton({ className = '', style }: { className?: string; style?
 
 export function SkeletonTable({ rows = 6, cols = 5 }: { rows?: number; cols?: number }): ReactNode {
   return (
-    <div className="p-4" aria-busy="true" aria-label="Loading">
+    // `role="status"` makes the busy label and the visually hidden text announceable: an
+    // `aria-busy`/`aria-label` pair on an unroled div is ignored by screen readers (W10).
+    <div className="p-4" role="status" aria-busy="true" aria-label="Loading">
+      <span className="sr-only">Loading…</span>
       <div className="mb-3 flex gap-3">
         {Array.from({ length: cols }).map((_, index) => (
           <Skeleton key={index} className="h-2.5 flex-1" style={{ maxWidth: index === 0 ? '22%' : undefined }} />

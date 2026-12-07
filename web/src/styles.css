@@ -631,6 +631,30 @@ tr:focus-within .row-actions,
   }
 }
 
+/* Keyboard-only escape hatch past the sidebar and topbar (W10). Hidden off-screen until
+   focused so pointer users never see it; `:focus` (not only `:focus-visible`) reveals it
+   for every browser that can focus a link. */
+.skip-link {
+  position: absolute;
+  top: 0.75rem;
+  left: 1rem;
+  z-index: 100;
+  transform: translateY(-250%);
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--border-strong);
+  background: var(--panel-strong);
+  color: var(--fg);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  box-shadow: var(--shadow-2);
+}
+.skip-link:focus {
+  transform: translateY(0);
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
 /* ---------------------------------------------------------------- overlays */
 
 .backdrop {

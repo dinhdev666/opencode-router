@@ -162,8 +162,14 @@ export class Repo {
 
   getInt(key: string, fallback = 0): number {
     const raw = this.getSetting(key);
-    const parsed = Number.parseInt(raw ?? '', 10);
-    return Number.isFinite(parsed) ? parsed : fallback;
+    // A2: strict integer parse. `Number.parseInt('5abc')` silently yields 5, which
+    // would let a corrupt or legacy settings row drive timeouts/cooldowns with a
+    // value the operator never wrote; anything non-integral falls back instead.
+    if (raw === null) return fallback;
+    const text = raw.trim();
+    if (!/^-?\d+$/.test(text)) return fallback;
+    const parsed = Number(text);
+    return Number.isSafeInteger(parsed) ? parsed : fallback;
   }
 
   setSetting(key: string, value: string): void {
@@ -523,6 +529,15 @@ export class Repo {
   hasEnabledModel(): boolean {
     const row = this.stmt('SELECT EXISTS(SELECT 1 FROM models WHERE enabled = 1) AS c').get() as Row;
     return num(row.c) > 0;
+  }
+
+  /**
+   * A6: dashboards only render the number of enabled models; materializing every id
+   * (`enabledModelIds().length`) allocated the whole catalog on each polled request.
+   */
+  countEnabledModels(): number {
+    const row = this.stmt('SELECT COUNT(*) AS c FROM models WHERE enabled = 1').get() as Row;
+    return num(row.c);
   }
 
   /**

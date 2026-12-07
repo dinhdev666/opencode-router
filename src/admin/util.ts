@@ -405,11 +405,13 @@ export function audit(
   target: string | null = null,
   detail: string | null = null,
   request?: FastifyRequest | null,
+  /** A3: explicit actor for routes that create the session being audited. */
+  actor?: string,
 ): void {
   const ip = request ? clientIp(request) : null;
   const withIp = ip ? (detail ? `${detail} ip=${ip}` : `ip=${ip}`) : detail;
   try {
-    ctx.repo.audit(auditActor(request), action, target, withIp);
+    ctx.repo.audit(actor ?? auditActor(request), action, target, withIp);
   } catch (error) {
     ctx.logger?.warn?.({ err: error, action }, 'failed to write audit entry');
   }
@@ -472,7 +474,7 @@ export function buildHealth(ctx: AppContext, activeRequests: number = getActiveR
     status,
     activeRequests,
     providers,
-    modelsEnabled: ctx.repo.enabledModelIds().length,
+    modelsEnabled: ctx.repo.countEnabledModels(),
     keysActive: activeKeyCount(ctx),
   };
 }

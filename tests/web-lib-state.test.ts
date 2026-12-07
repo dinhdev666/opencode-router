@@ -13,6 +13,8 @@ import { createScrollLock } from '../web/src/lib/scroll-lock.js';
 import { authReducer, initialAuthState, type AuthState } from '../web/src/lib/auth-state.js';
 import { planAnimation } from '../web/src/lib/animation.js';
 import { nearestSeriesIndex } from '../web/src/lib/series.js';
+import { isResourceStale, sameDeps } from '../web/src/lib/resource-state.js';
+import { DEFAULTS, NUMERIC_SPECS, validateSettings } from '../web/src/lib/settings-form.js';
 
 describe('C-20 Logs filter serialisation', () => {
   const full: LogFilters = {
@@ -215,5 +217,62 @@ describe('C-20 chart bucket selection', () => {
     expect(nearestSeriesIndex([], 10)).toBe(0);
     expect(nearestSeriesIndex(series, Number.NaN)).toBe(0);
     expect(nearestSeriesIndex([{ t: 5 }], 9_999)).toBe(0);
+  });
+});
+
+describe('W3 stale resource payload', () => {
+  it('W3: dependency comparison is element-wise', () => {
+    expect(sameDeps([], [])).toBe(true);
+    expect(sameDeps(['24h'], ['24h'])).toBe(true);
+    expect(sameDeps([1, 'a'], [1, 'a'])).toBe(true);
+    expect(sameDeps(['24h'], ['1h'])).toBe(false);
+    expect(sameDeps([1, 'a'], [1, 'b'])).toBe(false);
+    expect(sameDeps(['a'], ['a', 'b'])).toBe(false);
+  });
+
+  it('W3: only a payload loaded for the current dependencies counts as fresh', () => {
+    expect(isResourceStale(['24h'], ['1h'], true)).toBe(true);
+    expect(isResourceStale(['1h'], ['1h'], true)).toBe(false);
+    // No payload yet, or no completed load: nothing misleading can be rendered.
+    expect(isResourceStale(null, ['1h'], true)).toBe(false);
+    expect(isResourceStale(['24h'], ['1h'], false)).toBe(false);
+  });
+});
+
+describe('W12 interrupted animation', () => {
+  it('W12: a mid-flight retarget continues from the displayed value, not the old target', () => {
+    const plan = planAnimation({ from: 120, displayed: 63.4, to: 40, durationMs: 750 });
+    expect(plan.animate).toBe(true);
+    expect(plan.from).toBe(63.4);
+    expect(plan.to).toBe(40);
+  });
+
+  it('W12: an unknown displayed value falls back to the last target', () => {
+    expect(planAnimation({ from: 120, displayed: Number.NaN, to: 40, durationMs: 750 }).from).toBe(120);
+    expect(planAnimation({ from: 120, to: 40, durationMs: 750 }).from).toBe(120);
+  });
+});
+
+describe('W14 upstream response size cap', () => {
+  it('W14: the client mirror matches the server bounds in src/admin/settings.ts', () => {
+    const spec = NUMERIC_SPECS.upstream_response_max_bytes;
+    expect(spec).toBeDefined();
+    expect(spec?.min).toBe(0);
+    expect(spec?.max).toBe(1_073_741_824);
+    expect(spec?.zeroOrMin).toBe(1_024);
+    expect(DEFAULTS.upstream_response_max_bytes).toBe('0');
+  });
+
+  it('W14: 0 means unlimited, a sub-1 KiB cap is rejected and a real cap passes', () => {
+    const withBytes = (value: string): string | undefined =>
+      validateSettings({ ...DEFAULTS, upstream_response_max_bytes: value }).upstream_response_max_bytes;
+    expect(withBytes('0')).toBeUndefined();
+    expect(withBytes('1')).toBeDefined();
+    expect(withBytes('1023')).toBeDefined();
+    expect(withBytes('1024')).toBeUndefined();
+    expect(withBytes('1073741824')).toBeUndefined();
+    expect(withBytes('1073741825')).toBeDefined();
+    expect(withBytes('')).toBeDefined();
+    expect(withBytes('5abc')).toBeDefined();
   });
 });

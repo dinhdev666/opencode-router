@@ -125,7 +125,7 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
     const models = ctx.repo.listModels();
     const keys = ctx.repo.listApiKeys();
     const keysActive = activeKeyCount(ctx);
-    const modelsEnabled = ctx.repo.enabledModelIds().length;
+    const modelsEnabled = ctx.repo.countEnabledModels();
     return {
       version: ADMIN_VERSION,
       uptimeMs: Date.now() - ctx.startedAt,
@@ -254,6 +254,7 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
     let draining = false;
     let drainTimer: ReturnType<typeof setTimeout> | null = null;
     let failures = 0;
+    let heartbeatFailures = 0;
     let closed = false;
     // Declared before the first `send()`: a throwing `raw.write` calls `cleanup`,
     // and a `const`/unassigned binding there used to be a TDZ TypeError.
@@ -324,7 +325,17 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
         cleanup();
         return;
       }
-      send('stats', statsHeartbeat(ctx));
+      // G4: an exception thrown out of a timer callback is an uncaught exception and
+      // kills the process. A failing database is exactly how a heartbeat throws, so
+      // close this one stream after three consecutive failures instead.
+      try {
+        send('stats', statsHeartbeat(ctx));
+        heartbeatFailures = 0;
+      } catch (error) {
+        heartbeatFailures += 1;
+        ctx.logger?.warn?.({ err: error, failures: heartbeatFailures }, 'events heartbeat failed');
+        if (heartbeatFailures >= 3) cleanup();
+      }
     }, EVENTS_HEARTBEAT_MS);
     heartbeat.unref();
 

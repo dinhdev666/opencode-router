@@ -180,6 +180,27 @@ describe('A-07 SSE frame boundaries', () => {
     expect(rewriteSseFrame(frame)).toBe(frame);
     expect(rewriteSseFrame('data: {"x_opencode"')).toBe('data: {"x_opencode"');
   });
+
+  it('G2: strips x_opencode from a bare-CR multi-line frame', () => {
+    // `nextBoundary` accepts `\r\r` as a frame terminator, so a provider that uses
+    // bare CR line endings reaches `rewriteSseFrame` as a CR-separated multi-line
+    // frame. Detection must split on CR too, or the payload never parses and the
+    // provider-internal `x_opencode` key is forwarded to the client verbatim.
+    const frame = 'data: {"id":"x",\rdata: "x_opencode":{"session_id":"s"}}';
+    const out = rewriteSseFrame(frame);
+    expect(out).not.toBe(frame);
+    expect(out).not.toContain('x_opencode');
+    expect(out.split('\n')).toHaveLength(1);
+    expect(JSON.parse(out.slice(5).trim())).toEqual({ id: 'x' });
+  });
+
+  it('G2: leaves a bare-CR frame without x_opencode untouched byte-for-byte', () => {
+    const frame = 'event: message\rdata: {"id":"x","choices":[{"delta":"日本語"}]}';
+    expect(rewriteSseFrame(frame)).toBe(frame);
+    // A CR-only frame that merely mentions the key but is not JSON stays intact too.
+    const broken = 'data: {"x_opencode"\rdata: rest}';
+    expect(rewriteSseFrame(broken)).toBe(broken);
+  });
 });
 
 describe('bodyReadFailureStatus (GW-03)', () => {

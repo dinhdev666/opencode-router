@@ -116,17 +116,20 @@ pull request that passes the required checks.
    and stops at the first failure (`pnpm verify --fast` skips `build` + `test:e2e`):
    ```bash
    pnpm verify
-   # equivalent one-by-one:
+   # equivalent one-by-one (`pnpm check:docs` already embeds `pnpm check:env-example`):
    pnpm typecheck
    pnpm test
-   pnpm check:docs        # also checks .env.example and the documented defaults
-   pnpm check:env-example
+   pnpm check:docs          # also checks .env.example and the documented defaults
+   pnpm check:env-example   # the same parity check on its own
+   pnpm self-test:docs      # check-docs + check-env-example must still reject bad fixtures
+   pnpm self-test:commits   # the commit linter must still reject bad messages
    pnpm build
    pnpm test:e2e
    ```
    The enforcement scripts have negative self-tests (`pnpm self-test:docs`,
    `pnpm self-test:commits`, or the `--self-test` flags); they must exit 0 and must exit
-   non-zero when a fixture is deliberately broken. CI runs them in `Lint & test`.
+   non-zero when a fixture is deliberately broken. CI runs them in `Lint & test`, and
+   `pnpm verify` runs them too so a broken checker fails locally.
 4. Push the branch and open a PR:
    ```bash
    git push -u origin feat/provider-rotation

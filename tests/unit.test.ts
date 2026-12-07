@@ -229,6 +229,23 @@ describe('repo: settings and sessions', () => {
     expect(repo.allSettings().dashboard_password_hash).toBe('');
   });
 
+  it('A2: getInt returns the fallback for a partial numeric and parses strict integers', () => {
+    // `Number.parseInt` would read these as 5 / 1 / NaN; the strict parse must not.
+    for (const value of ['5abc', '1e3', '', '   ', '12px', '0x10', '1.5']) {
+      repo.setSetting('max_retries', value);
+      expect(repo.getInt('max_retries', 9), JSON.stringify(value)).toBe(9);
+    }
+    repo.setSetting('max_retries', '12');
+    expect(repo.getInt('max_retries', 9)).toBe(12);
+    repo.setSetting('max_retries', ' 12 ');
+    expect(repo.getInt('max_retries', 9)).toBe(12);
+    repo.setSetting('max_retries', '-5');
+    expect(repo.getInt('max_retries', 9)).toBe(-5);
+    // An unsafe integer falls back instead of losing precision.
+    repo.setSetting('max_retries', '9'.repeat(20));
+    expect(repo.getInt('max_retries', 9)).toBe(9);
+  });
+
   it('manages sessions lifecycle', () => {
     const session = repo.createSession({ id: 's1', ttlMs: 1000, clientIp: '127.0.0.1', userAgent: 'test' });
     expect(session.expiresAt).toBeGreaterThan(Date.now());

@@ -56,7 +56,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     uptimeMs: Date.now() - ctx.startedAt,
     startedAt: ctx.startedAt,
     providers: ctx.repo.listProviders().filter((provider) => provider.enabled).length,
-    models: ctx.repo.enabledModelIds().length,
+    models: ctx.repo.countEnabledModels(),
     apiKeys: ctx.repo.hasActiveApiKey(),
   }));
 

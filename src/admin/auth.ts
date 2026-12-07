@@ -40,6 +40,34 @@ export function resetLoginAttempts(): void {
   globalAttempts = { count: 0, firstAt: 0 };
 }
 
+/**
+ * A4: `last_seen_at` is observability, not correctness, and the dashboard polls the
+ * admin API every few seconds — writing on every request turned each poll into a
+ * SQLite writer that competes with gateway log inserts. One write per window and
+ * session is enough to keep the "last seen" column meaningful.
+ */
+export const SESSION_TOUCH_INTERVAL_MS = 30_000;
+const sessionTouchTimes = new Map<string, number>();
+
+export function touchSessionThrottled(ctx: AppContext, sessionId: string): void {
+  const now = Date.now();
+  const previous = sessionTouchTimes.get(sessionId);
+  if (previous !== undefined && now - previous < SESSION_TOUCH_INTERVAL_MS) return;
+  // Bound the map: sessions churn, and a stale entry only costs one extra write.
+  if (sessionTouchTimes.size > 512) {
+    for (const [id, at] of sessionTouchTimes) {
+      if (now - at >= SESSION_TOUCH_INTERVAL_MS) sessionTouchTimes.delete(id);
+    }
+  }
+  sessionTouchTimes.set(sessionId, now);
+  ctx.repo.touchSession(sessionId);
+}
+
+/** Test helper: forget the throttle so a fresh scenario writes immediately. */
+export function resetSessionTouchThrottle(): void {
+  sessionTouchTimes.clear();
+}
+
 export function normalizeAdminPath(url: string): string {
   const withoutQuery = url.split('?')[0] ?? url;
   const withoutHash = withoutQuery.split('#')[0] ?? withoutQuery;
@@ -171,7 +199,7 @@ export function createAuthGuard(ctx: AppContext) {
       });
       return;
     }
-    ctx.repo.touchSession(resolved.session.id);
+    touchSessionThrottled(ctx, resolved.session.id);
   };
 }
 
@@ -209,7 +237,9 @@ export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): voi
     attempts.delete(ip);
     const session = createSession(ctx, request);
     setSessionCookie(ctx, request, reply, session.id, session.expiresAt);
-    audit(ctx, 'auth.login', session.id, `ip=${ip}`, request);
+    // A3: this route is public, so `request.adminSession` is null; pass the actor
+    // explicitly or the audit row cannot be tied to the session it just created.
+    audit(ctx, 'auth.login', session.id, null, request, `session:${session.id}`);
     return { ok: true, expiresAt: session.expiresAt, sessionId: session.id };
   });
 
@@ -232,7 +262,7 @@ export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): voi
       startedAt: ctx.startedAt,
     };
     if (!resolved) return { authenticated: false, ...base };
-    ctx.repo.touchSession(resolved.session.id);
+    touchSessionThrottled(ctx, resolved.session.id);
     return {
       authenticated: true,
       expiresAt: resolved.session.expiresAt,

@@ -112,53 +112,96 @@ export function AreaChart({
 
   const series = useMemo(() => fillGaps(points, bucketMs), [points, bucketMs]);
 
-  const pad = { top: 14, right: 10, bottom: 22, left: 38 };
-  const innerWidth = Math.max(10, width - pad.left - pad.right);
-  const innerHeight = Math.max(10, height - pad.top - pad.bottom);
+  const pad = useMemo(() => ({ top: 14, right: 10, bottom: 22, left: 38 }), []);
+  // W15: only the hover index changes on mousemove. Geometry, paths and ticks depend on
+  // the data and the measured box alone, so they are computed once per payload instead of
+  // once per hover (up to 1441 points x 2 series).
+  const maxValue = useMemo(
+    () => Math.max(1, ...series.map((point) => Math.max(point.value, point.secondary ?? 0))),
+    [series],
+  );
+  const geometry = useMemo(() => {
+    const innerWidth = Math.max(10, width - pad.left - pad.right);
+    const innerHeight = Math.max(10, height - pad.top - pad.bottom);
 
-  // Sample positions come from the timestamps, not the array index: sparse buckets
-  // must keep their real spacing on the time axis.
-  const t0 = series.length > 0 ? series[0]!.t : 0;
-  const t1 = series.length > 0 ? series[series.length - 1]!.t : 0;
-  const span = t1 - t0;
+    // Sample positions come from the timestamps, not the array index: sparse buckets
+    // must keep their real spacing on the time axis.
+    const t0 = series.length > 0 ? series[0]!.t : 0;
+    const t1 = series.length > 0 ? series[series.length - 1]!.t : 0;
+    const span = t1 - t0;
+    const xForTime = (t: number): number => (span > 0 ? pad.left + ((t - t0) / span) * innerWidth : pad.left);
+    const xFor = (index: number): number => {
+      const point = series[index];
+      return point ? xForTime(point.t) : pad.left;
+    };
+    const yFor = (value: number): number => pad.top + innerHeight - (value / maxValue) * innerHeight;
+
+    const primary = series.map((point) => ({ x: xForTime(point.t), y: yFor(point.value) }));
+    const secondary = series.map((point) => ({ x: xForTime(point.t), y: yFor(point.secondary ?? 0) }));
+
+    const baseline = (pad.top + innerHeight).toFixed(2);
+    const primaryPath = smoothPath(primary);
+    const areaPath =
+      primary.length > 0
+        ? `${primaryPath} L${primary[primary.length - 1]!.x.toFixed(2)},${baseline} L${primary[0]!.x.toFixed(2)},${baseline} Z`
+        : '';
+    const secondaryPath = smoothPath(secondary);
+    const secondaryAreaPath =
+      secondary.length > 0
+        ? `${secondaryPath} L${secondary[secondary.length - 1]!.x.toFixed(2)},${baseline} L${secondary[0]!.x.toFixed(2)},${baseline} Z`
+        : '';
+
+    const yTicks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => ({
+      value: maxValue * ratio,
+      y: pad.top + innerHeight - ratio * innerHeight,
+    }));
+
+    const tickCount = Math.min(5, Math.max(2, series.length));
+    const xTicks =
+      series.length > 1
+        ? Array.from({ length: tickCount }).map((_, index) => {
+            const pointIndex = Math.round((index / (tickCount - 1)) * (series.length - 1));
+            return { index: pointIndex, x: xFor(pointIndex), t: series[pointIndex]!.t };
+          })
+        : [];
+
+    return {
+      innerWidth,
+      innerHeight,
+      t0,
+      span,
+      xFor,
+      yFor,
+      primaryPath,
+      areaPath,
+      secondaryPath,
+      secondaryAreaPath,
+      hasSecondary: series.some((point) => (point.secondary ?? 0) > 0),
+      yTicks,
+      xTicks,
+    };
+  }, [series, width, height, maxValue, pad]);
+
+  const {
+    innerWidth,
+    innerHeight,
+    t0,
+    span,
+    xFor,
+    yFor,
+    primaryPath,
+    areaPath,
+    secondaryPath,
+    secondaryAreaPath,
+    hasSecondary,
+    yTicks,
+    xTicks,
+  } = geometry;
+
   const labelFor = useCallback(
     (t: number) => (formatLabel ? formatLabel(t) : formatAxisTime(t, span)),
     [formatLabel, span],
   );
-
-  const maxValue = Math.max(
-    1,
-    ...series.map((point) => Math.max(point.value, point.secondary ?? 0)),
-  );
-  const xForTime = (t: number): number => (span > 0 ? pad.left + ((t - t0) / span) * innerWidth : pad.left);
-  const xFor = (index: number): number => {
-    const point = series[index];
-    return point ? xForTime(point.t) : pad.left;
-  };
-  const yFor = (value: number): number => pad.top + innerHeight - (value / maxValue) * innerHeight;
-
-  const primary = series.map((point) => ({ x: xForTime(point.t), y: yFor(point.value) }));
-  const secondary = series.map((point) => ({ x: xForTime(point.t), y: yFor(point.secondary ?? 0) }));
-
-  const primaryPath = smoothPath(primary);
-  const areaPath =
-    primary.length > 0
-      ? `${primaryPath} L${primary[primary.length - 1]!.x.toFixed(2)},${(pad.top + innerHeight).toFixed(2)} L${primary[0]!.x.toFixed(2)},${(pad.top + innerHeight).toFixed(2)} Z`
-      : '';
-
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => ({
-    value: maxValue * ratio,
-    y: pad.top + innerHeight - ratio * innerHeight,
-  }));
-
-  const tickCount = Math.min(5, Math.max(2, series.length));
-  const xTicks =
-    series.length > 1
-      ? Array.from({ length: tickCount }).map((_, index) => {
-          const pointIndex = Math.round((index / (tickCount - 1)) * (series.length - 1));
-          return { index: pointIndex, x: xFor(pointIndex), t: series[pointIndex]!.t };
-        })
-      : [];
 
   const hovered = hover !== null ? series[hover] ?? null : null;
 
@@ -219,13 +262,10 @@ export function AreaChart({
             <path d={primaryPath} fill="none" stroke="var(--fg)" strokeWidth={1.75} strokeLinejoin="round" strokeLinecap="round" />
           ) : null}
 
-          {series.some((point) => (point.secondary ?? 0) > 0) ? (
+          {hasSecondary ? (
             <>
-              <path
-                d={`${smoothPath(secondary)} L${secondary[secondary.length - 1]!.x.toFixed(2)},${(pad.top + innerHeight).toFixed(2)} L${secondary[0]!.x.toFixed(2)},${(pad.top + innerHeight).toFixed(2)} Z`}
-                fill={`url(#${secondaryGradientId})`}
-              />
-              <path d={smoothPath(secondary)} fill="none" stroke="var(--err)" strokeWidth={1.35} strokeDasharray="4 3" strokeLinejoin="round" />
+              <path d={secondaryAreaPath} fill={`url(#${secondaryGradientId})`} />
+              <path d={secondaryPath} fill="none" stroke="var(--err)" strokeWidth={1.35} strokeDasharray="4 3" strokeLinejoin="round" />
             </>
           ) : null}
 

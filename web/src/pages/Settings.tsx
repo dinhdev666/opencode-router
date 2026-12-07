@@ -32,43 +32,10 @@ import { api, extractErrorMessage, setUnauthorizedRedirectsSuspended, ADMIN_BASE
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { formatDateTime, formatDuration, formatNumber, formatRelative, formatUptime, titleCase } from '../lib/format';
 import { settingsValues, type SessionInfo, type SettingsValues } from '../lib/types';
+import { DEFAULTS, NUMERIC_SPECS, validateSettings } from '../lib/settings-form';
 
 /** Settings edited in seconds while the server stores milliseconds. */
 const SECOND_SETTINGS = new Set(['provider_cooldown_ms', 'request_timeout_ms', 'model_sync_interval_ms', 'stream_idle_timeout_ms']);
-
-interface NumericSpec {
-  min: number;
-  max: number;
-  hint: string;
-}
-
-/**
- * Client-side mirror of the server's `INT_SETTINGS` bounds, expressed in the unit the
- * field is edited in. Keeps `ignored[]`/400s from being the first feedback the operator gets.
- */
-const NUMERIC_SPECS: Record<string, NumericSpec> = {
-  max_retries: { min: 1, max: 10, hint: 'Providers tried per request, including the first.' },
-  provider_cooldown_ms: { min: 0, max: 3600, hint: 'Seconds a failing provider is skipped (0–3600).' },
-  request_timeout_ms: { min: 1, max: 3600, hint: 'Seconds before an upstream call is aborted (1–3600).' },
-  model_sync_interval_ms: { min: 30, max: 86400, hint: 'Seconds between automatic catalog syncs (30–86400).' },
-  log_retention_days: { min: 1, max: 3650, hint: 'Days of request logs kept by the scheduler (1–3650).' },
-  audit_retention_days: { min: 1, max: 3650, hint: 'Days of audit entries kept, independently of log retention (1–3650).' },
-  stream_idle_timeout_ms: { min: 1, max: 3600, hint: 'Seconds of upstream silence before a streaming response is aborted (1–3600).' },
-};
-
-const DEFAULTS: SettingsValues = {
-  rotation_strategy: 'round-robin',
-  max_retries: '3',
-  provider_cooldown_ms: '60',
-  request_timeout_ms: '600',
-  auto_sync_models: 'true',
-  model_sync_interval_ms: '300',
-  log_retention_days: '30',
-  audit_retention_days: '90',
-  model_allow_unknown: 'false',
-  upstream_user_agent: 'opencode-router/1.0',
-  stream_idle_timeout_ms: '120',
-};
 
 const ROTATION_STRATEGIES: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'round-robin', label: 'Round robin' },
@@ -114,31 +81,6 @@ function toServerSettings(values: SettingsValues): SettingsValues {
     out[key] = SECOND_SETTINGS.has(key) ? secondsToMs(value) : value;
   }
   return out;
-}
-
-/** Empty drafts are rejected instead of coerced: `Number('') === 0` used to send 0 to the server. */
-function validateSettings(draft: SettingsValues): Record<string, string> {
-  const errors: Record<string, string> = {};
-  for (const [key, spec] of Object.entries(NUMERIC_SPECS)) {
-    const raw = (draft[key] ?? '').trim();
-    if (raw === '') {
-      errors[key] = 'A value is required.';
-      continue;
-    }
-    if (!/^\d+$/.test(raw)) {
-      errors[key] = 'Enter a whole number.';
-      continue;
-    }
-    const numeric = Number(raw);
-    if (numeric < spec.min || numeric > spec.max) {
-      errors[key] = `Enter a value between ${spec.min} and ${spec.max}.`;
-    }
-  }
-  const userAgent = (draft.upstream_user_agent ?? '').trim();
-  if (!userAgent) errors.upstream_user_agent = 'A value is required.';
-  else if (userAgent.length > 200) errors.upstream_user_agent = 'At most 200 characters.';
-  else if (/[\r\n]/.test(userAgent)) errors.upstream_user_agent = 'Must not contain line breaks.';
-  return errors;
 }
 
 /* ------------------------------------------------ diagnostics panel (C-06, B-20) */
@@ -625,6 +567,24 @@ export function SettingsPage(): ReactNode {
                   value={draft.stream_idle_timeout_ms ?? ''}
                   invalid={Boolean(fieldErrors.stream_idle_timeout_ms)}
                   onChange={(event) => patch('stream_idle_timeout_ms', event.target.value)}
+                />
+              </Field>
+
+              {/* W14: the cap exists server-side (`upstream_response_max_bytes`); without a
+                  field here the only way to set it was to call the admin API directly. */}
+              <Field
+                label="Max upstream response size"
+                htmlFor="set-upstream-max-bytes"
+                error={fieldErrors.upstream_response_max_bytes}
+                hint={NUMERIC_SPECS.upstream_response_max_bytes?.hint}
+              >
+                <TextInput
+                  id="set-upstream-max-bytes"
+                  className="num"
+                  inputMode="numeric"
+                  value={draft.upstream_response_max_bytes ?? ''}
+                  invalid={Boolean(fieldErrors.upstream_response_max_bytes)}
+                  onChange={(event) => patch('upstream_response_max_bytes', event.target.value)}
                 />
               </Field>
 

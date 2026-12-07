@@ -49,3 +49,18 @@ export function createScrollLock(target: ScrollLockTarget): ScrollLock {
     },
   };
 }
+
+/**
+ * One lock shared by every overlay (modal, drawer): a second stacked overlay must not
+ * capture `hidden` as its "original" overflow, and the page only scrolls again when the
+ * last one closes. The body is looked up through `globalThis` so the module stays
+ * import-safe where the DOM lib is absent (the node vitest environment).
+ */
+let bodyScrollLock: ScrollLock | null = null;
+
+export function acquireBodyScrollLock(): () => void {
+  const body = (globalThis as { document?: { body?: ScrollLockTarget } }).document?.body;
+  if (!body) return () => {};
+  bodyScrollLock ??= createScrollLock(body);
+  return bodyScrollLock.acquire();
+}

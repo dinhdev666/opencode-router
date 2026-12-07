@@ -1,0 +1,10 @@
+# Keep the repository line-ending neutral: blobs are stored with LF and every
+# checkout (Windows included) gets LF, so source-reading tests and the
+# commit/format tooling never see CRLF. `core.autocrlf` cannot override this.
+* text=auto eol=lf
+
+# Binary assets must never be normalized.
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary

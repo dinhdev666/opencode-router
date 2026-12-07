@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -18,10 +19,14 @@ import {
   DOC_FILES,
   collectConfigDefaults,
   collectDocumentedDefaults,
+  collectDocumentedEndpoints,
   collectDocumentedPaths,
+  collectDocumentedSettings,
   collectEnvVarUsage,
   collectRoutes,
+  collectSettingDefaults,
   collectSettingKeys,
+  methodMatches,
   normalizePath,
   pathMatches,
   runCheck,
@@ -35,18 +40,78 @@ import {
   parseEnvExample,
   runSelfTest as runEnvSelfTest,
 } from '../scripts/check-env-example.js';
+import { DEFAULT_E2E_REQUEST_TIMEOUT_MS, E2E_REQUEST_TIMEOUT_MS, e2eFetch, setE2ePhase } from '../scripts/e2e-http.js';
 import { chromeVersion, ensureChrome, isChromeVersionOutput } from '../scripts/screenshots.js';
 import { extractSessionCookie } from '../scripts/live-check.js';
-import { planStages } from '../scripts/verify.js';
+import { planStages, stageCommand } from '../scripts/verify.js';
 
 /* --------------------------------------------------------------------- fixtures */
 
 const tempRoots: string[] = [];
+/** HTTP servers and mock children a test started; both are torn down after it. */
+const openServers: Server[] = [];
+const spawnedChildren: ChildProcess[] = [];
 
 function makeRoot(prefix: string): string {
   const root = mkdtempSync(join(tmpdir(), prefix));
   tempRoots.push(root);
   return root;
+}
+
+/**
+ * T10: Git on Windows can check files out with CRLF (before `.gitattributes` forced LF),
+ * so every source-reading assertion runs on normalized text and a CRLF working tree can
+ * never turn the suite red.
+ */
+function normalizeEol(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
+/** Reads a repository file with CRLF/CR folded to LF. */
+function readRepoFile(rel: string): string {
+  return normalizeEol(readFileSync(join(process.cwd(), rel), 'utf8'));
+}
+
+/** `server.listen(0)` and resolves the ephemeral port it bound. */
+function listen(server: Server): Promise<number> {
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      resolve(typeof address === 'object' && address !== null ? address.port : 0);
+    });
+  });
+}
+
+/** A currently free loopback port (reserve, release, hand it to a child process). */
+async function freePort(): Promise<number> {
+  const server = createServer();
+  const port = await listen(server);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
+/** Resolves once the child prints output matching `pattern`. */
+function waitForOutput(child: ChildProcess, pattern: RegExp, timeoutMs = 20_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let seen = '';
+    const timer = setTimeout(() => reject(new Error(`timed out waiting for ${pattern}; saw: ${seen}`)), timeoutMs);
+    const onData = (chunk: Buffer): void => {
+      seen += chunk.toString();
+      if (!pattern.test(seen)) return;
+      clearTimeout(timer);
+      resolve();
+    };
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`child exited with ${code}; saw: ${seen}`));
+    });
+  });
+}
+
+function waitForExit(child: ChildProcess): Promise<number | null> {
+  return new Promise((resolve) => child.on('exit', (code) => resolve(code)));
 }
 
 /** Writes a complete, self-consistent repo fixture tree (see `writeFixtureTree`). */
@@ -63,7 +128,7 @@ function writeFixtureFile(root: string, rel: string, content: string): void {
 }
 
 function readFixtureFile(root: string, rel: string): string {
-  return readFileSync(join(root, rel), 'utf8');
+  return normalizeEol(readFileSync(join(root, rel), 'utf8'));
 }
 
 /** Replaces the first occurrence of `from` in a fixture file (fails loudly if absent). */
@@ -75,6 +140,13 @@ function patchFixtureFile(root: string, rel: string, from: string, to: string): 
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  for (const server of openServers.splice(0)) {
+    server.closeAllConnections?.();
+    server.close();
+  }
+  for (const child of spawnedChildren.splice(0)) {
+    if (child.exitCode === null) child.kill();
+  }
   for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -381,7 +453,7 @@ describe('D-03: check-docs collectors', () => {
     const docText = DOC_FILES.map((rel) => readFixtureFile(root, rel)).join('\n');
     expect([...collectDocumentedDefaults(docText)]).toContainEqual(['FIXTURE_PORT', '1234']);
     // Placeholder paths are not comparable defaults.
-    const real = collectDocumentedDefaults(readFileSync(join(process.cwd(), 'docs/SPEC.md'), 'utf8'));
+    const real = collectDocumentedDefaults(readRepoFile('docs/SPEC.md'));
     expect(real.get('PORT')).toBe('20125');
     expect(real.has('ROUTER_SECRET')).toBe(false);
   });
@@ -391,6 +463,70 @@ describe('D-03: check-docs collectors', () => {
     expect(paths).toEqual(['/v1/messages', '/v1/models']);
     // A method-declared wildcard names a real registered route, so it is kept.
     expect(collectDocumentedPaths(['`ALL /v1/*`'])).toEqual(['/v1/*']);
+  });
+});
+
+describe('T3: documented endpoints keep their HTTP method', () => {
+  it('records the method of every method-prefixed span', () => {
+    expect(collectDocumentedEndpoints(['`GET /v1/models`', '`POST /admin/api/models/bulk {action}`'])).toEqual([
+      { method: 'POST', path: '/admin/api/models/bulk' },
+      { method: 'GET', path: '/v1/models' },
+    ]);
+  });
+
+  it('keeps a method-less span (and an ALL wildcard) method-agnostic', () => {
+    expect(collectDocumentedEndpoints(['`/admin/api/logs`', '`ALL /v1/*`'])).toEqual([
+      { method: null, path: '/admin/api/logs' },
+      { method: 'ALL', path: '/v1/*' },
+    ]);
+    expect(methodMatches(null, 'POST')).toBe(true);
+    expect(methodMatches('ALL', 'DELETE')).toBe(true);
+    expect(methodMatches('GET', 'POST')).toBe(false);
+    expect(methodMatches('POST', 'POST')).toBe(true);
+  });
+});
+
+describe('T4: only registration receivers declare routes', () => {
+  it('ignores a route-shaped call on a non-registration receiver', () => {
+    const root = makeRepoFixture();
+    writeFixtureFile(root, 'src/cache.ts', 'export const cache = new Map<string, string>();\nexport const ghost = cache.get("/v1/ghost");\n');
+    const paths = collectRoutes(root).map((route) => `${route.method} ${route.path}`);
+    expect(paths).not.toContain('GET /v1/ghost');
+    expect(paths).toContain('GET /fixture/get');
+  });
+
+  it('keeps the url: passthrough fallback inside a file that registers routes', () => {
+    const root = makeRepoFixture();
+    writeFixtureFile(
+      root,
+      'src/table.ts',
+      [
+        "export const ROUTES = [{ url: '/v1/table' }];",
+        'export function register(app: { post: (url: string, handler: () => void) => void }): void {',
+        '  for (const route of ROUTES) app.post(route.url, () => {});',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    const paths = collectRoutes(root).map((route) => `${route.method} ${route.path}`);
+    expect(paths).toContain('POST /v1/table');
+  });
+
+  it('does not invent a POST route from a url: literal without a registration', () => {
+    const root = makeRepoFixture();
+    writeFixtureFile(root, 'src/client.ts', "export const call = { url: '/v1/not-a-route' };\n");
+    const paths = collectRoutes(root).map((route) => `${route.method} ${route.path}`);
+    expect(paths).not.toContain('POST /v1/not-a-route');
+  });
+
+  it('fails loudly when the scanner finds no route at all', () => {
+    const root = makeRepoFixture();
+    writeFixtureFile(root, 'src/admin/routes.ts', 'export const nothingRegistered = 1;\n');
+    expect(() => collectRoutes(root)).toThrow(/route scanner is broken/);
+  });
+
+  it('still collects the real tree (scanner floor)', () => {
+    expect(collectRoutes(process.cwd()).length).toBeGreaterThanOrEqual(20);
   });
 });
 
@@ -438,6 +574,118 @@ describe('D-04: check-docs drift comparison', () => {
     const root = makeRepoFixture();
     patchFixtureFile(root, 'docs/API.md', '# Fixture API\n', '# Fixture API\n\n`GET /admin/api/fixture/get`\n');
     expect(runCheck(root).findings.filter((finding) => finding.group === 'routes')).toEqual([]);
+  });
+});
+
+describe('T3: check-docs route findings compare the method', () => {
+  const routeFindings = (root: string): string[] =>
+    runCheck(root)
+      .findings.filter((finding) => finding.group === 'routes')
+      .map((finding) => finding.message);
+
+  it('flags a documented GET where the code registers POST', () => {
+    const root = makeRepoFixture();
+    patchFixtureFile(root, 'src/admin/routes.ts', 'scope.get("/fixture/get");', 'scope.post("/fixture/get");');
+    patchFixtureFile(root, 'docs/SPEC.md', 'Routes: `GET /fixture/get`.', 'Routes: `GET /admin/api/fixture/get`.');
+    const messages = routeFindings(root);
+    expect(messages.some((message) => message.includes('POST /fixture/get'))).toBe(true);
+    // The reverse direction is method-aware too: the documented GET has no implementation.
+    expect(messages.some((message) => message.includes('/admin/api/fixture/get is documented'))).toBe(true);
+  });
+
+  it('stays clean when the code and the docs agree on the method', () => {
+    const root = makeRepoFixture();
+    patchFixtureFile(root, 'src/admin/routes.ts', 'scope.get("/fixture/get");', 'scope.post("/fixture/get");');
+    patchFixtureFile(root, 'docs/SPEC.md', 'Routes: `GET /fixture/get`.', 'Routes: `POST /fixture/get`.');
+    expect(routeFindings(root)).toEqual([]);
+  });
+
+  it('still matches a method-less documented path', () => {
+    const root = makeRepoFixture();
+    patchFixtureFile(root, 'docs/SPEC.md', 'Routes: `GET /fixture/get`.', 'Routes: `/fixture/get`.');
+    expect(routeFindings(root)).toEqual([]);
+  });
+
+  it('keeps a method-declared wildcard matched', () => {
+    const root = makeRepoFixture();
+    patchFixtureFile(root, 'docs/SPEC.md', 'Routes: `GET /fixture/get`.', 'Routes: `ALL /fixture/*`.');
+    patchFixtureFile(root, 'src/admin/routes.ts', 'scope.get("/fixture/get");', 'scope.all("/fixture/*");');
+    expect(routeFindings(root)).toEqual([]);
+  });
+});
+
+describe('T5: DEFAULT_SETTINGS values are compared with the docs', () => {
+  it('parses the documented setting defaults from the SPEC list', () => {
+    const documented = collectDocumentedSettings(readRepoFile('docs/SPEC.md'));
+    expect(documented.get('max_retries')).toBe('3');
+    expect(documented.get('rotation_strategy')).toBe('round-robin');
+    // The machine-generated hash is documented without a value, so it has no pair.
+    expect(documented.has('dashboard_password_hash')).toBe(false);
+  });
+
+  it('parses the code defaults and flags a contradicting documented value', () => {
+    expect(collectSettingDefaults(process.cwd()).get('max_retries')).toBe('3');
+    const root = makeRepoFixture();
+    patchFixtureFile(root, 'docs/SPEC.md', '`fixture_setting` (`1`)', '`fixture_setting` (`2`)');
+    const findings = runCheck(root).findings.filter((finding) => finding.group === 'settings');
+    expect(
+      findings.some((finding) => finding.message.includes('fixture_setting') && finding.message.includes('"2"')),
+    ).toBe(true);
+  });
+
+  it('trips the minimum-count guard when the settings sentence is removed', () => {
+    const root = makeRepoFixture();
+    patchFixtureFile(root, 'docs/SPEC.md', 'Settings keys with defaults: `fixture_setting` (`1`).\n', '');
+    const findings = runCheck(root).findings.filter((finding) => finding.group === 'settings');
+    expect(findings.some((finding) => finding.message.includes('setting default(s) could be parsed'))).toBe(true);
+  });
+
+  it('flags a documented setting that is not a DEFAULT_SETTINGS key', () => {
+    const root = makeRepoFixture();
+    patchFixtureFile(root, 'docs/SPEC.md', '`fixture_setting` (`1`)', '`ghost_setting` (`1`)');
+    const findings = runCheck(root).findings.filter((finding) => finding.group === 'settings');
+    expect(findings.some((finding) => finding.message.includes('ghost_setting'))).toBe(true);
+  });
+});
+
+describe('T6: a deleted documented env-default row fails', () => {
+  it('flags a single deleted row from the SPEC env table', () => {
+    const root = makeRepoFixture();
+    patchFixtureFile(root, 'docs/SPEC.md', '| `FIXTURE_RETRIES` | `3` | Fixture retry budget |\n', '');
+    const findings = runCheck(root).findings;
+    expect(findings.some((finding) => finding.message.includes('FIXTURE_RETRIES'))).toBe(true);
+  });
+
+  it('keeps failing when the whole table is deleted', () => {
+    const root = makeRepoFixture();
+    const file = join(root, 'docs/SPEC.md');
+    const kept = readFixtureFile(root, 'docs/SPEC.md')
+      .split('\n')
+      .filter((line) => !line.startsWith('|'))
+      .join('\n');
+    writeFileSync(file, kept, 'utf8');
+    expect(runCheck(root).findings.length).toBeGreaterThan(0);
+  });
+
+  it('compares a literal path default but still skips placeholders', () => {
+    const real = collectDocumentedDefaults(readRepoFile('docs/SPEC.md'));
+    expect(real.get('DATA_DIR')).toBe('./data');
+    expect(real.has('ROUTER_SECRET')).toBe(false);
+    expect(real.has('WEB_DIST_DIR')).toBe(false);
+  });
+
+  it('requires the documented default even when the name is mentioned in prose', () => {
+    const { findings } = checkEnvExampleParity(
+      { keys: parseEnvExample('FIXTURE_PORT=1234\nFIXTURE_FLAG=false\n'), error: null },
+      ['FIXTURE_PORT', 'FIXTURE_FLAG'],
+      {
+        configDefault: (name) => ({ FIXTURE_PORT: 1234, FIXTURE_FLAG: false })[name as 'FIXTURE_PORT'],
+        // FIXTURE_PORT is "documented" by its name elsewhere in the docs, but its row is gone.
+        documentedDefaults: new Map([['FIXTURE_FLAG', 'false']]),
+        requireDocumentedDefaults: 1,
+      },
+    );
+    expect(findings.some((finding) => finding.message.includes('FIXTURE_PORT has code default'))).toBe(true);
   });
 });
 
@@ -542,7 +790,7 @@ describe('D-05: .env.example parity', () => {
     const { findings } = checkEnvExampleParity(envExample, collectEnvVarUsage(process.cwd()).keys(), {
       configDefault: (name) => collectConfigDefaults(process.cwd()).get(name),
       documentedDefaults: collectDocumentedDefaults(
-        DOC_FILES.map((rel) => readFileSync(join(process.cwd(), rel), 'utf8')).join('\n'),
+        DOC_FILES.map((rel) => readRepoFile(rel)).join('\n'),
       ),
       requireDocumentedDefaults: 4,
     });
@@ -645,15 +893,142 @@ describe('D-13: live-check session cookie extraction', () => {
   });
 });
 
-/* ----------------------------------------------------------------------- verify */
+/* ------------------------------------------------------------- e2e deadline (T7) */
 
-describe('D-15: verify stage planning', () => {
-  it('runs all five CI-mirroring stages in order', () => {
-    expect(planStages().map((stage) => stage.script)).toEqual(['typecheck', 'test', 'check:docs', 'build', 'test:e2e']);
+describe('T7: e2e HTTP calls carry a per-request deadline', () => {
+  it('defaults to 30 s and exposes the active override as a positive number', () => {
+    expect(DEFAULT_E2E_REQUEST_TIMEOUT_MS).toBe(30_000);
+    expect(Number.isInteger(E2E_REQUEST_TIMEOUT_MS)).toBe(true);
+    expect(E2E_REQUEST_TIMEOUT_MS).toBeGreaterThan(0);
   });
 
-  it('--fast skips build and e2e', () => {
-    expect(planStages(true).map((stage) => stage.script)).toEqual(['typecheck', 'test', 'check:docs']);
+  it('fails with the phase, method and URL when the server never responds', async () => {
+    const server = createServer(() => {
+      /* accept the request and never answer it */
+    });
+    openServers.push(server);
+    const port = await listen(server);
+    setE2ePhase('wedged server check');
+    try {
+      await expect(
+        e2eFetch(`http://127.0.0.1:${port}/hang`, { method: 'POST' }, { timeoutMs: 60 }),
+      ).rejects.toThrow(new RegExp(`wedged server check: POST http://127\\.0\\.0\\.1:${port}/hang — no response within 60ms`));
+    } finally {
+      setE2ePhase('setup');
+    }
+  });
+
+  it('rethrows a caller-owned abort instead of reporting a timeout', async () => {
+    const server = createServer(() => {
+      /* never answer */
+    });
+    openServers.push(server);
+    const port = await listen(server);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 20);
+    let message = '';
+    try {
+      await e2eFetch(`http://127.0.0.1:${port}/abort`, { signal: controller.signal }, { timeoutMs: 5_000 });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    // The caller aborted (stream teardown), so the deadline must not claim the failure.
+    expect(message).not.toContain('no response within');
+    expect(message.toLowerCase()).toContain('abort');
+  });
+
+  it('returns a live response unchanged', async () => {
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"ok":true}');
+    });
+    openServers.push(server);
+    const port = await listen(server);
+    const response = await e2eFetch(`http://127.0.0.1:${port}/ok`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('{"ok":true}');
+  });
+});
+
+/* ---------------------------------------------------------- mock upstream (T8) */
+
+describe('T8: mock upstream reports a busy port', () => {
+  it(
+    'exits non-zero with an actionable message when MOCK_PORT is taken',
+    async () => {
+      const port = await freePort();
+      const env = { ...process.env, MOCK_PORT: String(port), MOCK_NAME: 'mock' };
+      const args = ['--import', 'tsx', 'scripts/mock-upstream.ts'];
+      const first = spawn(process.execPath, args, { cwd: process.cwd(), env, stdio: ['ignore', 'pipe', 'pipe'] });
+      spawnedChildren.push(first);
+      await waitForOutput(first, /listening on/);
+
+      const second = spawn(process.execPath, args, { cwd: process.cwd(), env, stdio: ['ignore', 'pipe', 'pipe'] });
+      spawnedChildren.push(second);
+      const output: string[] = [];
+      second.stdout?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+      second.stderr?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+      const code = await waitForExit(second);
+
+      expect(code).not.toBe(0);
+      expect(output.join('')).toContain(`port ${port} is in use`);
+      expect(output.join('')).toContain('MOCK_PORT');
+    },
+    30_000,
+  );
+});
+
+/* ----------------------------------------------------------------------- verify */
+
+describe('T1: verify can start pnpm on Windows', () => {
+  it('never spawns a bare pnpm command on win32', () => {
+    const plan = stageCommand('typecheck', 'win32', 'C:\\Windows\\System32\\cmd.exe');
+    // `spawn('pnpm', …)` is ENOENT on Windows and `pnpm.cmd` throws EINVAL: go via cmd.exe.
+    expect(plan.command).not.toBe('pnpm');
+    expect(plan.command).toContain('cmd');
+    expect(plan.args).toEqual(['/d', '/s', '/c', 'pnpm', 'run', 'typecheck']);
+  });
+
+  it('falls back to cmd.exe when ComSpec is unavailable', () => {
+    expect(stageCommand('test', 'win32', '').command).toBe('cmd.exe');
+  });
+
+  it('spawns pnpm directly on POSIX', () => {
+    const plan = stageCommand('test', 'linux');
+    expect(plan.command).toBe('pnpm');
+    expect(plan.args).toEqual(['run', 'test']);
+  });
+});
+
+describe('T2/D-15: verify stage planning', () => {
+  it('runs every CI-mirroring stage in order', () => {
+    expect(planStages().map((stage) => stage.script)).toEqual([
+      'typecheck',
+      'test',
+      'check:docs',
+      'self-test:docs',
+      'self-test:commits',
+      'build',
+      'test:e2e',
+    ]);
+  });
+
+  it('--fast skips build and e2e but keeps the checker self-tests', () => {
+    expect(planStages(true).map((stage) => stage.script)).toEqual([
+      'typecheck',
+      'test',
+      'check:docs',
+      'self-test:docs',
+      'self-test:commits',
+    ]);
+  });
+
+  it('runs both negative self-test stages before build', () => {
+    const scripts = planStages().map((stage) => stage.script);
+    for (const stage of ['self-test:docs', 'self-test:commits']) {
+      expect(scripts).toContain(stage);
+      expect(scripts.indexOf(stage)).toBeLessThan(scripts.indexOf('build'));
+    }
   });
 });
 
@@ -661,7 +1036,7 @@ describe('D-15: verify stage planning', () => {
 
 describe('D-07: e2e SSE readiness (no fixed sleep)', () => {
   it('waits for the deterministic initial frame instead of sleeping', () => {
-    const source = readFileSync(join(process.cwd(), 'scripts/e2e.ts'), 'utf8');
+    const source = readRepoFile('scripts/e2e.ts');
     // The 200 ms listener-attach sleep that raced the SSE registration is gone...
     expect(source).not.toContain('Give the SSE listener a moment to attach');
     expect(source).not.toContain('await sleep(200)');
@@ -671,7 +1046,7 @@ describe('D-07: e2e SSE readiness (no fixed sleep)', () => {
   });
 
   it('still asserts exactly one start/end pair per request', () => {
-    const source = readFileSync(join(process.cwd(), 'scripts/e2e.ts'), 'utf8');
+    const source = readRepoFile('scripts/e2e.ts');
     expect(source).toContain("assert(starts.length === 1, `expected 1 request:start");
     expect(source).toContain("assert(ends.length === 1, `expected 1 request:end");
   });
@@ -680,7 +1055,7 @@ describe('D-07: e2e SSE readiness (no fixed sleep)', () => {
 /* ---------------------------------------------------------------- CI workflow */
 
 describe('D-01/D-02/D-14: CI workflow wiring', () => {
-  const workflow = (): string => readFileSync(join(process.cwd(), '.github/workflows/ci.yml'), 'utf8');
+  const workflow = (): string => readRepoFile('.github/workflows/ci.yml');
 
   it('never renames the required branch-protection job names', () => {
     const text = workflow();
@@ -717,5 +1092,132 @@ describe('D-01/D-02/D-14: CI workflow wiring', () => {
 
   it('does not add a browser/Chrome CI job (explicitly deferred)', () => {
     expect(workflow()).not.toMatch(/chrome|screenshots/i);
+  });
+
+  it('T11: runs the host-sensitive checks on windows-latest', () => {
+    const text = workflow();
+    const jobStart = text.indexOf('\n  windows:\n');
+    expect(jobStart).toBeGreaterThan(0);
+    const job = text.slice(jobStart);
+    expect(job).toContain('runs-on: windows-latest');
+    for (const command of [
+      'pnpm install --frozen-lockfile',
+      'pnpm typecheck',
+      'pnpm test',
+      'pnpm check:docs',
+      'pnpm check:env-example',
+    ]) {
+      expect(job).toContain(command);
+    }
+  });
+});
+
+/* ---------------------------------------------------- AGENTS.md knob table (T9) */
+
+/**
+ * Names that only occur inside fixture *source text* in `scripts/check-docs.ts`
+ * (`process.env.FIXTURE_*`, the injected `UNDOCUMENTED_FLAG`), not real reads. A new
+ * fixture env var must be listed here; parsing TypeScript to tell the two apart has
+ * more failure modes than it removes.
+ */
+const FIXTURE_SOURCE_ENV_NAMES = new Set([
+  'FIXTURE_FLAG',
+  'FIXTURE_LOG_LEVEL',
+  'FIXTURE_PORT',
+  'FIXTURE_RETRIES',
+  'FIXTURE_SECRET',
+  'NODE_ENV',
+  'UNDOCUMENTED_FLAG',
+]);
+
+/** Every `.ts`/`.mjs` file under `scripts/**`. */
+function scriptFiles(dir = join(process.cwd(), 'scripts')): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) files.push(...scriptFiles(full));
+    else if (entry.isFile() && (entry.name.endsWith('.ts') || entry.name.endsWith('.mjs'))) files.push(full);
+  }
+  return files;
+}
+
+/** Drops block and line comments so a documented example is not read as a real knob. */
+function stripComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1');
+}
+
+/** Every `process.env.NAME` read under `scripts/**`, fixture source text excluded. */
+function collectScriptEnvNames(): Set<string> {
+  const names = new Set<string>();
+  for (const file of scriptFiles()) {
+    const code = stripComments(readFileSync(file, 'utf8'));
+    // `[A-Z][A-Z0-9_]*` with a boundary: `process.env.ComSpec` is a shell path, not a knob.
+    for (const match of code.matchAll(/process\.env\.([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])/g)) names.add(match[1]!);
+  }
+  for (const fixtureName of FIXTURE_SOURCE_ENV_NAMES) names.delete(fixtureName);
+  return names;
+}
+
+/** Throws when `agentsText` does not list `name` in the knob table. */
+function assertKnobsDocumented(agentsText: string, names: Iterable<string>): void {
+  for (const name of names) {
+    if (!agentsText.includes(`\`${name}\``)) {
+      throw new Error(`${name} is read by scripts/** but missing from the AGENTS.md knob table`);
+    }
+  }
+}
+
+describe('T9: the AGENTS.md script-knob table is complete', () => {
+  it('documents PR_TITLE and every process.env read under scripts/**', () => {
+    const names = collectScriptEnvNames();
+    // Pinned so a scanner or comment-stripper regression cannot silently pass an empty set.
+    expect([...names].sort()).toEqual([
+      'CHROME_PATH',
+      'E2E_ALT_PORT',
+      'E2E_MOCK_A_PORT',
+      'E2E_MOCK_B_PORT',
+      'E2E_PORT',
+      'E2E_REQUEST_TIMEOUT_MS',
+      'E2E_UPSTREAM',
+      'E2E_UPSTREAM_KEY',
+      'LIVE_KEY',
+      'LIVE_MODEL',
+      'LIVE_PORT',
+      'LIVE_UPSTREAM',
+      'LIVE_VISION_MODEL',
+      'MOCK_KEY',
+      'MOCK_NAME',
+      'MOCK_PORT',
+      'PR_TITLE',
+    ]);
+    assertKnobsDocumented(readRepoFile('AGENTS.md'), names);
+  });
+
+  it('fails when a knob row is removed from a copy of the table', () => {
+    const withoutPrTitle = readRepoFile('AGENTS.md').replace(/^\| `scripts\/check-commit-messages\.mjs` \| `PR_TITLE`.*$/m, '');
+    expect(withoutPrTitle).not.toContain('`PR_TITLE`');
+    expect(() => assertKnobsDocumented(withoutPrTitle, collectScriptEnvNames())).toThrow(/PR_TITLE/);
+  });
+});
+
+/* ----------------------------------------- newline-agnostic source reads (T10) */
+
+describe('T10: source-reading assertions are newline-agnostic', () => {
+  it('folds CRLF and CR to LF', () => {
+    expect(normalizeEol('a\r\nb\rc\nd')).toBe('a\nb\nc\nd');
+  });
+
+  it('finds a multi-line snippet in a CRLF copy of the source', () => {
+    const normalized = readRepoFile('scripts/e2e.ts');
+    const snippet = normalized.split('\n').slice(0, 3).join('\n');
+    const root = makeRoot('okr-crlf-');
+    writeFixtureFile(root, 'crlf-copy.ts', normalized.replace(/\n/g, '\r\n'));
+    const raw = readFileSync(join(root, 'crlf-copy.ts'), 'utf8');
+    // The copy really is CRLF, so a raw LF-anchored assertion would fail on it...
+    expect(raw).toContain('\r\n');
+    expect(raw).not.toContain(snippet);
+    // ...and the normalized read every source assertion in this file uses still matches.
+    expect(normalizeEol(raw)).toContain(snippet);
+    expect(readRepoFile('scripts/e2e.ts')).toContain(snippet);
   });
 });

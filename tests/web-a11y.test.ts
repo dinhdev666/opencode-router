@@ -4,9 +4,38 @@ import { describe, expect, it } from 'vitest';
 import { fieldAriaIds, mergeDescribedBy } from '../web/src/lib/field-aria.js';
 
 const webRoot = new URL('../web/src/', import.meta.url);
-const stylesCss = readFileSync(fileURLToPath(new URL('styles.css', webRoot)), 'utf8');
-const inputSource = readFileSync(fileURLToPath(new URL('components/ui/Input.tsx', webRoot)), 'utf8');
-const miscSource = readFileSync(fileURLToPath(new URL('components/ui/misc.tsx', webRoot)), 'utf8');
+
+/**
+ * Windows checkouts can materialize CRLF even though the blobs are LF; every source
+ * pattern below is anchored on `\n`, so normalize before matching. Without this the
+ * suite is green on Linux CI and red on the developer's machine.
+ */
+function normalizeEol(source: string): string {
+  return source.replace(/\r\n/g, '\n');
+}
+
+function readSource(relativePath: string): string {
+  return normalizeEol(readFileSync(fileURLToPath(new URL(relativePath, webRoot)), 'utf8'));
+}
+
+const stylesCss = readSource('styles.css');
+const inputSource = readSource('components/ui/Input.tsx');
+const miscSource = readSource('components/ui/misc.tsx');
+const modalSource = readSource('components/ui/Modal.tsx');
+const drawerSource = readSource('components/ui/Drawer.tsx');
+const errorBoundarySource = readSource('components/ErrorBoundary.tsx');
+const kpiCardSource = readSource('components/KpiCard.tsx');
+const feedbackSource = readSource('components/ui/Feedback.tsx');
+const appShellSource = readSource('components/layout/AppShell.tsx');
+const areaChartSource = readSource('components/charts/AreaChart.tsx');
+const dialogFocusSource = readSource('lib/useDialogFocus.ts');
+const scrollLockSource = readSource('lib/scroll-lock.ts');
+const mainSource = readSource('main.tsx');
+const keysSource = readSource('pages/Keys.tsx');
+const overviewSource = readSource('pages/Overview.tsx');
+const logsSource = readSource('pages/Logs.tsx');
+const loginSource = readSource('pages/Login.tsx');
+const settingsSource = readSource('pages/Settings.tsx');
 
 /* ------------------------------------------------------------- CSS helpers */
 
@@ -168,5 +197,141 @@ describe('C-19 copy affordance visibility', () => {
   it('C-19: the component uses the class contract the stylesheet targets', () => {
     expect(miscSource).toContain('copy-id');
     expect(miscSource).toContain('copy-btn');
+  });
+});
+
+/* ------------------------------------------------- dashboard proposals (W1-W15) */
+
+describe('W1 modal backdrop dismissal', () => {
+  it('W1: the covering layer owns the guarded dismiss handler', () => {
+    expect(modalSource).toContain('className="modal"');
+    expect(modalSource).toContain('event.target === event.currentTarget && !busy');
+    // The handler must no longer sit on `.backdrop`, which `.modal` covers completely.
+    expect(modalSource).not.toMatch(/<div className="backdrop" onClick=/);
+  });
+});
+
+describe('W2 one-time key plaintext', () => {
+  it('W2: the fresh-key modal is busy so only the explicit acknowledgement closes it', () => {
+    expect(keysSource).toContain('busy={freshKey !== null}');
+    expect(keysSource).toContain('I copied it');
+  });
+});
+
+describe('W3 stale resource payload', () => {
+  it('W3: Overview treats a payload from another window as absent and guards the chart', () => {
+    expect(overviewSource).toContain('statsResource.stale');
+    expect(overviewSource).toContain('const stats = statsStale ? null : statsResource.data;');
+    expect(overviewSource).toMatch(/const loading = statsStale \|\| \(statsResource\.loading && !stats\);/);
+    // The chart is only drawn in the non-loading branch, with the current window's bucket.
+    expect(overviewSource).toContain('bucketMs={WINDOW_BUCKET_MS[windowKey]}');
+  });
+
+  it('W3: Logs drops rows that were loaded for a different query', () => {
+    expect(logsSource).toContain('const logs = resource.stale ? [] : resource.data?.logs ?? [];');
+    expect(logsSource).toMatch(/\{resource\.loading \|\| resource\.stale \? \(/);
+  });
+});
+
+describe('W4 error boundary', () => {
+  it('W4: the app is wrapped in a boundary that renders an alert panel', () => {
+    expect(mainSource).toContain('<ErrorBoundary>');
+    expect(errorBoundarySource).toContain('getDerivedStateFromError');
+    expect(errorBoundarySource).toContain('componentDidCatch');
+    expect(errorBoundarySource).toContain('role="alert"');
+  });
+});
+
+describe('W5 dialogs keep live regions live', () => {
+  it('W5: the inert walk skips the toast stack and any aria-live container', () => {
+    expect(dialogFocusSource).toContain("classList.contains('toast-stack')");
+    expect(dialogFocusSource).toContain("hasAttribute('aria-live')");
+    expect(dialogFocusSource).toMatch(/if \(isLiveRegion\(child\)\) continue;/);
+  });
+});
+
+describe('W6 Logs row keyboard access', () => {
+  it('W6: the row is a focusable button with an Enter/Space handler', () => {
+    const row = /<tr\b[\s\S]*?className="cursor-pointer"[\s\S]*?>/.exec(logsSource)?.[0] ?? '';
+    expect(row).toContain('role="button"');
+    expect(row).toContain('tabIndex={0}');
+    expect(row).toContain('aria-label={`Open details for request ${log.id}`}');
+    expect(row).toContain('onKeyDown=');
+    expect(row).toContain("event.key !== 'Enter' && event.key !== ' '");
+  });
+});
+
+describe('W7 drawer scroll lock', () => {
+  it('W7: Drawer and Modal share the ref-counted body lock', () => {
+    expect(scrollLockSource).toContain('export function acquireBodyScrollLock');
+    expect(modalSource).toContain('acquireBodyScrollLock');
+    expect(drawerSource).toContain('acquireBodyScrollLock');
+  });
+});
+
+describe('W9 Log search length', () => {
+  it('W9: the search input mirrors the server-side 200 character limit', () => {
+    expect(logsSource).toContain('const MAX_LOG_SEARCH_LENGTH = 200;');
+    expect(logsSource).toContain('maxLength={MAX_LOG_SEARCH_LENGTH}');
+  });
+});
+
+describe('W10 accessibility wiring', () => {
+  it('W10: the modal description is referenced by the dialog', () => {
+    expect(modalSource).toContain('aria-describedby={description ? descriptionId : undefined}');
+    expect(modalSource).toContain('id={descriptionId}');
+  });
+
+  it('W10: the live dot has a role instead of a bare aria-label', () => {
+    expect(kpiCardSource).toContain('role="img"');
+    expect(kpiCardSource).toContain('aria-label="Live"');
+  });
+
+  it('W10: the skeleton announces itself as a status with visually hidden text', () => {
+    expect(feedbackSource).toContain('role="status"');
+    expect(feedbackSource).toContain('sr-only');
+  });
+
+  it('W10: the shell exposes a skip link to a focusable main landmark', () => {
+    expect(appShellSource).toContain('className="skip-link"');
+    expect(appShellSource).toContain('href="#main"');
+    expect(appShellSource).toContain('id="main"');
+    expect(appShellSource).toContain('tabIndex={-1}');
+    expect(block(stylesCss, '.skip-link')).toContain('transform: translateY(-250%)');
+  });
+});
+
+describe('W11 Keys confirm dialog', () => {
+  it('W11: the dialog owns its own in-flight flag and the rows are disabled instead', () => {
+    expect(keysSource).toContain('loading={confirmBusy}');
+    expect(keysSource).not.toContain('loading={busyId !== null}');
+    expect(keysSource).toContain('setConfirmBusy(true)');
+    expect(keysSource).toContain('disabled={confirmBusy}');
+  });
+});
+
+describe('W13 login boot gate', () => {
+  it('W13: the form waits for the session probe and stops advertising a default password', () => {
+    expect(loginSource).toContain("if (status === 'loading') return <BootScreen />;");
+    expect(loginSource).not.toContain('123456');
+  });
+});
+
+describe('W14 upstream response cap field', () => {
+  it('W14: the settings form exposes the server-side cap', () => {
+    expect(settingsSource).toContain('upstream_response_max_bytes');
+    expect(settingsSource).toContain('id="set-upstream-max-bytes"');
+  });
+});
+
+describe('W15 AreaChart geometry', () => {
+  it('W15: geometry and paths are memoized without the hover index', () => {
+    expect(areaChartSource).toContain('const geometry = useMemo(');
+    expect(areaChartSource).toContain('const maxValue = useMemo(');
+    expect(areaChartSource).toContain('const primaryPath = smoothPath(primary);');
+    const deps = /\}, \[series, width, height, maxValue, pad\]\);/.exec(areaChartSource)?.[0] ?? '';
+    expect(deps).toContain('[series, width, height, maxValue, pad]');
+    // The hover index stays out of the memo so the crosshair remains live.
+    expect(deps).not.toContain('hover');
   });
 });
