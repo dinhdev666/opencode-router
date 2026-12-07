@@ -9,22 +9,15 @@ import { setupSteps } from '../../lib/readiness';
 
 function BrandMark(): ReactNode {
   return (
-    <span
-      className="flex h-8 w-8 flex-none items-center justify-center rounded-lg border"
-      style={{ borderColor: 'var(--border-strong)', background: 'var(--panel-2)', boxShadow: 'var(--inset-hi)' }}
+    <img
+      src="/apple-touch-icon-v3.png"
+      alt=""
+      width={32}
+      height={32}
+      className="h-8 w-8 flex-none rounded-lg border"
+      style={{ borderColor: 'var(--border-strong)', boxShadow: 'var(--inset-hi)' }}
       aria-hidden
-    >
-      <svg viewBox="0 0 24 24" className="h-4 w-4">
-        <path
-          d="M7 17V7l10 10V7"
-          fill="none"
-          stroke="var(--fg)"
-          strokeWidth="2.2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
-    </span>
+    />
   );
 }
 

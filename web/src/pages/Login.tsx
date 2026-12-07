@@ -76,15 +76,15 @@ export function LoginPage(): ReactNode {
 
       <div className={`relative z-10 w-full max-w-[26rem] ${shake ? 'shake' : ''}`}>
         <div className="mb-5 flex flex-col items-center text-center">
-          <span
-            className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border"
-            style={{ borderColor: 'var(--border-strong)', background: 'var(--panel-2)', boxShadow: 'var(--inset-hi)' }}
+          <img
+            src="/apple-touch-icon-v3.png"
+            alt=""
+            width={44}
+            height={44}
+            className="mb-3 h-11 w-11 rounded-xl border"
+            style={{ borderColor: 'var(--border-strong)', boxShadow: 'var(--inset-hi)' }}
             aria-hidden
-          >
-            <svg viewBox="0 0 24 24" className="h-5 w-5">
-              <path d="M7 17V7l10 10V7" fill="none" stroke="var(--fg)" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </span>
+          />
           <h1 className="text-[24px] font-semibold tracking-[-0.035em] t-fg">OpenCode Router</h1>
           <p className="mt-1 text-[13px] t-muted">Multi-provider LLM gateway control plane</p>
         </div>

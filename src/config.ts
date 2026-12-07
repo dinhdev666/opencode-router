@@ -1,5 +1,6 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { loadEnvFile } from 'node:process';
 
 export type TrustProxySetting = boolean | string | string[];
 
@@ -52,6 +53,32 @@ function envInt(name: string, fallback: number): number {
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+export interface DotEnvResult {
+  /** True when `<cwd>/.env` existed and was parsed. */
+  loaded: boolean;
+  path: string;
+  /** Parse/IO error for an existing but unusable file; `null` when absent or clean. */
+  error: string | null;
+}
+
+/**
+ * Loads `<cwd>/.env` before configuration is read, so the `.env.example` template the
+ * README tells operators to copy actually works for `pnpm dev` and `pnpm start` (Node's
+ * built-in loader, no dependency). Variables that already exist in the environment win,
+ * so an explicit `PROVIDER_ALLOW_PRIVATE_HOSTS=true pnpm start` or a CI-runner variable
+ * is never overridden by a stale file copy.
+ */
+export function loadDotEnv(cwd: string = process.cwd()): DotEnvResult {
+  const path = resolve(cwd, '.env');
+  if (!existsSync(path)) return { loaded: false, path, error: null };
+  try {
+    loadEnvFile(path);
+    return { loaded: true, path, error: null };
+  } catch (error) {
+    return { loaded: false, path, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 export function loadConfig(): AppConfig {
