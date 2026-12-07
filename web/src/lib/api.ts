@@ -17,6 +17,7 @@ import type {
   SessionResponse,
   SettingsPatchResponse,
   SettingsResponse,
+  SettingsImportResult,
   SettingsValues,
   StatsResponse,
   StatsWindow,
@@ -302,7 +303,7 @@ export const api = {
       if (response.status === 401) redirectUnauthorized();
       if (!response.ok) throw errorFrom(await readBody(response), response.status);
       const blob = await response.blob();
-      const filename = filenameFromDisposition(response.headers.get('content-disposition'), format);
+      const filename = filenameFromDisposition(response.headers.get('content-disposition'), `opencode-router-logs.${format}`);
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -344,6 +345,42 @@ export const api = {
     audit(limit = 100, signal?: AbortSignal): Promise<{ items: AuditItem[] }> {
       return request<{ items: AuditItem[] }>('/audit', { query: { limit }, signal });
     },
+    /**
+     * Downloads every stored setting — providers, models, gateway keys and the settings
+     * map, password hash included — as one JSON snapshot. The response is read through
+     * `fetch` so its `content-disposition` filename survives; the body is handed back
+     * untouched and must never be logged.
+     */
+    async exportSnapshot(password: string): Promise<{ snapshot: unknown; filename: string }> {
+      let response: Response;
+      try {
+        response = await fetch(absolute('/settings/export'), {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ password }),
+        });
+      } catch (cause) {
+        throw new ApiError(
+          cause instanceof Error ? `Network error: ${cause.message}` : 'Network error reaching the gateway',
+          0,
+          'network_error',
+        );
+      }
+      if (response.status === 401) redirectUnauthorized();
+      const payload = await readBody(response);
+      if (!response.ok) throw errorFrom(payload, response.status);
+      return {
+        snapshot: payload,
+        // The server names the file; an empty header means the caller builds a timestamped
+        // name from the snapshot's own `exportedAt`.
+        filename: filenameFromDisposition(response.headers.get('content-disposition'), ''),
+      };
+    },
+    /** Replaces providers, models, gateway keys and settings with a snapshot. */
+    importSnapshot(password: string, data: unknown): Promise<SettingsImportResult> {
+      return request<SettingsImportResult>('/settings/import', { method: 'POST', body: { password, data } });
+    },
   },
 };
 
@@ -353,7 +390,7 @@ export interface LogExportResult {
   filename: string;
 }
 
-function filenameFromDisposition(header: string | null, format: 'json' | 'csv'): string {
+function filenameFromDisposition(header: string | null, fallback: string): string {
   if (header) {
     const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(header);
     const candidate = match?.[1]?.trim();
@@ -365,7 +402,7 @@ function filenameFromDisposition(header: string | null, format: 'json' | 'csv'):
       }
     }
   }
-  return `opencode-router-logs.${format}`;
+  return fallback;
 }
 
 export function extractErrorMessage(error: unknown, fallback = 'Something went wrong'): string {

@@ -318,19 +318,25 @@ async function runAttempt(
     const latencyMs = Date.now() - startedAt;
 
     if (upstream.ok) {
-      ctx.repo.insertAttempt(
-        newAttempt({
-          requestId: options.requestId,
-          providerId: provider.id,
-          providerName: provider.name,
-          attempt: options.attempt,
-          status: upstream.status,
-          ok: true,
-          errorCode: null,
-          errorMessage: null,
-          latencyMs,
-        }),
-      );
+      // Minimal logging (default): a first-attempt success is fully described by the
+      // single request-log row (provider, status, latency, attempts=1), so only a
+      // failover attempt keeps its own timeline row. `/admin/api/logs/:id` reconstructs
+      // the one-entry timeline for those requests on read.
+      if (options.attempt > 1) {
+        ctx.repo.insertAttempt(
+          newAttempt({
+            requestId: options.requestId,
+            providerId: provider.id,
+            providerName: provider.name,
+            attempt: options.attempt,
+            status: upstream.status,
+            ok: true,
+            errorCode: null,
+            errorMessage: null,
+            latencyMs,
+          }),
+        );
+      }
       ctx.repo.recordProviderSuccess(provider.id, latencyMs);
       emitProvider(ctx, {
         providerId: provider.id,

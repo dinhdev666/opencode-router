@@ -326,6 +326,68 @@ describe('W14 upstream response cap field', () => {
   });
 });
 
+describe('W16 settings backup & restore', () => {
+  const settingsFileInput = /<input[\s\S]*?id="transfer-file"[\s\S]*?\/>/.exec(settingsSource)?.[0] ?? '';
+  const exportStart = settingsSource.indexOf("transferAction === 'import' ? (");
+  const exportBlock = exportStart < 0 ? '' : settingsSource.slice(exportStart, exportStart + 1_800);
+
+  it('W16: the card names its warning and every secret the file carries', () => {
+    expect(settingsSource).toContain('title="Backup & restore"');
+    expect(settingsSource).toContain('Export');
+    expect(settingsSource).toContain('Import');
+    expect(settingsSource).toContain('provider API keys, gateway key hashes and the dashboard password hash');
+    expect(settingsSource).toContain('Request logs are not included.');
+  });
+
+  it('W16: an unreadable or invalid file blocks the submit instead of sending a 400', () => {
+    expect(settingsSource).toContain('transferFile === null || transferParseError !== null');
+    expect(settingsSource).toContain('setTransferParseError(parsed.error)');
+    expect(settingsSource).toContain('The file is larger than the 8 MiB backup limit.');
+  });
+
+  it('W16: the file picker takes JSON and is labelled with a described-by hint', () => {
+    expect(settingsFileInput).toContain('type="file"');
+    expect(settingsFileInput).toContain('accept="application/json,.json"');
+    expect(settingsFileInput).toContain('disabled={transferBusy}');
+    expect(settingsSource).toContain('htmlFor="transfer-file"');
+    expect(settingsSource).toContain('A JSON file produced by');
+  });
+
+  it('W16: both directions are password-gated in a modal and disabled while in flight', () => {
+    // The two header buttons open the gate; the footer submits it.
+    expect(settingsSource.match(/onClick=\{\(\) => openTransfer\('export'\)\}/g)?.length ?? 0).toBe(1);
+    expect(settingsSource.match(/onClick=\{\(\) => openTransfer\('import'\)\}/g)?.length ?? 0).toBe(1);
+    expect(settingsSource).toContain('disabled={transferBusy}');
+    expect(settingsSource).toContain('htmlFor="transfer-password"');
+    expect(settingsSource).toContain('autoComplete="current-password"');
+    expect(settingsSource).toContain('invalid={Boolean(transferError)}');
+    // The API message is what the operator sees for a wrong password.
+    expect(settingsSource).toContain('setTransferError(extractErrorMessage(cause))');
+    expect(exportBlock).toContain('loading={transferBusy}');
+  });
+
+  it('W16: the snapshot is downloaded under the server filename and refreshed after import', () => {
+    expect(settingsSource).toContain('snapshotDownloadFilename(result.filename, result.snapshot, Date.now())');
+    expect(settingsSource).toContain('api.settings.exportSnapshot(transferPassword)');
+    expect(settingsSource).toContain('api.settings.importSnapshot(transferPassword, transferFile.snapshot)');
+    // The restored values must reach the form and the readiness counters, not just the toast.
+    expect(settingsSource).toContain('resource.refresh();');
+    expect(settingsSource).toContain('refreshReadiness();');
+    expect(settingsSource).toContain('transferResult.imported.');
+    expect(settingsSource).toContain('transferResult.sessionsRevoked');
+  });
+
+  it('W16: neither the password nor the snapshot text can reach the console', () => {
+    expect(settingsSource).not.toContain('console.');
+    // The secret may only ever reach the admin API call and the masked password field —
+    // never a `title=`, a toast body or a DOM text node.
+        const uses = settingsSource.match(/transferPassword/g)?.length ?? 0;
+    expect(uses).toBe(4);
+    expect(settingsSource).not.toMatch(/title=\{[^}]*transfer(Password|File)/);
+    expect(settingsSource).not.toMatch(/toast\.\w+\([^)]*transferPassword/);
+  });
+});
+
 describe('W15 AreaChart geometry', () => {
   it('W15: geometry and paths are memoized without the hover index', () => {
     expect(areaChartSource).toContain('const geometry = useMemo(');

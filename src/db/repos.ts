@@ -38,7 +38,9 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   request_timeout_ms: '600000',
   auto_sync_models: 'true',
   model_sync_interval_ms: '300000',
-  log_retention_days: '30',
+  // Minimal logging by default: request logs older than three days are purged on boot
+  // and every local midnight (see `src/core/retention.ts`).
+  log_retention_days: '3',
   audit_retention_days: '90',
   model_allow_unknown: 'false',
   upstream_user_agent: 'opencode-router/1.0',
@@ -53,6 +55,21 @@ const MAX_LOG_SEARCH_CHARS = 200;
 
 /** Escapes the LIKE metacharacters so a user-supplied `%`/`_`/`\` matches literally. */
 const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (match) => `\\${match}`);
+
+/** Everything `restoreSnapshot` writes back: settings plus the three configuration tables. */
+export interface SnapshotData {
+  settings: Record<string, string>;
+  providers: ProviderRow[];
+  models: ModelRow[];
+  apiKeys: ApiKeyRow[];
+}
+
+export interface SnapshotCounts {
+  settings: number;
+  providers: number;
+  models: number;
+  apiKeys: number;
+}
 
 export interface LogQuery {
   limit?: number;
@@ -186,6 +203,100 @@ export class Repo {
       out[String(row.key)] = String(row.value);
     }
     return out;
+  }
+
+  /**
+   * Settings backup restore (admin export/import). Replaces settings, providers, models
+   * and API keys with the snapshot inside one transaction; request logs, audit rows and
+   * sessions are never part of a snapshot and stay untouched. Values are inserted as
+   * given (the caller validates them), so a restore is exact.
+   */
+  restoreSnapshot(data: SnapshotData): SnapshotCounts {
+    return this.transaction(() => {
+      this.stmt('DELETE FROM providers').run();
+      this.stmt('DELETE FROM models').run();
+      this.stmt('DELETE FROM api_keys').run();
+      this.stmt('DELETE FROM settings').run();
+
+      const insertProvider = this.stmt(
+        `INSERT INTO providers (id, name, base_url, api_key, enabled, priority, status, cooldown_until,
+           last_error, last_checked_at, last_latency_ms, success_count, failure_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const provider of data.providers) {
+        insertProvider.run(
+          provider.id,
+          provider.name,
+          provider.baseUrl,
+          provider.apiKey,
+          provider.enabled ? 1 : 0,
+          provider.priority,
+          provider.status,
+          provider.cooldownUntil,
+          provider.lastError,
+          provider.lastCheckedAt,
+          provider.lastLatencyMs,
+          provider.successCount,
+          provider.failureCount,
+          provider.createdAt,
+          provider.updatedAt,
+        );
+      }
+
+      const insertModel = this.stmt(
+        `INSERT INTO models (id, name, provider_id, context_length, max_output_tokens, capabilities, reasoning,
+           enabled, source, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const model of data.models) {
+        insertModel.run(
+          model.id,
+          model.name,
+          model.providerId,
+          model.contextLength,
+          model.maxOutputTokens,
+          JSON.stringify(model.capabilities),
+          JSON.stringify(model.reasoning),
+          model.enabled ? 1 : 0,
+          model.source,
+          model.createdAt,
+          model.updatedAt,
+        );
+      }
+
+      const insertKey = this.stmt(
+        `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count,
+           last_used_at, created_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const key of data.apiKeys) {
+        insertKey.run(
+          key.id,
+          key.name,
+          key.keyHash,
+          key.keyPrefix,
+          key.keySuffix,
+          key.enabled ? 1 : 0,
+          key.requestCount,
+          key.lastUsedAt,
+          key.createdAt,
+          key.revokedAt,
+        );
+      }
+
+      const insertSetting = this.stmt(
+        'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
+      );
+      const now = Date.now();
+      for (const [key, value] of Object.entries(data.settings)) insertSetting.run(key, value, now);
+
+      return {
+        settings: Object.keys(data.settings).length,
+        providers: data.providers.length,
+        models: data.models.length,
+        apiKeys: data.apiKeys.length,
+      };
+    });
   }
 
   /* ----------------------------------------------------------------- providers */

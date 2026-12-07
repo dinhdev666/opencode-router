@@ -26,7 +26,7 @@ export const NUMERIC_SPECS: Record<string, NumericSpec> = {
   provider_cooldown_ms: { min: 0, max: 3600, hint: 'Seconds a failing provider is skipped (0–3600).' },
   request_timeout_ms: { min: 1, max: 3600, hint: 'Seconds before an upstream call is aborted (1–3600).' },
   model_sync_interval_ms: { min: 30, max: 86400, hint: 'Seconds between automatic catalog syncs (30–86400).' },
-  log_retention_days: { min: 1, max: 3650, hint: 'Days of request logs kept by the scheduler (1–3650).' },
+  log_retention_days: { min: 1, max: 3650, hint: 'Request logs are kept 3 days by default (1–3650).' },
   audit_retention_days: { min: 1, max: 3650, hint: 'Days of audit entries kept, independently of log retention (1–3650).' },
   stream_idle_timeout_ms: { min: 1, max: 3600, hint: 'Seconds of upstream silence before a streaming response is aborted (1–3600).' },
   // Mirrors `upstream_response_max_bytes` in src/admin/settings.ts: 0 is unlimited, any
@@ -46,7 +46,7 @@ export const DEFAULTS: SettingsValues = {
   request_timeout_ms: '600',
   auto_sync_models: 'true',
   model_sync_interval_ms: '300',
-  log_retention_days: '30',
+  log_retention_days: '3',
   audit_retention_days: '90',
   model_allow_unknown: 'false',
   upstream_user_agent: 'opencode-router/1.0',
