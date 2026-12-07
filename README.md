@@ -44,7 +44,8 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
   cooldowns, and per-attempt logging (timed-out attempts included). A synced model keeps rotating across the
   whole pool; when a provider that does not own the model answers `404`, the router retries the owner and
   remembers it for a short TTL, so a mixed-vendor setup works without pinning a shared catalogue to one
-  account.
+  account. A provider that rejects the `prompt_cache_key` cache hint (`400 unsupported_parameter`) is retried
+  once without that hint, so standard OpenAI clients keep working against providers without prompt caching.
 - **Gateway API keys are mandatory** (`okr-…`, accepted as `Authorization: Bearer` or `x-api-key`; other
   `Authorization` schemes are rejected). Rotate a key without changing its id or counters. Rejected
   credentials are token-bucketed per client IP (`429` past the budget, without inflating the log), and the
