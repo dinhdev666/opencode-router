@@ -57,7 +57,7 @@ differs, so the boot script stays lock-free for an already-initialized file whil
 
 Settings keys with defaults: `dashboard_password_hash`, `rotation_strategy` (`round-robin`),
 `max_retries` (`3`), `provider_cooldown_ms` (`60000`), `request_timeout_ms` (`600000`),
-`auto_sync_models` (`true`), `model_sync_interval_ms` (`300000`), `log_retention_days` (`30`),
+`auto_sync_models` (`true`), `model_sync_interval_ms` (`300000`), `log_retention_days` (`3`),
 `audit_retention_days` (`90`), `model_allow_unknown` (`false`), `upstream_user_agent` (`opencode-router/1.0`),
 `stream_idle_timeout_ms` (`120000`), `upstream_response_max_bytes` (`0`).
 
@@ -308,6 +308,17 @@ clamped to 500 characters and additionally scrubbed of the provider credential a
 `providers.last_error` or a client-visible error body. An upstream error `type` that is not a known
 gateway error type is recorded as `api_error`.
 
+Minimal logging is the default: request/response bodies are not stored at all (the old `log_store_bodies`
+setting no longer exists), `user_agent` is truncated to 120 characters (`MAX_LOG_USER_AGENT_CHARS`), and a
+request that succeeds on its first attempt stores **no** `request_attempts` row — the log row already
+carries provider, status, latency and `attempts`, and `GET /admin/api/logs/:id` reconstructs that
+one-entry timeline on read. Only failed attempts and failover attempts own a timeline row.
+`log_retention_days` defaults to `3`, and `src/core/retention.ts` sweeps retention once at boot and then
+every local midnight, so a long-running server never keeps history past the configured window. A database
+still holding the old shipped default (`30`) is migrated to `3` once at boot — audited as
+`settings.log_retention.default` — while any other stored value is an explicit operator choice and is left
+untouched.
+
 ## 3. Admin API (`src/admin/**`, prefix `/admin/api`)
 
 ### Auth
@@ -467,6 +478,26 @@ gateway error type is recorded as `api_error`.
   `mode` option only applies when the file is created. Gateway key hashes are sha256 of the plaintext, so
   existing keys keep working.
 - `GET /admin/api/audit?limit=100` → `{items:[...]}` (`limit` range `1..500`, validated like the logs route).
+- `POST /admin/api/settings/export {password}` → JSON snapshot download (headers
+  `content-type: application/json`, `content-disposition: attachment; filename="opencode-router-settings-<stamp>.json"`,
+  `cache-control: no-store`). The snapshot is
+  `{kind:'opencode-router.settings', version:1, exportedAt, app:{name,version}, settings, providers, models, apiKeys}`:
+  all settings **including `dashboard_password_hash`**, every provider (with its plaintext `apiKey`), every
+  model and every gateway key row (with `keyHash`, since the plaintext exists only at creation). Request
+  logs, audit rows and sessions are never exported. Requires a valid dashboard session and the password
+  again (`401 invalid_password` otherwise); after 10 wrong passwords in 5 minutes one session gets
+  `429 too_many_attempts` (with `Retry-After`) on both transfer routes, so the endpoints cannot be used as a
+  password oracle; the action is audited as `settings.export`.
+- `POST /admin/api/settings/import {password, data}` where `data` is such a snapshot → `{ok:true,
+  imported:{settings,providers,models,apiKeys}, sessionsRevoked}`. The whole configuration is replaced in
+  one transaction (`Repo.restoreSnapshot`); logs, audit rows and the signing secret are untouched. Unknown
+  or malformed fields are rejected with `400 invalid_request` (never partially applied), the snapshot
+  `kind`/`version` must match, provider URLs still pass the SSRF guard, duplicates and oversized collections
+  (500 providers / 20 000 models / 1 000 keys) are refused, the body is capped at 16 MiB, and an empty
+  `dashboard_password_hash` keeps the current password instead of resetting it. The admin-internal
+  bookkeeping keys an export writes (`models_synced_at`, `models_sync_provider_id`) are accepted so a
+  snapshot always re-imports. Every other dashboard
+  session is revoked (the caller's own session stays valid). Audited as `settings.import`.
 - Audit every mutating admin action with `repo.audit(actor, action, target, detail)`: the actor is
   `session:<id>` on session-protected routes, the created session's id on `POST /admin/api/login` (a public
   route, so it is passed explicitly rather than falling back to `dashboard`), and `dashboard` on any other
@@ -485,6 +516,13 @@ gateway error type is recorded as `api_error`.
 - purges expired sessions every 10 minutes;
 - never throws out of the interval callback (log warnings instead);
 - does not start timers that keep the process alive (`unref()`).
+
+### Retention sweeper (`src/core/retention.ts`)
+`src/index.ts` runs `sweepRetention(ctx)` once at boot and then `startRetentionSweeper(ctx)` (returned stop
+function wired into graceful shutdown). The sweeper deletes request logs older than `log_retention_days` and
+audit rows older than `audit_retention_days`, then re-arms itself for the next **local midnight** (00:00),
+recomputing the delay each run so a DST change cannot drift the schedule; the timer is `unref()`ed. A failed
+sweep is logged and never thrown. `msUntilNextLocalMidnight(now)` is the pure helper behind the schedule.
 
 ## 4. Dashboard (`web/**`)
 
@@ -542,7 +580,8 @@ server-side session gate first.
   paginated table, row detail drawer with attempts timeline, export JSON/CSV, clear logs.
 - Settings: gateway readiness checklist, rotation strategy + retry + cooldown + timeout, auto sync + interval,
   log retention, model_allow_unknown, change password, session list with per-session and revoke-all actions,
-  rotate secret (with confirmation), audit log, system info (version, uptime, db path, counts).
+  rotate secret (with confirmation), audit log, system info (version, uptime, db path, counts), and a
+  **Backup & restore** card that downloads/imports the JSON snapshot through a password-confirmed modal.
 - Global: sidebar nav with active indicator, topbar with readiness pill (`Gateway ready` / `Setup needed`),
   live active-request counter, theme toggle, logout. All UI copy is English.
 - Everything must degrade gracefully when the gateway has no provider/key/model yet: prominent

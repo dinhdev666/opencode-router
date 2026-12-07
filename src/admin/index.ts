@@ -11,6 +11,7 @@ import { registerModelRoutes } from './models.js';
 import { registerKeyRoutes } from './keys.js';
 import { registerLogRoutes } from './logs.js';
 import { registerSettingsRoutes } from './settings.js';
+import { registerTransferRoutes } from './transfer.js';
 import { registerStatsRoutes } from './stats.js';
 import { HttpError } from './util.js';
 
@@ -97,6 +98,7 @@ export async function registerAdminRoutes(app: FastifyInstance, ctx: AppContext)
       registerKeyRoutes(scope, ctx);
       registerLogRoutes(scope, ctx);
       registerSettingsRoutes(scope, ctx);
+      registerTransferRoutes(scope, ctx);
       registerStatsRoutes(scope, ctx);
     },
     { prefix: '/admin/api' },

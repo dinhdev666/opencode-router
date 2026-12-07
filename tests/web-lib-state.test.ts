@@ -15,6 +15,16 @@ import { planAnimation } from '../web/src/lib/animation.js';
 import { nearestSeriesIndex } from '../web/src/lib/series.js';
 import { isResourceStale, sameDeps } from '../web/src/lib/resource-state.js';
 import { DEFAULTS, NUMERIC_SPECS, validateSettings } from '../web/src/lib/settings-form.js';
+import {
+  MAX_SNAPSHOT_BYTES,
+  SNAPSHOT_KIND,
+  SNAPSHOT_VERSION,
+  decodeSnapshotContent,
+  parseSnapshot,
+  readSnapshotBody,
+  snapshotDownloadFilename,
+  snapshotFilename,
+} from '../web/src/lib/settings-transfer.js';
 
 describe('C-20 Logs filter serialisation', () => {
   const full: LogFilters = {
@@ -274,5 +284,85 @@ describe('W14 upstream response size cap', () => {
     expect(withBytes('1073741825')).toBeDefined();
     expect(withBytes('')).toBeDefined();
     expect(withBytes('5abc')).toBeDefined();
+  });
+});
+
+describe('settings backup/restore snapshot policy', () => {
+  const valid = {
+    kind: SNAPSHOT_KIND,
+    version: SNAPSHOT_VERSION,
+    exportedAt: 1_700_000_000_000,
+    app: { name: 'opencode-router', version: '1.0.0' },
+    settings: { log_retention_days: '3' },
+    providers: [{ id: 'p-1' }],
+    models: [],
+    apiKeys: [],
+  };
+
+  it('downloads are named from the export timestamp with zero padding', () => {
+    const filename = snapshotFilename(new Date(2026, 0, 5, 7, 8, 9).getTime());
+    expect(filename).toBe('opencode-router-settings-20260105-070809.json');
+  });
+
+  it('the server filename wins and a missing header falls back to the body timestamp', () => {
+    const fromServer = snapshotDownloadFilename('opencode-router-settings-20260101-000000.json', valid, 0);
+    expect(fromServer).toBe('opencode-router-settings-20260101-000000.json');
+    expect(snapshotDownloadFilename('  ', valid, 0)).toBe(snapshotFilename(valid.exportedAt));
+    // A body without a usable timestamp still produces a filename instead of `undefined`.
+    expect(snapshotDownloadFilename(null, { kind: SNAPSHOT_KIND }, 0)).toBe(snapshotFilename(0));
+  });
+
+  it('accepts a complete v1 envelope and hands the arrays on untouched', () => {
+    const result = parseSnapshot(valid);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.providers).toBe(valid.providers);
+    expect(result.snapshot.settings.log_retention_days).toBe('3');
+  });
+
+  it('refuses anything that is not a v1 settings envelope', () => {
+    for (const value of [null, 'x', 42, [valid], { ...valid, kind: 'other' }, { ...valid, version: 2 }]) {
+      const result = parseSnapshot(value);
+      expect(result.ok, JSON.stringify(value)).toBe(false);
+    }
+  });
+
+  it('names the missing section instead of sending an incomplete snapshot', () => {
+    for (const field of ['settings', 'providers', 'models', 'apiKeys'] as const) {
+      const partial: Record<string, unknown> = { ...valid };
+      delete partial[field];
+      const result = parseSnapshot(partial);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toContain(field);
+    }
+  });
+
+  it('reports unreadable file content as copy, never as a thrown SyntaxError', () => {
+    const notJson = readSnapshotBody('{not json');
+    expect(notJson.ok).toBe(false);
+    if (!notJson.ok) expect(notJson.error).toContain('not valid JSON');
+
+    const truncated = decodeSnapshotContent(`data:application/json;base64,${btoa('{"kind":')}`);
+    expect(truncated.ok).toBe(false);
+
+    const notBase64 = decodeSnapshotContent('data:application/json;base64,not-base64!!');
+    expect(notBase64.ok).toBe(false);
+
+    const roundTrip = decodeSnapshotContent(`data:application/json;base64,${btoa(JSON.stringify(valid))}`);
+    expect(roundTrip.ok).toBe(true);
+  });
+
+  it('the client ceiling stays well under the admin route body limit', () => {
+    expect(MAX_SNAPSHOT_BYTES).toBe(8 * 1024 * 1024);
+  });
+});
+
+describe('log retention default', () => {
+  it('documents 3 days of request logs while audit retention stays at 90', () => {
+    expect(DEFAULTS.log_retention_days).toBe('3');
+    expect(DEFAULTS.audit_retention_days).toBe('90');
+    expect(NUMERIC_SPECS.log_retention_days?.hint).toContain('3 days by default');
+    expect(NUMERIC_SPECS.log_retention_days?.min).toBe(1);
+    expect(NUMERIC_SPECS.log_retention_days?.max).toBe(3650);
   });
 });

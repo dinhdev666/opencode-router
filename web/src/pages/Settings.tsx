@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Activity,
@@ -6,6 +6,8 @@ import {
   Check,
   Clock,
   Database,
+  Download,
+  HardDriveDownload,
   KeyRound,
   RefreshCw,
   Save,
@@ -14,6 +16,7 @@ import {
   SlidersHorizontal,
   Trash2,
   TriangleAlert,
+  Upload,
   Users,
   Zap,
 } from 'lucide-react';
@@ -23,7 +26,7 @@ import { Pill } from '../components/ui/Badge';
 import { CopyButton, CopyableId, InfoRow } from '../components/ui/misc';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
 import { ConfirmDialog, Modal } from '../components/ui/Modal';
-import { Field, Select, Switch, TextInput } from '../components/ui/Input';
+import { Field, PasswordInput, Select, Switch, TextInput } from '../components/ui/Input';
 import { ReadinessChecklist } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useReadiness, setupSteps } from '../lib/readiness';
@@ -31,8 +34,14 @@ import { useAuth } from '../lib/auth';
 import { api, extractErrorMessage, setUnauthorizedRedirectsSuspended, ADMIN_BASE } from '../lib/api';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { formatDateTime, formatDuration, formatNumber, formatRelative, formatUptime, titleCase } from '../lib/format';
-import { settingsValues, type SessionInfo, type SettingsValues } from '../lib/types';
+import { settingsValues, type SessionInfo, type SettingsImportResult, type SettingsSnapshot, type SettingsValues } from '../lib/types';
 import { DEFAULTS, NUMERIC_SPECS, validateSettings } from '../lib/settings-form';
+import {
+  MAX_SNAPSHOT_BYTES,
+  decodeSnapshotContent,
+  snapshotDownloadFilename,
+  type SnapshotParseResult,
+} from '../lib/settings-transfer';
 
 /** Settings edited in seconds while the server stores milliseconds. */
 const SECOND_SETTINGS = new Set(['provider_cooldown_ms', 'request_timeout_ms', 'model_sync_interval_ms', 'stream_idle_timeout_ms']);
@@ -181,6 +190,20 @@ function checkTone(status: DiagnosticStatus): 'ok' | 'warn' | 'err' {
   return status === 'ok' ? 'ok' : status === 'warn' ? 'warn' : 'err';
 }
 
+/** Saves the export as a local file; the blob is revoked once the browser starts the download. */
+function downloadSnapshotFile(text: string, filename: string): void {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.rel = 'noopener';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // Revoke on the next macrotask so Safari has started the download.
+  window.setTimeout(() => URL.revokeObjectURL(url), 4_000);
+}
+
 export function SettingsPage(): ReactNode {
   useDocumentTitle('Settings · OpenCode Router');
   const toast = useToast();
@@ -218,6 +241,14 @@ export function SettingsPage(): ReactNode {
   const [revokeTarget, setRevokeTarget] = useState<SessionInfo | null>(null);
   const [revokingSession, setRevokingSession] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [transferAction, setTransferAction] = useState<'export' | 'import' | null>(null);
+  const [transferPassword, setTransferPassword] = useState('');
+  const [transferError, setTransferError] = useState<string | null>(null);
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [transferFile, setTransferFile] = useState<{ name: string; size: number; snapshot: SettingsSnapshot } | null>(null);
+  const [transferParseError, setTransferParseError] = useState<string | null>(null);
+  const [transferResult, setTransferResult] = useState<SettingsImportResult | null>(null);
+  const transferFileRef = useRef<HTMLInputElement>(null);
 
   const settingsView = resource.data?.settings ?? null;
   // Never leave 401 redirects suspended behind if this page unmounts mid-flow.
@@ -408,6 +439,101 @@ export function SettingsPage(): ReactNode {
     } finally {
       setSyncing(false);
     }
+  };
+
+  /* ------------------------------------------------- backup & restore (settings transfer) */
+
+  const openTransfer = (action: 'export' | 'import'): void => {
+    setTransferAction(action);
+    setTransferPassword('');
+    setTransferError(null);
+    setTransferFile(null);
+    setTransferParseError(null);
+    if (action === 'export') setTransferResult(null);
+  };
+
+  const closeTransfer = (): void => {
+    setTransferAction(null);
+    setTransferPassword('');
+    setTransferError(null);
+    setTransferFile(null);
+    setTransferParseError(null);
+    if (transferFileRef.current) transferFileRef.current.value = '';
+  };
+
+  /** Reads the picked file. The body is parsed and dropped: only the envelope is kept. */
+  const pickTransferFile = async (file: File | null): Promise<void> => {
+    setTransferParseError(null);
+    setTransferFile(null);
+    if (!file) return;
+    if (file.size > MAX_SNAPSHOT_BYTES) {
+      setTransferParseError('The file is larger than the 8 MiB backup limit.');
+      return;
+    }
+    let content: string;
+    try {
+      // Read as a data URL so a truncated read fails here rather than as a server-side 400.
+      content = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => reject(reader.error ?? new Error('unreadable'));
+        reader.readAsDataURL(file);
+      });
+    } catch {
+      setTransferParseError('The selected file could not be read.');
+      return;
+    }
+    const parsed: SnapshotParseResult = decodeSnapshotContent(content);
+    if (!parsed.ok) {
+      setTransferParseError(parsed.error);
+      return;
+    }
+    setTransferFile({ name: file.name, size: file.size, snapshot: parsed.snapshot });
+  };
+
+  const exportSnapshot = async (): Promise<void> => {
+    setTransferBusy(true);
+    setTransferError(null);
+    try {
+      const result = await api.settings.exportSnapshot(transferPassword);
+      // The server names the file; the body's `exportedAt` is only the fallback and is
+      // never parsed again, so the snapshot itself stays out of the UI.
+      const filename = snapshotDownloadFilename(result.filename, result.snapshot, Date.now());
+      downloadSnapshotFile(JSON.stringify(result.snapshot, null, 2), filename);
+      closeTransfer();
+      toast.success('Backup downloaded', `${filename} — store it somewhere safe.`);
+    } catch (cause) {
+      setTransferError(extractErrorMessage(cause));
+    } finally {
+      setTransferBusy(false);
+    }
+  };
+
+  const importSnapshot = async (): Promise<void> => {
+    if (!transferFile) return;
+    setTransferBusy(true);
+    setTransferError(null);
+    try {
+      const result = await api.settings.importSnapshot(transferPassword, transferFile.snapshot);
+      setTransferResult(result);
+      closeTransfer();
+      refreshReadiness();
+      resource.refresh();
+      audit.refresh();
+      toast.success(
+        'Backup restored',
+        `${formatNumber(result.imported.providers)} provider(s) · ${formatNumber(result.imported.models)} model(s) · ` +
+          `${formatNumber(result.imported.apiKeys)} key(s) · ${formatNumber(result.imported.settings)} setting(s) restored`,
+      );
+    } catch (cause) {
+      setTransferError(extractErrorMessage(cause));
+      return;
+    } finally {
+      setTransferBusy(false);
+    }
+    // The snapshot was applied: the picked file is stale and a retry would re-apply it.
+    setTransferFile(null);
+    if (transferFileRef.current) transferFileRef.current.value = '';
   };
 
   const steps = setupSteps(bootstrap);
@@ -978,6 +1104,66 @@ export function SettingsPage(): ReactNode {
         </SectionCard>
       ) : null}
 
+      {/* Backup & restore: both directions are password-gated by the admin API, so the
+          snapshot only ever crosses the wire as the response/request body of one call. */}
+      <SectionCard
+        className="mb-4"
+        title="Backup & restore"
+        description="Move every setting between routers through one password-protected JSON file"
+        icon={<HardDriveDownload className="h-4 w-4" aria-hidden />}
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Download className="h-3.5 w-3.5" aria-hidden />}
+              disabled={transferBusy}
+              onClick={() => openTransfer('export')}
+            >
+              Export
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Upload className="h-3.5 w-3.5" aria-hidden />}
+              disabled={transferBusy}
+              onClick={() => openTransfer('import')}
+            >
+              Import
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          <div
+            className="flex items-start gap-2.5 rounded-xl border px-3.5 py-3"
+            style={{ borderColor: 'var(--warn-border)', background: 'var(--warn-bg)' }}
+          >
+            <TriangleAlert className="mt-0.5 h-4 w-4 flex-none" style={{ color: 'var(--warn)' }} aria-hidden />
+            <p className="text-[12.5px] t-muted">
+              The backup file contains secrets: provider API keys, gateway key hashes and the dashboard password hash.
+              Request logs are not included. Treat the file like a password and delete it once it is restored.
+            </p>
+          </div>
+
+          {transferResult ? (
+            <div className="panel-flat px-3.5 py-1">
+              <InfoRow label="Providers restored" value={formatNumber(transferResult.imported.providers)} />
+              <InfoRow label="Models restored" value={formatNumber(transferResult.imported.models)} />
+              <InfoRow label="Gateway keys restored" value={formatNumber(transferResult.imported.apiKeys)} />
+              <InfoRow label="Settings restored" value={formatNumber(transferResult.imported.settings)} />
+              <InfoRow label="Other sessions signed out" value={formatNumber(transferResult.sessionsRevoked)} />
+            </div>
+          ) : (
+            <p className="hint">
+              Export the current providers, models, gateway keys and settings — the dashboard password included — into
+              one JSON download. Import replaces them on this router and signs out every other dashboard session; the
+              browser you are using stays signed in.
+            </p>
+          )}
+        </div>
+      </SectionCard>
+
       <SectionCard
         title="Audit log"
         description="Every mutating dashboard action"
@@ -1065,6 +1251,108 @@ export function SettingsPage(): ReactNode {
         onCancel={() => setConfirmReload(false)}
         onConfirm={discardAndReload}
       />
+
+      <Modal
+        open={transferAction !== null}
+        onClose={closeTransfer}
+        title={transferAction === 'import' ? 'Restore from a backup file' : 'Export settings backup'}
+        description={
+          transferAction === 'import'
+            ? 'Import replaces the providers, models, gateway keys and settings stored on this router.'
+            : 'The admin API returns one JSON file with every stored setting.'
+        }
+        size="md"
+        busy={transferBusy}
+        footer={
+          <>
+            <Button variant="ghost" onClick={closeTransfer} disabled={transferBusy}>
+              Cancel
+            </Button>
+            {transferAction === 'import' ? (
+              <Button
+                variant="primary"
+                icon={<Upload className="h-3.5 w-3.5" aria-hidden />}
+                loading={transferBusy}
+                // An unreadable or invalid file blocks the submit instead of sending a 400.
+                disabled={transferFile === null || transferParseError !== null}
+                onClick={() => void importSnapshot()}
+              >
+                Restore settings
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                icon={<Download className="h-3.5 w-3.5" aria-hidden />}
+                loading={transferBusy}
+                onClick={() => void exportSnapshot()}
+              >
+                Download backup
+              </Button>
+            )}
+          </>
+        }
+      >
+        <div className="space-y-3.5">
+          <div
+            className="flex items-start gap-2.5 rounded-xl border px-3.5 py-3"
+            style={{ borderColor: 'var(--err-border)', background: 'var(--err-bg)' }}
+          >
+            <TriangleAlert className="mt-0.5 h-4 w-4 flex-none" style={{ color: 'var(--err)' }} aria-hidden />
+            <p className="text-[12.5px] t-muted">
+              This file is a credential: it carries provider API keys, gateway key hashes and the dashboard password
+              hash. Anyone holding it can read them. It contains no request logs.
+            </p>
+          </div>
+
+          <Field
+            label="Dashboard password"
+            htmlFor="transfer-password"
+            required
+            error={transferError}
+            hint="Required by the admin API for both export and import."
+          >
+            <PasswordInput
+              id="transfer-password"
+              value={transferPassword}
+              autoFocus
+              invalid={Boolean(transferError)}
+              autoComplete="current-password"
+              onChange={(next) => {
+                setTransferPassword(next);
+                setTransferError(null);
+              }}
+            />
+          </Field>
+
+          {transferAction === 'import' ? (
+            <div className="space-y-2.5">
+              <Field
+                label="Backup file"
+                htmlFor="transfer-file"
+                error={transferParseError}
+                hint="A JSON file produced by “Export” on this or another router."
+              >
+                <input
+                  ref={transferFileRef}
+                  id="transfer-file"
+                  className="input"
+                  type="file"
+                  accept="application/json,.json"
+                  disabled={transferBusy}
+                  onChange={(event) => void pickTransferFile(event.target.files?.[0] ?? null)}
+                />
+              </Field>
+              {transferFile ? (
+                <p className="hint">
+                  Ready to restore {transferFile.name} ({formatBytesLocal(transferFile.size)}) — providers, models,
+                  gateway keys and settings.
+                </p>
+              ) : null}
+              <p className="hint">Every other dashboard session is signed out by the restore; this one stays valid.</p>
+            </div>
+          ) : null}
+        </div>
+      </Modal>
 
       <Modal
         open={newSecret !== null}
