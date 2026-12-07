@@ -2401,12 +2401,20 @@ async function main(): Promise<void> {
         before.settings.log_retention_days === '3',
         `default log retention=${before.settings.log_retention_days}, expected the minimal 3-day default`,
       );
+      assert(
+        before.settings.auto_sync_models === 'false',
+        `default auto_sync_models=${before.settings.auto_sync_models}, expected automatic sync to be off`,
+      );
+      assert(
+        before.settings.model_sync_interval_ms === '10800000',
+        `default model_sync_interval_ms=${before.settings.model_sync_interval_ms}, expected three hours`,
+      );
       await adminJson('/settings', { method: 'PATCH', body: { max_retries: '3', log_retention_days: '7' } });
       const body = await adminJson<{ settings: Record<string, string> }>('/settings');
       assert(body.settings.log_retention_days === '7', `retention=${body.settings.log_retention_days}`);
       assert(!JSON.stringify(body.settings).includes('dashboard_password_hash'), 'password hash leaked');
       assert(!JSON.stringify(body.settings).includes('scrypt$'), 'password hash leaked');
-      return 'default retention=3, retention=7, hash hidden';
+      return 'defaults retention=3/sync off/3h, retention=7, hash hidden';
     });
 
     await check('settings export → import round-trip (password confirmed, logs excluded)', async () => {

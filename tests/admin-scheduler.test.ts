@@ -30,6 +30,10 @@ vi.mock('../src/admin/sync.js', () => ({
 
 import { getSchedulerStatus, resetSchedulerStatus, startScheduler } from '../src/admin/scheduler.js';
 import type { AppContext } from '../src/core/context.js';
+import { DEFAULT_MODEL_SYNC_INTERVAL_MS } from '../src/core/seed.js';
+
+/** Numeric form of the shipped three-hour default. */
+const THREE_HOURS_MS = Number(DEFAULT_MODEL_SYNC_INTERVAL_MS);
 import type { ProviderRow } from '../src/types.js';
 import { provider } from './helpers.js';
 
@@ -54,6 +58,7 @@ interface FakeHarness {
 
 function makeHarness(options: { providers?: ProviderRow[]; settings?: Record<string, string> } = {}): FakeHarness {
   const settings: Record<string, string> = {
+    // Automatic sync is off by default; the sync-path cases opt in explicitly here.
     auto_sync_models: 'true',
     model_sync_interval_ms: '300000',
     ...options.settings,
@@ -127,6 +132,30 @@ afterEach(() => {
 });
 
 describe('startScheduler', () => {
+  it('stays idle while automatic sync is off, the shipped default', async () => {
+    vi.useFakeTimers();
+    const harness = makeHarness({ settings: { auto_sync_models: 'false' } });
+    start(harness);
+
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000);
+
+    expect(sync.syncCalls).toBe(0);
+    expect(getSchedulerStatus(harness.ctx).nextSyncInMs).toBeNull();
+  });
+
+  it('uses the three-hour default interval once sync is enabled', async () => {
+    vi.useFakeTimers();
+    const harness = makeHarness({ settings: { model_sync_interval_ms: DEFAULT_MODEL_SYNC_INTERVAL_MS } });
+    start(harness);
+
+    // Initial timer fires 5 s after boot; the next one is a full default interval away.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sync.syncCalls).toBe(1);
+    const nextSyncInMs = getSchedulerStatus(harness.ctx).nextSyncInMs ?? 0;
+    expect(nextSyncInMs).toBeGreaterThan(THREE_HOURS_MS - 60_000);
+    expect(nextSyncInMs).toBeLessThanOrEqual(THREE_HOURS_MS);
+  });
+
   it('applies the 30 s minimum sync interval', async () => {
     vi.useFakeTimers();
     const harness = makeHarness({ settings: { model_sync_interval_ms: '1000' } });
