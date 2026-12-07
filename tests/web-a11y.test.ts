@@ -37,6 +37,7 @@ const logsSource = readSource('pages/Logs.tsx');
 const loginSource = readSource('pages/Login.tsx');
 const settingsSource = readSource('pages/Settings.tsx');
 const sidebarSource = readSource('components/layout/Sidebar.tsx');
+const setupBannerSource = readSource('components/SetupBanner.tsx');
 
 /* ------------------------------------------------------------- CSS helpers */
 
@@ -334,6 +335,16 @@ describe('W15 AreaChart geometry', () => {
     expect(deps).toContain('[series, width, height, maxValue, pad]');
     // The hover index stays out of the memo so the crosshair remains live.
     expect(deps).not.toContain('hover');
+  });
+});
+
+describe('setup banner spacing', () => {
+  it('gives the checklist body the same top padding as its sides', () => {
+    // The banner header carries its own gradient background, so a body without top
+    // padding glued the checklist cards to the header (0px gap, measured in Chrome).
+    const body = /<div className="p-4">\s*\n\s*<ReadinessChecklist/.exec(setupBannerSource)?.[0] ?? '';
+    expect(body).not.toBe('');
+    expect(setupBannerSource).not.toContain('className="px-4 pb-4"');
   });
 });
 
