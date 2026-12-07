@@ -31,6 +31,30 @@ describe('usageFromPayload', () => {
     ).toEqual({ inputTokens: 7, outputTokens: 3, cachedTokens: 10 });
   });
 
+  it('characterizes the Anthropic cache accounting: cache tokens never enter input or total', () => {
+    // Anthropic reports `input_tokens` *excluding* cache reads/writes and has no
+    // `total_tokens`, so the derived total is provider input + output (10 here) while
+    // `cachedTokens` folds reads and writes together. This pins the current cross-surface
+    // divergence: unlike OpenAI (`cached_tokens` is a subset of `input_tokens`, writes are
+    // a separate field), nothing is double counted, but the dashboard total excludes the
+    // cached input. Changing it needs a SPEC/schema decision (no `cache_write_tokens`
+    // column exists), so the audit deliberately leaves it as is.
+    const partial = usageFromPayload({
+      input_tokens: 7,
+      output_tokens: 3,
+      cache_read_input_tokens: 4,
+      cache_creation_input_tokens: 6,
+    });
+    const zero: Usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, reasoningTokens: 0, cachedTokens: 0 };
+    expect(mergeUsage(zero, partial)).toEqual({
+      inputTokens: 7,
+      outputTokens: 3,
+      totalTokens: 10,
+      reasoningTokens: 0,
+      cachedTokens: 10,
+    });
+  });
+
   it('reads a Responses usage object', () => {
     expect(
       usageFromPayload({
@@ -90,6 +114,22 @@ describe('mergeUsage', () => {
     mergeUsage(base, { inputTokens: 99 });
     expect(base.inputTokens).toBe(1);
   });
+
+  it('never counts cached tokens twice in inputTokens or the derived total', () => {
+    const zero: Usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, reasoningTokens: 0, cachedTokens: 0 };
+    // OpenAI semantics: `cached_tokens` is a *subset* of `input_tokens`, so a cached
+    // token must not be added again to input or to the derived total.
+    const patch = { inputTokens: 9, outputTokens: 8, cachedTokens: 2, reasoningTokens: 1 };
+    expect(mergeUsage(zero, patch)).toEqual({
+      inputTokens: 9,
+      outputTokens: 8,
+      totalTokens: 17,
+      reasoningTokens: 1,
+      cachedTokens: 2,
+    });
+    // A usage frame that only reports cache tokens must not move the total either.
+    expect(mergeUsage(zero, { cachedTokens: 2 }).totalTokens).toBe(0);
+  });
 });
 
 describe('extractUsageFromJson', () => {
@@ -115,6 +155,36 @@ describe('extractUsageFromJson', () => {
         response: { usage: { input_tokens: 7, output_tokens: 5, total_tokens: 12 } },
       }),
     ).toEqual({ inputTokens: 7, outputTokens: 5, totalTokens: 12 });
+  });
+
+  it('reads Responses usage from every terminal event, not only response.completed', () => {
+    // `response.incomplete` (e.g. max_output_tokens) still bills the produced tokens.
+    expect(
+      extractUsageFromJson({
+        type: 'response.incomplete',
+        response: {
+          status: 'incomplete',
+          usage: {
+            input_tokens: 6,
+            output_tokens: 4,
+            total_tokens: 10,
+            input_tokens_details: { cached_tokens: 1 },
+            output_tokens_details: { reasoning_tokens: 2 },
+          },
+        },
+      }),
+    ).toEqual({ inputTokens: 6, outputTokens: 4, totalTokens: 10, reasoningTokens: 2, cachedTokens: 1 });
+
+    // `response.failed` may carry usage (partial generation) or a null usage object.
+    expect(
+      extractUsageFromJson({
+        type: 'response.failed',
+        response: { status: 'failed', usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4 } },
+      }),
+    ).toEqual({ inputTokens: 3, outputTokens: 1, totalTokens: 4 });
+    expect(
+      extractUsageFromJson({ type: 'response.failed', response: { status: 'failed', usage: null } }),
+    ).toEqual({});
   });
 
   it('returns an empty patch for junk', () => {

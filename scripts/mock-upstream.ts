@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 /**
  * Deterministic mock upstream that mirrors the reference provider's API surface:
  * OpenAI Chat Completions, OpenAI Responses, Anthropic Messages (stream + non-stream),
- * `/models`, `/messages/count_tokens`, tool calls, vision and reasoning usage.
+ * `/models`, `/messages/count_tokens`, `/responses/input_tokens`, tool calls, vision and reasoning usage.
  *
  * Test-only. It exists so gateway mechanics can be verified without burning the real
  * provider's free quota. Quota/rate-limit behaviour is injectable via `/__control`.
@@ -647,6 +647,12 @@ const server = createServer(async (req, res) => {
     if (path === '/v1/messages/count_tokens') {
       const body = JSON.parse((await readBody(req)) || '{}') as { messages?: unknown };
       json(res, 200, { input_tokens: 5 + (Array.isArray(body.messages) ? body.messages.length : 0) });
+      return;
+    }
+    if (path === '/v1/responses/input_tokens') {
+      const body = JSON.parse((await readBody(req)) || '{}') as { input?: unknown };
+      const items = Array.isArray(body.input) ? body.input.length : body.input === undefined ? 0 : 1;
+      json(res, 200, { object: 'response.input_tokens', input_tokens: 5 + items });
       return;
     }
     json(res, 404, { error: { message: `mock: unknown path ${path}` } });

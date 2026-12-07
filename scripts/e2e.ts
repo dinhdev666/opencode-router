@@ -1495,6 +1495,59 @@ async function main(): Promise<void> {
       return `input_tokens=${body.input_tokens}`;
     });
 
+    await check('responses input_tokens passthrough writes no generation usage', async () => {
+      const before = await logTotal();
+      const response = await gateway('/v1/responses/input_tokens', {
+        body: { model: MODEL, input: 'Count the tokens in this sentence.' },
+      });
+      const body = (await response.json()) as { object?: string; input_tokens?: number };
+      assert(response.ok, `status ${response.status}`);
+      assert(body.object === 'response.input_tokens', `unexpected object ${body.object}`);
+      assert(typeof body.input_tokens === 'number', 'expected input_tokens');
+      const after = await waitForLogTotalStable(before + 1);
+      assert(after === before + 1, `expected exactly one log row, got ${after - before}`);
+      const logs = await adminJson<{
+        logs: Array<{ surface: string; stream: boolean; inputTokens: number; outputTokens: number; totalTokens: number }>;
+      }>('/logs?limit=3&surface=responses');
+      const row = logs.logs[0];
+      assert(row, 'expected the count_tokens log row');
+      assert(row.surface === 'responses', `unexpected surface ${row.surface}`);
+      assert(row.stream === false, 'count_tokens must be logged as non-streaming');
+      assert(
+        row.inputTokens === 0 && row.outputTokens === 0 && row.totalTokens === 0,
+        `counted tokens leaked into generation usage: ${JSON.stringify(row)}`,
+      );
+      return `object=response.input_tokens input_tokens=${body.input_tokens}, log tokens 0`;
+    });
+
+    await check('responses stream logs cached input tokens as a subset of input', async () => {
+      const before = await logTotal();
+      const response = await gateway('/v1/responses', {
+        body: { model: MODEL, input: 'Count from 1 to 3.', stream: true },
+      });
+      const text = await response.text();
+      assert(response.ok, `status ${response.status}`);
+      assert(text.includes('response.completed'), 'expected response.completed');
+      const after = await waitForLogTotalStable(before + 1);
+      assert(after === before + 1, `expected exactly one log row, got ${after - before}`);
+      const logs = await adminJson<{
+        logs: Array<{ stream: boolean; inputTokens: number; outputTokens: number; cachedTokens: number; totalTokens: number }>;
+      }>('/logs?limit=3&surface=responses');
+      const row = logs.logs[0];
+      assert(row, 'expected the responses stream log row');
+      assert(row.stream === true, 'expected a streaming row');
+      // The mock advertises input_tokens_details.cached_tokens = 2 while total_tokens is
+      // input + output: cached tokens are a subset of the input and must never be added
+      // on top of it in any column.
+      assert(row.cachedTokens === 2, `expected cached_tokens=2, got ${row.cachedTokens}`);
+      assert(
+        row.totalTokens === row.inputTokens + row.outputTokens,
+        `expected total_tokens=${row.inputTokens + row.outputTokens} (not cached+input+output), got ${row.totalTokens}`,
+      );
+      assert(row.inputTokens > 0 && row.outputTokens > 0, `unexpected usage ${JSON.stringify(row)}`);
+      return `input=${row.inputTokens} cached=${row.cachedTokens} total=${row.totalTokens}`;
+    });
+
     await check('Anthropic-shaped errors for /v1/messages failures', async () => {
       const response = await gateway('/v1/messages', {
         body: { model: 'does/not-exist', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] },

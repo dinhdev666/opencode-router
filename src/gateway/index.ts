@@ -11,6 +11,7 @@ import { registerProxyRoutes } from './proxy.js';
  *
  * - `POST /v1/chat/completions` (OpenAI Chat Completions)
  * - `POST /v1/responses`        (OpenAI Responses)
+ * - `POST /v1/responses/input_tokens`
  * - `POST /v1/messages`         (Anthropic Messages)
  * - `POST /v1/messages/count_tokens`
  * - `GET  /v1/models`, `GET /v1/models/:id`
