@@ -57,9 +57,15 @@ differs, so the boot script stays lock-free for an already-initialized file whil
 
 Settings keys with defaults: `dashboard_password_hash`, `rotation_strategy` (`round-robin`),
 `max_retries` (`3`), `provider_cooldown_ms` (`60000`), `request_timeout_ms` (`600000`),
-`auto_sync_models` (`true`), `model_sync_interval_ms` (`300000`), `log_retention_days` (`3`),
+`auto_sync_models` (`false`), `model_sync_interval_ms` (`10800000`), `log_retention_days` (`3`),
 `audit_retention_days` (`90`), `model_allow_unknown` (`false`), `upstream_user_agent` (`opencode-router/1.0`),
 `stream_idle_timeout_ms` (`120000`), `upstream_response_max_bytes` (`0`).
+
+Legacy defaults: a stored setting row always wins over the default, so a database still holding a value
+this project used to ship as a default is migrated once at boot to the current default — audited as
+`settings.default.migrated` with the key as target. The migrated pairs are `log_retention_days`
+`30 → 3`, `auto_sync_models` `true → false` and `model_sync_interval_ms` `300000 → 10800000`. Any other
+stored value is an explicit operator choice and is left untouched.
 
 `upstream_response_max_bytes` caps a buffered (non-streaming) upstream response body: `0` means unlimited
 (the default) and any other value must be `1024`…`1073741824`. A larger body aborts the request with
@@ -314,10 +320,8 @@ request that succeeds on its first attempt stores **no** `request_attempts` row 
 carries provider, status, latency and `attempts`, and `GET /admin/api/logs/:id` reconstructs that
 one-entry timeline on read. Only failed attempts and failover attempts own a timeline row.
 `log_retention_days` defaults to `3`, and `src/core/retention.ts` sweeps retention once at boot and then
-every local midnight, so a long-running server never keeps history past the configured window. A database
-still holding the old shipped default (`30`) is migrated to `3` once at boot — audited as
-`settings.log_retention.default` — while any other stored value is an explicit operator choice and is left
-untouched.
+every local midnight, so a long-running server never keeps history past the configured window (a database
+still holding the legacy `30` default is migrated once at boot, see §2 "Legacy defaults").
 
 ## 3. Admin API (`src/admin/**`, prefix `/admin/api`)
 
@@ -508,8 +512,9 @@ untouched.
 
 ### Scheduler (`src/admin/scheduler.ts`)
 `startScheduler(ctx)` returns a stop function. It:
-- every `model_sync_interval_ms` (min 30s) syncs models when `auto_sync_models=true` and an enabled provider exists
-  (all enabled providers, see §3 Models);
+- every `model_sync_interval_ms` (default 3h, min 30s) syncs models when `auto_sync_models=true` — automatic
+  sync is **off by default**, so the scheduler only probes cooldowns until the operator enables it — and an
+  enabled provider exists (all enabled providers, see §3 Models);
 - probes providers whose cooldown is active and clears the cooldown when the probe succeeds; at most 3 probes
   run per tick and an in-memory cursor (reset on process restart) rotates through the cooling-down set, so providers beyond the first
   three are not starved. Probes go through the same SSRF guard as the admin test/sync routes;

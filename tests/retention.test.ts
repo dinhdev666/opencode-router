@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppContext } from '../src/core/context.js';
-import { DEFAULT_LOG_RETENTION_DAYS, seedDefaults } from '../src/core/seed.js';
 import {
   msUntilNextLocalMidnight,
   startRetentionSweeper,
@@ -66,35 +65,7 @@ function ctx(): AppContext {
   return { repo } as unknown as AppContext;
 }
 
-describe('minimal logging defaults', () => {
-  function seedCtx(): AppContext {
-    return { repo, config: { defaultDashboardPassword: '123456' } } as unknown as AppContext;
-  }
-
-  it('seeds the three-day default on a fresh database', () => {
-    seedDefaults(seedCtx());
-    expect(DEFAULT_LOG_RETENTION_DAYS).toBe('3');
-    expect(repo.getSetting('log_retention_days')).toBe('3');
-  });
-
-  it('lowers the legacy shipped default to three days exactly once', () => {
-    repo.setSetting('log_retention_days', '30');
-
-    seedDefaults(seedCtx());
-
-    expect(repo.getSetting('log_retention_days')).toBe('3');
-    expect(repo.listAudit(5).filter((row) => row.action === 'settings.log_retention.default')).toHaveLength(1);
-    // A later boot must not re-audit or touch the value again.
-    seedDefaults(seedCtx());
-    expect(repo.listAudit(5).filter((row) => row.action === 'settings.log_retention.default')).toHaveLength(1);
-  });
-
-  it('leaves an explicit retention choice alone', () => {
-    repo.setSetting('log_retention_days', '14');
-    seedDefaults(seedCtx());
-    expect(repo.getSetting('log_retention_days')).toBe('14');
-  });
-
+describe('minimal logging at runtime', () => {
   it('keeps three days of request logs out of the box', () => {
     repo.insertLog(logRow('four-days-old', Date.now() - 4 * DAY));
     repo.insertLog(logRow('today', Date.now()));

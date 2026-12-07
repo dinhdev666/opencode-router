@@ -36,8 +36,10 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   max_retries: '3',
   provider_cooldown_ms: '60000',
   request_timeout_ms: '600000',
-  auto_sync_models: 'true',
-  model_sync_interval_ms: '300000',
+  // Catalog sync is opt-in: the scheduler only syncs when the operator turns it on, and
+  // then every three hours by default.
+  auto_sync_models: 'false',
+  model_sync_interval_ms: '10800000',
   // Minimal logging by default: request logs older than three days are purged on boot
   // and every local midnight (see `src/core/retention.ts`).
   log_retention_days: '3',

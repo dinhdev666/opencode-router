@@ -114,7 +114,8 @@ is read once at boot. `pnpm check:docs` fails when the template and `src/config.
 documented default contradicts the code.
 
 Runtime settings (rotation strategy, retry budget, provider cooldown, request timeout, SSE idle timeout,
-auto model sync interval, log retention, audit retention, …) live in **Dashboard → Settings**.
+automatic model sync — **off by default**, every three hours once enabled — log retention, audit retention, …)
+live in **Dashboard → Settings**.
 
 ## Using the gateway
 

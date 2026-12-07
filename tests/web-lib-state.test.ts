@@ -366,3 +366,15 @@ describe('log retention default', () => {
     expect(NUMERIC_SPECS.log_retention_days?.max).toBe(3650);
   });
 });
+
+describe('catalog sync defaults', () => {
+  it('ships automatic sync off and a three-hour interval', () => {
+    // The server seeds the same values (`DEFAULT_AUTO_SYNC_MODELS`/`..._INTERVAL_MS`);
+    // the dashboard mirror is what a fresh install renders before /settings answers.
+    expect(DEFAULTS.auto_sync_models).toBe('false');
+    expect(DEFAULTS.model_sync_interval_ms).toBe('10800'); // seconds
+    expect(NUMERIC_SPECS.model_sync_interval_ms?.hint).toContain('3 hours');
+    expect(NUMERIC_SPECS.model_sync_interval_ms?.min).toBe(30);
+    expect(NUMERIC_SPECS.model_sync_interval_ms?.max).toBe(86400);
+  });
+});
