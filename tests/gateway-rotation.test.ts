@@ -136,6 +136,40 @@ describe('orderProviders candidate set', () => {
   });
 });
 
+describe('orderProviders model ownership (G3)', () => {
+  beforeEach(() => resetRotationCursor(0));
+
+  it('G3: tries the model owner first and keeps the other providers as failover', () => {
+    const candidates = [provider('a'), provider('b'), provider('c')];
+    const rotation = orderProviders(candidates, 0, 'round-robin', { ownerProviderId: 'c' });
+    expect(ids(rotation.candidates)).toEqual(['c', 'a', 'b']);
+  });
+
+  it('G3: keeps the strategy order when the owner is not an enabled candidate', () => {
+    const candidates = [provider('a'), provider('b', { enabled: false }), provider('c')];
+    const rotation = orderProviders(candidates, 0, 'priority', { ownerProviderId: 'b' });
+    expect(ids(rotation.candidates)).toEqual(['a', 'c']);
+  });
+
+  it('G3: null owner keeps the pure rotation', () => {
+    const candidates = [provider('a'), provider('b')];
+    expect(ids(orderProviders(candidates, 0, 'priority', { ownerProviderId: null }).candidates)).toEqual(['a', 'b']);
+    resetRotationCursor(0);
+    expect(ids(orderProviders(candidates, 0, 'round-robin').candidates)).toEqual(['a', 'b']);
+  });
+
+  it('G3: a cooling owner is still skipped in favour of a warm provider', () => {
+    const now = 1_000_000;
+    const rotation = orderProviders(
+      [provider('owner', { cooldownUntil: now + 5_000 }), provider('other')],
+      now,
+      'priority',
+      { ownerProviderId: 'owner' },
+    );
+    expect(ids(rotation.candidates)).toEqual(['other']);
+  });
+});
+
 describe('parseRotationStrategy', () => {
   it('accepts the three documented strategies', () => {
     expect(parseRotationStrategy('round-robin')).toBe('round-robin');

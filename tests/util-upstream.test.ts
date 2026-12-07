@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiError } from '../src/util/errors.js';
-import { joinUrl, redactUrl, upstreamFetch } from '../src/util/upstream.js';
+import { joinUrl, readJsonBody, redactUrl, upstreamFetch } from '../src/util/upstream.js';
 
 interface TestServer {
   base: string;
@@ -406,6 +406,34 @@ describe('upstreamFetch request headers (GW-06/GW-07)', () => {
     await response.response.text();
     response.dispose();
     expect(server.headers()?.['anthropic-version']).toBe('2025-01-01');
+  });
+});
+
+describe('readJsonBody size cap (A4)', () => {
+  it('A4: parses an unbounded body exactly as before', async () => {
+    expect(await readJsonBody(new Response('{"data":[1]}'))).toEqual({ data: [1] });
+    expect(await readJsonBody(new Response('   '))).toBeNull();
+    expect(await readJsonBody(new Response('not json'))).toBe('not json');
+  });
+
+  it('A4: rejects a body that exceeds the cap while reading', async () => {
+    const error = await readJsonBody(new Response(JSON.stringify({ pad: 'x'.repeat(2_048) })), 1_024).catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe('upstream_response_too_large');
+    expect((error as ApiError).status).toBe(502);
+  });
+
+  it('A4: refuses an oversized declared content-length before buffering', async () => {
+    const response = new Response('{"data":[]}', { headers: { 'content-length': '9999' } });
+    const error = await readJsonBody(response, 1_024).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe('upstream_response_too_large');
+  });
+
+  it('A4: strips a UTF-8 BOM on the capped path too', async () => {
+    expect(await readJsonBody(new Response('\uFEFF{"a":1}'), 1_024)).toEqual({ a: 1 });
   });
 });
 

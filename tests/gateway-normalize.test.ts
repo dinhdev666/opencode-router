@@ -140,6 +140,59 @@ describe('normalizeBody', () => {
     expect(normalizeBody('messages', { model: 'm', stream: true }, null).usageInjected).toBe(false);
   });
 
+  it('G6: never overwrites an explicit include_usage:false', () => {
+    const out = normalizeBody('chat', { model: 'm', stream: true, stream_options: { include_usage: false } }, null);
+    expect(out.usageInjected).toBe(false);
+    expect(out.body.stream_options).toEqual({ include_usage: false });
+    expect(out.changed).toBe(false);
+
+    // Sibling options are still preserved when injection does happen.
+    const sibling = normalizeBody('chat', { model: 'm', stream: true, stream_options: { include_usage: false, foo: 2 } }, null);
+    expect(sibling.body.stream_options).toEqual({ include_usage: false, foo: 2 });
+  });
+
+  it('G8: strips the hint for a model that claims reasoning support with no efforts', () => {
+    const supportedWithoutEfforts = model({ reasoning: { supported: true, efforts: [], defaultEffort: null } });
+    const chat = normalizeBody('chat', { model: 'm', reasoning_effort: 'high' }, supportedWithoutEfforts);
+    expect('reasoning_effort' in chat.body).toBe(false);
+    expect(chat.changed).toBe(true);
+    expect(chat.requestedEffort).toBeNull();
+    expect(chat.appliedEffort).toBeNull();
+
+    const responses = normalizeBody('responses', { model: 'm', reasoning: { effort: 'high', summary: 'auto' } }, supportedWithoutEfforts);
+    // Only the effort field is dropped; the client's `summary` option is preserved.
+    expect(responses.body.reasoning).toEqual({ summary: 'auto' });
+    expect(responses.changed).toBe(true);
+
+    const responsesOnlyEffort = normalizeBody('responses', { model: 'm', reasoning: { effort: 'high' } }, supportedWithoutEfforts);
+    expect('reasoning' in responsesOnlyEffort.body).toBe(false);
+  });
+
+  it('G16: forwards the default/highest effort for an off-ladder request', () => {
+    const defaulted = model({
+      reasoning: { supported: true, efforts: ['none', 'low', 'high'], defaultEffort: 'high' },
+    });
+    const out = normalizeBody('chat', { model: 'm', reasoning_effort: 'ultra' }, defaulted);
+    expect(out.appliedEffort).toBe('high');
+    expect(out.body.reasoning_effort).toBe('high');
+    expect(out.changed).toBe(true);
+  });
+
+  it('G18: drops stream from a count_tokens body and marks it changed', () => {
+    const out = normalizeBody(
+      'messages',
+      { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+      null,
+      { countTokens: true },
+    );
+    expect('stream' in out.body).toBe(false);
+    expect(out.changed).toBe(true);
+
+    // A body without `stream` keeps the raw-bytes fast path.
+    const untouched = normalizeBody('messages', { model: 'm', messages: [] }, null, { countTokens: true });
+    expect(untouched.changed).toBe(false);
+  });
+
   it('returns a copy rather than mutating the caller body', () => {
     const body: Json = { model: 'm', stream: true };
     const out = normalizeBody('chat', body, null);
