@@ -1396,8 +1396,13 @@ describe('D-01/D-02/D-14: CI workflow wiring', () => {
 
   it('T14: the artifact upload cannot mask a build failure and keeps the verify log', () => {
     const build = jobBlock(workflow(), 'build-and-e2e');
-    expect(build).toContain("if-no-files-found: ${{ failure() && 'warn' || 'error' }}");
+    // The success path requires the build output; the failure path only warns, so the real
+    // build error is never replaced by an upload failure. (`failure()` is not available in
+    // a `with:` expression, so this is two conditional steps rather than one expression.)
+    expect(build).toContain('if-no-files-found: error');
     expect(build).toContain('if-no-files-found: warn');
+    expect(build).toContain('if: success()');
+    expect(build).toContain('if: failure()');
     expect(build).toContain('verify.log');
     expect(build).toContain('set -o pipefail');
     expect(build).toContain('if: always()');

@@ -168,14 +168,26 @@ jobs:
           pnpm verify 2>&1 | tee "$RUNNER_TEMP/verify.log"
 
       - name: Upload build artifacts
-        # Always upload so a failing run still leaves the built dist/ for debugging. On a
-        # failed run a missing artifact is only a warning, so the real build error is not
-        # masked by an upload failure (T14).
-        if: always()
+        # Always upload so a failing run still leaves the built dist/ for debugging. A
+        # missing artifact is an error when the gate passed (the build must exist) and
+        # only a warning when it failed, so the real build error is never masked by an
+        # upload failure (T14). `failure()` is not available in `with`, hence two steps.
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: opencode-router-build
-          if-no-files-found: ${{ failure() && 'warn' || 'error' }}
+          if-no-files-found: error
+          path: |
+            dist/
+            web/dist/
+          retention-days: 7
+
+      - name: Upload build artifacts (failed run)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-router-build-failed
+          if-no-files-found: warn
           path: |
             dist/
             web/dist/
