@@ -50,6 +50,13 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
   enable/disable, rotate, revoke), Providers (test, sync, cooldown state), Models (filters, bulk actions),
   Logs (filters, live tail, export), Settings (routing, retention, sessions, secret rotation, audit).
   Dark/light, Inter, Lucide, glassmorphism.
+- **Minimal logging by default**: request logs are metadata only (no request/response bodies), a
+  `User-Agent` is truncated to 120 characters, a first-attempt success stores no extra attempt row, and
+  history older than **3 days** is purged at boot and every local midnight. Both windows stay configurable
+  in Settings (`log_retention_days` for request logs, `audit_retention_days` for the audit trail).
+- **Settings backup & restore**: export every setting, provider, model and gateway key (plus the dashboard
+  password hash) to a JSON file and import it back — logs are never included, and both directions re-ask for
+  the dashboard password. See *Dashboard → Settings → Backup & restore*.
 - **SQLite** storage via Node's built-in `node:sqlite` — no native build step.
 
 ## Requirements

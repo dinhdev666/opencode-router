@@ -2,7 +2,8 @@ import { loadConfig, loadDotEnv } from './config.js';
 import { openDatabase } from './db/index.js';
 import { Repo } from './db/repos.js';
 import { EventBus } from './core/events.js';
-import { seedDefaults, pruneLogs, verifyDashboardPassword } from './core/seed.js';
+import { seedDefaults, verifyDashboardPassword } from './core/seed.js';
+import { startRetentionSweeper, sweepRetention } from './core/retention.js';
 import { registerGracefulShutdown } from './core/shutdown.js';
 import { buildServer } from './server.js';
 import { startScheduler } from './admin/scheduler.js';
@@ -56,22 +57,21 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Daily log retention sweep.
-  const pruneTimer = setInterval(() => {
-    try {
-      const removed = pruneLogs(ctx);
+  // Minimal logging: purge anything older than the retention windows at boot, then keep
+  // sweeping every local midnight. `sweepRetention` reports its own failures.
+  const bootRemoved = sweepRetention(ctx);
+  if (bootRemoved > 0) app.log.info({ removed: bootRemoved }, 'pruned old request logs at boot');
+  const stopRetention = startRetentionSweeper(ctx, {
+    onSweep: (removed) => {
       if (removed > 0) app.log.info({ removed }, 'pruned old request logs');
-    } catch (error) {
-      app.log.warn({ err: error }, 'log pruning failed');
-    }
-  }, 6 * 60 * 60 * 1000);
-  pruneTimer.unref();
+    },
+  });
 
   // FEAT-07: bound the drain; `app.close()` also runs the `onClose` hook that stops
   // the scheduler and closes the database (flushing the WAL).
   registerGracefulShutdown(app, {
     timeoutMs: 10_000,
-    onShutdownStart: () => clearInterval(pruneTimer),
+    onShutdownStart: stopRetention,
   });
 }
 

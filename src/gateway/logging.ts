@@ -54,6 +54,13 @@ export function newAttempt(input: {
   };
 }
 
+/**
+ * Minimal logging by default: a `User-Agent` is unbounded client input, so only a short
+ * prefix is persisted — enough to tell SDKs/clients apart without storing kilobytes per
+ * request (the dashboard never needs the full value).
+ */
+export const MAX_LOG_USER_AGENT_CHARS = 120;
+
 export interface RequestLogInput {
   requestId: string;
   startedAt: number;
@@ -103,7 +110,10 @@ export function recordRequestLog(ctx: AppContext, input: RequestLogInput): Reque
     cachedTokens: usage.cachedTokens,
     attempts: input.attempts,
     clientIp: input.clientIp,
-    userAgent: input.userAgent,
+    userAgent:
+      input.userAgent === null || input.userAgent === undefined
+        ? null
+        : input.userAgent.slice(0, MAX_LOG_USER_AGENT_CHARS),
   };
   try {
     ctx.repo.insertLog(log);

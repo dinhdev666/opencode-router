@@ -2396,12 +2396,70 @@ async function main(): Promise<void> {
 
     /* ----------------------------------------------------------------- settings */
     await check('settings patch + read back (no hash leak)', async () => {
+      const before = await adminJson<{ settings: Record<string, string> }>('/settings');
+      assert(
+        before.settings.log_retention_days === '3',
+        `default log retention=${before.settings.log_retention_days}, expected the minimal 3-day default`,
+      );
       await adminJson('/settings', { method: 'PATCH', body: { max_retries: '3', log_retention_days: '7' } });
       const body = await adminJson<{ settings: Record<string, string> }>('/settings');
       assert(body.settings.log_retention_days === '7', `retention=${body.settings.log_retention_days}`);
       assert(!JSON.stringify(body.settings).includes('dashboard_password_hash'), 'password hash leaked');
       assert(!JSON.stringify(body.settings).includes('scrypt$'), 'password hash leaked');
-      return 'retention=7, hash hidden';
+      return 'default retention=3, retention=7, hash hidden';
+    });
+
+    await check('settings export → import round-trip (password confirmed, logs excluded)', async () => {
+      const denied = await admin('/settings/export', { body: { password: 'wrong-password' } });
+      assert(denied.status === 401, `wrong password export → ${denied.status}, expected 401`);
+      const deniedBody = (await denied.json()) as { error?: { code?: string } };
+      assert(deniedBody.error?.code === 'invalid_password', `wrong password code=${deniedBody.error?.code}`);
+
+      const exported = await admin('/settings/export', { body: { password: '123456' } });
+      assert(exported.ok, `export failed: ${exported.status}`);
+      assert(
+        (exported.headers.get('content-disposition') ?? '').startsWith(
+          'attachment; filename="opencode-router-settings-',
+        ),
+        `unexpected content-disposition: ${exported.headers.get('content-disposition')}`,
+      );
+      const snapshot = (await exported.json()) as {
+        kind: string;
+        version: number;
+        settings: Record<string, string>;
+        providers: unknown[];
+        models: unknown[];
+        apiKeys: unknown[];
+      };
+      assert(
+        snapshot.kind === 'opencode-router.settings' && snapshot.version === 1,
+        `unexpected snapshot envelope: ${snapshot.kind} v${snapshot.version}`,
+      );
+      assert(snapshot.providers.length > 0, 'snapshot must carry the configured providers');
+      assert(snapshot.models.length > 0, 'snapshot must carry the configured models');
+      assert(!JSON.stringify(snapshot).includes('request_logs'), 'snapshot must not contain request logs');
+      assert(snapshot.settings.max_retries === '3', `snapshot max_retries=${snapshot.settings.max_retries}`);
+
+      // Drift the configuration, then restore it from the snapshot.
+      await adminJson('/settings', { method: 'PATCH', body: { max_retries: '9' } });
+      const imported = await adminJson<{ ok: boolean; imported: Record<string, number> }>('/settings/import', {
+        body: { password: '123456', data: snapshot },
+      });
+      assert(imported.ok, 'import did not report ok');
+      assert(
+        imported.imported.providers === snapshot.providers.length,
+        `imported providers=${imported.imported.providers}, expected ${snapshot.providers.length}`,
+      );
+      assert(
+        imported.imported.models === snapshot.models.length,
+        `imported models=${imported.imported.models}, expected ${snapshot.models.length}`,
+      );
+      const after = await adminJson<{ settings: Record<string, string> }>('/settings');
+      assert(after.settings.max_retries === '3', `restored max_retries=${after.settings.max_retries}, expected 3`);
+
+      const rejected = await admin('/settings/import', { body: { password: 'nope', data: snapshot } });
+      assert(rejected.status === 401, `wrong password import → ${rejected.status}, expected 401`);
+      return `exported ${snapshot.providers.length} providers / ${snapshot.models.length} models, restored max_retries=3, logs excluded`;
     });
 
     await check('PATCH /settings ignores inherited prototype keys', async () => {
@@ -2732,7 +2790,7 @@ async function main(): Promise<void> {
       const afterAllowed = await adminJson<{ settings: Record<string, string> }>('/settings');
       assert(afterAllowed.settings.log_retention_days === '12', `same-origin PATCH did not apply: ${afterAllowed.settings.log_retention_days}`);
 
-      const headerless = await admin('/settings', { method: 'PATCH', body: { log_retention_days: originalRetention ?? '30' } });
+      const headerless = await admin('/settings', { method: 'PATCH', body: { log_retention_days: originalRetention ?? '3' } });
       assert(headerless.ok, `header-less PATCH failed: ${headerless.status}`);
 
       // The login endpoint must stay reachable cross-site (the guard covers sessions only).

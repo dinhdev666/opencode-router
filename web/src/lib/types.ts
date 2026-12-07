@@ -292,6 +292,30 @@ export interface SettingsPatchResponse {
   ignored: string[];
 }
 
+/**
+ * A settings backup produced by `POST /admin/api/settings/export`. It holds live secrets
+ * (provider API keys, gateway key hashes, the dashboard password hash) and never any
+ * request logs, so it must be handled like a credential file.
+ */
+export interface SettingsSnapshot {
+  kind: 'opencode-router.settings';
+  version: 1;
+  exportedAt: number;
+  app: { name: string; version: string };
+  settings: SettingsValues;
+  providers: unknown[];
+  models: unknown[];
+  apiKeys: unknown[];
+}
+
+/** Result of `POST /admin/api/settings/import`. */
+export interface SettingsImportResult {
+  ok: true;
+  imported: { settings: number; providers: number; models: number; apiKeys: number };
+  /** Dashboard sessions other than the caller's that the restore signed out. */
+  sessionsRevoked: number;
+}
+
 /** One row of `GET /admin/api/activity`: a request log row or a provider audit entry. */
 export interface ActivityItem {
   id: string;

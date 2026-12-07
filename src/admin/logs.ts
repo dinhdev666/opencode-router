@@ -4,7 +4,7 @@
  */
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
-import type { RequestLogRow } from '../types.js';
+import type { AttemptRow, RequestLogRow } from '../types.js';
 import {
   HttpError,
   asInt,
@@ -52,6 +52,30 @@ function toCsv(rows: RequestLogRow[]): string {
   return `${[header, ...lines].join('\r\n')}\r\n`;
 }
 
+/**
+ * Minimal logging: a request that succeeded on its first attempt stores no
+ * `request_attempts` row (the request log already carries everything). The detail view
+ * still needs its one-entry timeline, so it is reconstructed from the log row on read.
+ */
+function synthesizedAttempt(row: RequestLogRow): AttemptRow[] {
+  if (row.attempts !== 1 || row.providerId === null) return [];
+  return [
+    {
+      id: `${row.id}:attempt-1`,
+      requestId: row.id,
+      ts: row.ts,
+      providerId: row.providerId,
+      providerName: row.providerName,
+      attempt: 1,
+      status: row.status,
+      ok: row.ok,
+      errorCode: row.errorCode,
+      errorMessage: row.errorMessage,
+      latencyMs: row.latencyMs,
+    },
+  ];
+}
+
 export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void {
   scope.get('/logs', async (request) => {
     const query = parseLogQuery(request);
@@ -91,7 +115,8 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     const id = (request.params as { id: string }).id;
     const row = ctx.repo.getLog(id);
     if (!row) throw new HttpError(404, 'log_not_found', `Log "${id}" not found`);
-    return { log: row, attempts: ctx.repo.listAttempts(id) };
+    const stored = ctx.repo.listAttempts(id);
+    return { log: row, attempts: stored.length > 0 ? stored : synthesizedAttempt(row) };
   });
 
   scope.delete('/logs', async (request) => {
