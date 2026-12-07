@@ -8,7 +8,7 @@ coding standards, the commit-message convention enforced by CI, and the pull-req
 Requirements:
 
 - Node.js **≥ 22.13** (the gateway uses the built-in `node:sqlite` module without an experimental flag;
-  `.nvmrc` pins the CI major, so `nvm use` is enough)
+  `.nvmrc` pins the CI major, and the `Lint & test` job runs the suite on the 22.13 floor and on Node 24)
 - pnpm **10+** (the repo pins `pnpm@10.18.0` through `packageManager`; CI uses pnpm 10)
 - A reachable OpenAI/Anthropic-compatible provider for manual testing (optional — the
   e2e suite ships deterministic mock upstreams)
@@ -113,7 +113,8 @@ pull request that passes the required checks.
    `fix/dashboard-session`, `docs/api-reference`.
 2. Make focused commits (the linter checks each one; keep history clean).
 3. Run the full verification locally — `pnpm verify` runs exactly these stages in order
-   and stops at the first failure (`pnpm verify --fast` skips `build` + `test:e2e`):
+   and stops at the first failure (`pnpm verify --fast` skips `build` + `test:e2e`; the
+   `smoke` stage still runs and prints SKIP while `dist/` is absent):
    ```bash
    pnpm verify
    # equivalent one-by-one (`pnpm check:docs` already embeds `pnpm check:env-example`):
@@ -123,13 +124,16 @@ pull request that passes the required checks.
    pnpm check:env-example   # the same parity check on its own
    pnpm self-test:docs      # check-docs + check-env-example must still reject bad fixtures
    pnpm self-test:commits   # the commit linter must still reject bad messages
+   pnpm lint:commits        # Conventional Commits for origin/main..HEAD (SKIPs without that ref)
    pnpm build
+   pnpm smoke               # boot dist/src/index.js (health, /dashboard gate, clean SIGTERM)
    pnpm test:e2e
    ```
    The enforcement scripts have negative self-tests (`pnpm self-test:docs`,
    `pnpm self-test:commits`, or the `--self-test` flags); they must exit 0 and must exit
-   non-zero when a fixture is deliberately broken. CI runs them in `Lint & test`, and
-   `pnpm verify` runs them too so a broken checker fails locally.
+   non-zero when a fixture is deliberately broken. `--self-test-invert <case>` deliberately
+   flips one case and must fail — that proves the self-test can still detect a regression.
+   CI runs them in `Lint & test`, and `pnpm verify` runs them too so a broken checker fails locally.
 4. Push the branch and open a PR:
    ```bash
    git push -u origin feat/provider-rotation
@@ -137,7 +141,8 @@ pull request that passes the required checks.
    ```
 5. Wait for CI to go green. Required checks:
    - **Commit messages** — Conventional Commits validation (commits + PR title; also linted on pushes to `main`)
-   - **Lint & test** — typecheck, unit tests and the `pnpm check:docs` drift check
+   - **Lint & test** — the fast `pnpm verify` gate (typecheck, unit tests, doc drift, self-tests, commit lint)
+     on the documented Node 22.13 floor; the non-required `Node 24 checks` job runs the same gate on Node 24
    - **Build & e2e** — production build, `dist/` boot smoke test and the end-to-end acceptance suite
 6. Squash-merge the PR (the squashed commit message is the PR title). Delete the branch.
 
@@ -159,8 +164,9 @@ Open an issue with:
 
 ## Security
 
-Do not open public issues for vulnerabilities. Report them privately to the maintainer
-(Phạm Văn Định) with reproduction details. Never include real API keys in reports.
+Do not open public issues for vulnerabilities. Report them privately — see
+[SECURITY.md](SECURITY.md) for the GitHub private vulnerability reporting flow, supported
+versions and response expectations. Never include real API keys in reports.
 
 ## License
 
