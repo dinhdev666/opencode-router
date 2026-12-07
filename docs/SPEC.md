@@ -220,6 +220,17 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    failure reached after at least one real upstream call is attributed to the last attempted provider
    (`provider_id`/`provider_name` in the log row plus the `x-opencode-router-*` headers below); only
    pre-attempt rejections carry the request id alone.
+   **Upstream parameter compatibility retry.** A provider that does not implement a cache-routing hint
+   rejects the whole request with `400` code `unsupported_parameter`. When that 400 names a *droppable*
+   hint the gateway knows cannot change the model output — currently `prompt_cache_key` — and the client
+   actually sent it, the gateway drops exactly that parameter (re-serializing the body as JSON) and resends
+   **once to the same provider**. This is an ordinary logged attempt: it gets its own `request_attempts` row
+   (the first 400 keeps its row), it is allowed once even when `max_retries` is already exhausted, it does
+   **not** cool the provider down and emits no `provider:update` event, and the request still writes exactly
+   one `request_logs` row with `attempts` counting both upstream calls. If the retry fails too, the second
+   upstream error reaches the client unchanged (type/code/status preserved). Any other
+   `unsupported_parameter` (a correctness-affecting field, or a parameter the client did not send) stays a
+   single fatal attempt, and the retry never happens for providers that accept the hint.
 9. Log the request (§2.6) exactly once per client request — `GET /v1/models*` included — and log every
    attempt via `insertAttempt` (timed-out attempts included). Provider success is only recorded after the
    upstream body was fully read (buffered surfaces) or the first complete frame was forwarded (streaming), so

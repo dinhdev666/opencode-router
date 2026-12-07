@@ -74,6 +74,15 @@ other providers. When every attempt carried the same specific code, the aggregat
 Rejected credentials are throttled per client IP (20 failures, refilling 1/s): past that budget the router
 answers `429 too_many_requests` with `Retry-After` and deliberately writes **no** `request_logs` row.
 
+**Parameter compatibility.** Some OpenAI-compatible providers reject a parameter they do not implement with
+`400` code `unsupported_parameter`. `prompt_cache_key` is a cache-routing hint that cannot change the model
+output, so when a provider rejects it **and you sent it**, the router drops exactly that field from the
+forwarded body and retries the same provider **once** instead of failing the request. The retry is visible as
+one extra upstream attempt (`x-opencode-router-attempts`, and a second entry in the Logs attempt timeline),
+never cools the provider down, and still writes a single Logs row; if the retry fails too you receive the
+provider's second error unchanged. Nothing else is ever dropped: any other `unsupported_parameter` remains a
+normal `400`.
+
 Unknown `/v1/*` paths (and bare `/v1`) require a valid gateway key, are logged as one `request_logs` row and
 answer `404` with code `unknown_endpoint` in the surface-appropriate error envelope. A known path called with
 an unsupported method answers `405` with an `Allow` header listing the supported methods (also one log row).
