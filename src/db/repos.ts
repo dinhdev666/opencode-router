@@ -58,6 +58,23 @@ const MAX_LOG_SEARCH_CHARS = 200;
 /** Escapes the LIKE metacharacters so a user-supplied `%`/`_`/`\` matches literally. */
 const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (match) => `\\${match}`);
 
+/** True for `async` functions and async arrows/generators. */
+const isAsyncFunction = (value: unknown): boolean =>
+  typeof value === 'function' && value.constructor?.name === 'AsyncFunction';
+
+/** True for any object with a `then` method (promise or thenable). */
+const isThenable = (value: unknown): boolean =>
+  typeof value === 'object' && value !== null && typeof (value as { then?: unknown }).then === 'function';
+
+/**
+ * A20: the re-entrancy guard only works while a transaction body stays synchronous
+ * (`node:sqlite` is synchronous). An `async` body would yield with `txDepth > 0`, so a
+ * concurrent request could join the half-finished transaction or SQLite would reject a
+ * nested `BEGIN`; reject it explicitly instead of failing silently later.
+ */
+const ASYNC_TRANSACTION_ERROR =
+  'Repo.transaction() requires a synchronous body: an async callback would leave the transaction open across ticks and let a concurrent operation join it';
+
 /** Everything `restoreSnapshot` writes back: settings plus the three configuration tables. */
 export interface SnapshotData {
   settings: Record<string, string>;
@@ -146,13 +163,19 @@ export class Repo {
    * Runs `fn` inside one transaction so multi-statement writes are all-or-nothing
    * (AD-02/AD-05/AD-06). Re-entrant calls join the outer transaction instead of
    * opening a nested `BEGIN` (SQLite rejects that).
+   *
+   * A20: the body MUST be synchronous — see `ASYNC_TRANSACTION_ERROR`.
    */
   transaction<T>(fn: () => T): T {
+    if (isAsyncFunction(fn)) throw new Error(ASYNC_TRANSACTION_ERROR);
     if (this.txDepth > 0) return fn();
     this.db.exec('BEGIN IMMEDIATE');
     this.txDepth += 1;
     try {
       const result = fn();
+      // A plain function can still return a promise; committing here would end the
+      // transaction before that promise's work runs, outside any transaction.
+      if (isThenable(result)) throw new Error(ASYNC_TRANSACTION_ERROR);
       this.db.exec('COMMIT');
       return result;
     } catch (error) {
@@ -654,6 +677,15 @@ export class Repo {
   }
 
   /**
+   * A9: count-only reads (`/admin/api/bootstrap`) must not materialize the catalog
+   * through `listModels()`, which parses two JSON columns per row.
+   */
+  countModels(): number {
+    const row = this.stmt('SELECT COUNT(*) AS c FROM models').get() as Row;
+    return num(row.c);
+  }
+
+  /**
    * AD-05: one set-based statement inside a transaction instead of a
    * `getModel` + `UPDATE` per id. Returns the number of existing rows matched.
    */
@@ -700,8 +732,21 @@ export class Repo {
     return rows.map((r) => this.mapApiKey(r));
   }
 
+  /**
+   * A7: gateway auth only asks whether one active key exists. `COUNT(*)` scanned every
+   * matching row on the per-request hot path; `EXISTS` stops at the first index hit.
+   */
   hasActiveApiKey(): boolean {
-    return this.countActiveApiKeys() > 0;
+    const row = this.stmt(
+      'SELECT EXISTS(SELECT 1 FROM api_keys WHERE enabled = 1 AND revoked_at IS NULL) AS c')
+      .get() as Row;
+    return num(row.c) > 0;
+  }
+
+  /** Total number of key rows, for count-only dashboard reads (A9). */
+  countApiKeys(): number {
+    const row = this.stmt('SELECT COUNT(*) AS c FROM api_keys').get() as Row;
+    return num(row.c);
   }
 
   /** Cheaper than `listApiKeys().length` for the gateway hot path. */
@@ -774,10 +819,20 @@ export class Repo {
     return Number(res.changes) > 0;
   }
 
+  /**
+   * A5: usage bookkeeping is observability, not part of authentication. A write-lock
+   * timeout during a long import must not turn an authenticated gateway request into a
+   * 500 (its `request_logs` row is already best-effort by the same rule), so the update
+   * is swallowed instead of thrown.
+   */
   touchApiKey(id: string): void {
-    this.stmt(
-      'UPDATE api_keys SET last_used_at = ?, request_count = request_count + 1 WHERE id = ?')
-      .run(Date.now(), id);
+    try {
+      this.stmt(
+        'UPDATE api_keys SET last_used_at = ?, request_count = request_count + 1 WHERE id = ?')
+        .run(Date.now(), id);
+    } catch {
+      /* best-effort: a concurrent writer holds the lock */
+    }
   }
 
   /* ---------------------------------------------------------------------- logs */
@@ -962,6 +1017,20 @@ export class Repo {
       this.stmt('DELETE FROM request_attempts').run();
       return Number(res.changes);
     });
+  }
+
+  /**
+   * A10: one statement for the `/events` heartbeat, which previously issued two
+   * `listLogs` COUNT scans per connected client per tick.
+   */
+  recentCounts(windowMs: number): { requests: number; errors: number } {
+    const row = this.stmt(
+        `SELECT COUNT(*) AS requests,
+                COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS errors
+         FROM request_logs WHERE ts >= ?`,
+      )
+      .get(Date.now() - windowMs) as Row;
+    return { requests: num(row.requests), errors: num(row.errors) };
   }
 
   /* --------------------------------------------------------------------- stats */
@@ -1177,8 +1246,12 @@ export class Repo {
     return Number(result.changes);
   }
 
+  /**
+   * A13: `resolveSession` already treats `expires_at <= now` as expired, so the purge
+   * uses the same comparator; `<` left already-unusable rows listed as active sessions.
+   */
   purgeExpiredSessions(): void {
-    this.stmt('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
+    this.stmt('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
   }
 
   listSessions(): SessionRow[] {
@@ -1206,18 +1279,34 @@ export class Repo {
       .run(uuid(), Date.now(), actor, action, target, detail);
   }
 
+  private mapAudit(row: Row): AuditRow {
+    return {
+      id: String(row.id),
+      ts: num(row.ts),
+      actor: String(row.actor),
+      action: String(row.action),
+      target: strOrNull(row.target),
+      detail: strOrNull(row.detail),
+    };
+  }
+
   listAudit(limit = 100): AuditRow[] {
     const rows = this.stmt(
       'SELECT * FROM audit_logs ORDER BY ts DESC LIMIT ?')
       .all(Math.min(Math.max(limit, 1), 500)) as Row[];
-    return rows.map((r) => ({
-      id: String(r.id),
-      ts: num(r.ts),
-      actor: String(r.actor),
-      action: String(r.action),
-      target: strOrNull(r.target),
-      detail: strOrNull(r.detail),
-    }));
+    return rows.map((r) => this.mapAudit(r));
+  }
+
+  /**
+   * A18: `/activity` only wants one action family. Pushing the prefix into SQL avoids
+   * over-fetching `limit * 2` audit rows and filtering them in JS. The prefix is
+   * app-controlled, but the LIKE metacharacters are still escaped so it stays literal.
+   */
+  listAuditByActionPrefix(prefix: string, limit: number): AuditRow[] {
+    const rows = this.stmt(
+        "SELECT * FROM audit_logs WHERE action LIKE ? ESCAPE '\\' ORDER BY ts DESC LIMIT ?")
+      .all(`${escapeLike(prefix)}.%`, Math.min(Math.max(limit, 1), 500)) as Row[];
+    return rows.map((r) => this.mapAudit(r));
   }
 
   tableCounts(): Record<string, number> {

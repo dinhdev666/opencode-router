@@ -427,6 +427,55 @@ describe('B-04: PRAGMA busy_timeout in SCHEMA_SQL', () => {
   });
 });
 
+/* ------------------------------------------------------------------------ A8 */
+
+describe('A8: schema indexes are applied idempotently', () => {
+  it('recreates the new indexes on an existing file and re-stamps the version', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'okr-a8-'));
+    const config = testConfig(dir);
+    const indexNames = (handle: DbHandle): Set<string> =>
+      new Set(
+        (handle.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        ),
+      );
+    const userVersion = (handle: DbHandle): unknown[] =>
+      Object.values(handle.db.prepare('PRAGMA user_version').get() as Record<string, unknown>);
+    try {
+      // Simulate a file written by the previous schema generation.
+      const first = openDatabase(config);
+      first.db.exec('DROP INDEX idx_sessions_last_seen');
+      first.db.exec('DROP INDEX idx_request_logs_ts_provider');
+      first.db.exec('PRAGMA user_version = 1');
+      first.db.close();
+
+      const second = openDatabase(config);
+      const names = indexNames(second);
+      expect(names.has('idx_sessions_last_seen')).toBe(true);
+      expect(names.has('idx_request_logs_ts_provider')).toBe(true);
+      expect(userVersion(second)).toContain(SCHEMA_VERSION);
+      second.db.close();
+
+      // A third open of the now-current file stays a no-op and keeps both indexes.
+      const third = openDatabase(config);
+      expect(indexNames(third).has('idx_sessions_last_seen')).toBe(true);
+      expect(indexNames(third).has('idx_request_logs_ts_provider')).toBe(true);
+      expect(userVersion(third)).toContain(SCHEMA_VERSION);
+      third.db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('ships SCHEMA_VERSION 2 for the two new indexes', () => {
+    expect(SCHEMA_VERSION).toBe(2);
+    expect(SCHEMA_SQL).toContain('CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions (last_seen_at DESC);');
+    expect(SCHEMA_SQL).toContain(
+      'CREATE INDEX IF NOT EXISTS idx_request_logs_ts_provider ON request_logs (ts, provider_id);',
+    );
+  });
+});
+
 /* ------------------------------------------------------------------------ B-18 */
 
 describe('B-18: log query filters', () => {

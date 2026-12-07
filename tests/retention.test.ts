@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppContext } from '../src/core/context.js';
 import {
+  checkpointWal,
   msUntilNextLocalMidnight,
   startRetentionSweeper,
   sweepRetention,
@@ -184,6 +185,66 @@ describe('sweepRetention', () => {
     } as unknown as AppContext;
 
     expect(sweepRetention(broken)).toBe(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('retention WAL checkpoint (A19)', () => {
+  it('truncates the WAL after a sweep and reports it in one log line', () => {
+    repo.insertLog(logRow('stale', Date.now() - 5 * DAY));
+    repo.insertLog(logRow('fresh', Date.now()));
+    const walPath = `${join(dataDir, 'test.db')}-wal`;
+    expect(statSync(walPath).size).toBeGreaterThan(0);
+
+    const info = vi.fn();
+    const warn = vi.fn();
+    const sweepCtx = { repo, db: handle, logger: { info, warn } } as unknown as AppContext;
+
+    expect(sweepRetention(sweepCtx)).toBe(1);
+    // The sweep line carries the checkpoint outcome, and the WAL is emptied.
+    expect(statSync(walPath).size).toBe(0);
+    expect(warn).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info.mock.calls[0]?.[0]).toMatchObject({ removed: 1, walCheckpoint: 'truncated' });
+    expect(info.mock.calls[0]?.[1]).toBe('retention sweep complete');
+  });
+
+  it('skips the checkpoint without a database handle and never throws on failure', () => {
+    expect(checkpointWal({ repo } as unknown as AppContext)).toEqual({
+      outcome: 'skipped',
+      walFrames: null,
+      checkpointedFrames: null,
+    });
+
+    const warn = vi.fn();
+    const broken = {
+      repo,
+      db: { db: { prepare: () => { throw new Error('database is locked'); } } },
+      logger: { warn },
+    } as unknown as AppContext;
+    const result = checkpointWal(broken);
+    expect(result.outcome).toBe('failed');
+    expect(result.walFrames).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not checkpoint when the sweep itself failed', () => {
+    const info = vi.fn();
+    const warn = vi.fn();
+    const broken = {
+      repo: {
+        getInt: () => 3,
+        deleteAuditBefore: () => 0,
+        deleteLogsBefore: () => {
+          throw new Error('disk full');
+        },
+      },
+      db: handle,
+      logger: { info, warn },
+    } as unknown as AppContext;
+
+    expect(sweepRetention(broken)).toBe(0);
+    expect(info).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledTimes(1);
   });
 });
