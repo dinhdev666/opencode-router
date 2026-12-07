@@ -97,10 +97,14 @@ enabled provider, one enabled model *and* one API key exist (the dashboard shows
 | `PUBLIC_URL` | unset | Optional absolute public base URL of this deployment |
 | `NODE_ENV` | unset | Read by `src/server.ts`: `production` selects the production server behaviour (set by the runner, not by `config.ts`) |
 
-[.env.example](.env.example) is the same list as a copy-paste template. It binds to
-`127.0.0.1` by default — set `HOST=0.0.0.0` only behind a reverse proxy with TLS and after
-changing the dashboard password. `pnpm check:docs` fails when the template and
-`src/config.ts` disagree, or when a documented default contradicts the code.
+[.env.example](.env.example) is the same list as a copy-paste template. Copy it to `.env` in the
+repository root — `pnpm dev` and `pnpm start` load that file automatically at boot (Node's built-in
+`.env` loader, no dependency); variables already set in the environment always win over the file.
+The template binds to `127.0.0.1` by default — set `HOST=0.0.0.0` only behind a reverse proxy with TLS
+and after changing the dashboard password. Providers that live on the same machine or LAN
+(`http://127.0.0.1:…`) additionally need `PROVIDER_ALLOW_PRIVATE_HOSTS=true` **before start**: the value
+is read once at boot. `pnpm check:docs` fails when the template and `src/config.ts` disagree, or when a
+documented default contradicts the code.
 
 Runtime settings (rotation strategy, retry budget, provider cooldown, request timeout, SSE idle timeout,
 auto model sync interval, log retention, audit retention, …) live in **Dashboard → Settings**.

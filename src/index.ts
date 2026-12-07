@@ -1,4 +1,4 @@
-import { loadConfig } from './config.js';
+import { loadConfig, loadDotEnv } from './config.js';
 import { openDatabase } from './db/index.js';
 import { Repo } from './db/repos.js';
 import { EventBus } from './core/events.js';
@@ -8,6 +8,10 @@ import { buildServer } from './server.js';
 import { startScheduler } from './admin/scheduler.js';
 
 async function main(): Promise<void> {
+  // `.env` is loaded before the config is read so the template copy works out of the box;
+  // real environment variables still win. A broken file is reported, never fatal.
+  const dotEnv = loadDotEnv();
+  if (dotEnv.error !== null) console.warn(`Ignoring ${dotEnv.path}: ${dotEnv.error}`);
   const config = loadConfig();
   const handle = openDatabase(config);
   const repo = new Repo(handle.db);
