@@ -19,6 +19,7 @@ interface KnownRoute {
 const KNOWN_GATEWAY_ROUTES: readonly KnownRoute[] = [
   { match: (path) => path === '/v1/chat/completions', methods: ['POST'] },
   { match: (path) => path === '/v1/responses', methods: ['POST'] },
+  { match: (path) => path === '/v1/responses/input_tokens', methods: ['POST'] },
   { match: (path) => path === '/v1/messages', methods: ['POST'] },
   { match: (path) => path === '/v1/messages/count_tokens', methods: ['POST'] },
   { match: (path) => path === '/v1/models', methods: ['GET', 'HEAD'] },

@@ -46,6 +46,14 @@ const RESPONSE_HEADER_PREFIXES = ['x-ratelimit-', 'anthropic-ratelimit-', 'x-sta
 const PROXY_ROUTES: ProxyRoute[] = [
   { url: '/v1/chat/completions', surface: 'chat', upstreamPath: '/chat/completions' },
   { url: '/v1/responses', surface: 'responses', upstreamPath: '/responses' },
+  // OpenAI Responses clients count input tokens here; it is a pass-through token
+  // counter like `/messages/count_tokens`, so it must not log generation usage.
+  {
+    url: '/v1/responses/input_tokens',
+    surface: 'responses',
+    upstreamPath: '/responses/input_tokens',
+    countTokens: true,
+  },
   { url: '/v1/messages', surface: 'messages', upstreamPath: '/messages' },
   {
     url: '/v1/messages/count_tokens',
