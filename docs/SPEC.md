@@ -86,6 +86,12 @@ Environment variables (`src/config.ts` unless noted):
 Booting with the shipped default dashboard password (`123456`) logs a one-line warning; it never blocks
 startup. Set `DASHBOARD_PASSWORD` before the first run, or change it in Settings → Security.
 
+`.env` bootstrap: `src/index.ts` calls `loadDotEnv()` (`src/config.ts`) before `loadConfig()`, which loads
+`<cwd>/.env` with Node's built-in loader. Variables already present in the environment take precedence, so
+an explicit `PROVIDER_ALLOW_PRIVATE_HOSTS=true pnpm start` (or a CI-runner variable) is never overridden by
+the file; an existing but unparsable `.env` is reported on stderr and ignored instead of blocking boot.
+Because these values are read once at startup, a change requires restarting the server.
+
 Helpers: `src/util/crypto.ts` (`hashPassword`, `verifyPassword`, `hmacSign`, `generateApiKey`, `uuid`, `randomHex`, `sha256Hex`, `safeEqual`),
 `src/util/errors.ts` (`ApiError`, `errorTypeForStatus`, `isRetryableStatus`, `upstreamErrorFrom`),
 `src/util/upstream.ts` (`upstreamFetch`, `joinUrl`, `readJsonBody`),
@@ -490,7 +496,11 @@ to `http://127.0.0.1:20125`.
 Files to create: `web/index.html`, `web/vite.config.ts`, `web/tsconfig.json`, `web/src/main.tsx`,
 `web/src/App.tsx`, `web/src/styles.css`, `web/src/lib/api.ts`, `web/src/lib/format.ts`,
 `web/src/lib/theme.ts`, `web/src/components/**`, `web/src/pages/**`.
-The built JS/CSS/font bundles are served from `GET /assets/*` (path-contained inside `web/dist`).
+The built JS/CSS/font bundles are served from `GET /assets/*` (path-contained inside `web/dist`), and the
+shell assets from `web/public` are copied to `web/dist` root: `favicon-v3.ico` (also aliased as
+`favicon.ico`) is the shortcut icon, `apple-touch-icon-v3.png` the apple-touch icon and the brand mark used
+by the sidebar and the login card. `web/index.html` links both explicitly and must not fall back to an
+inline data-URI icon.
 
 Routes: `/` → always `302` to `/dashboard`, which redirects to `/login` when there is no valid session;
 `/login`; `/dashboard/overview`, `/dashboard/keys`, `/dashboard/providers`, `/dashboard/models`,
