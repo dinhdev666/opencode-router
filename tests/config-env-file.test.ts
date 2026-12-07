@@ -1,0 +1,88 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { loadConfig, loadDotEnv } from '../src/config.js';
+
+/**
+ * Regression coverage for the `.env` bootstrap: the README/`.env.example` workflow only
+ * works when the server loads the file, and the loaded values must never shadow variables
+ * that are already in the environment (a CI runner or an explicit
+ * `PROVIDER_ALLOW_PRIVATE_HOSTS=true pnpm start` has to win).
+ */
+
+const createdDirs: string[] = [];
+const touchedEnv = new Set<string>();
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'okr-env-file-'));
+  createdDirs.push(dir);
+  return dir;
+}
+
+function setEnv(name: string, value: string | undefined): void {
+  touchedEnv.add(name);
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+afterEach(() => {
+  for (const name of touchedEnv) delete process.env[name];
+  touchedEnv.clear();
+  while (createdDirs.length > 0) rmSync(createdDirs.pop()!, { recursive: true, force: true });
+});
+
+describe('loadDotEnv', () => {
+  it('reports a missing file without touching the environment', () => {
+    const dir = tempDir();
+    setEnv('OKR_DOTENV_MISSING', undefined);
+
+    const result = loadDotEnv(dir);
+
+    expect(result).toEqual({ loaded: false, path: join(dir, '.env'), error: null });
+    expect(process.env.OKR_DOTENV_MISSING).toBeUndefined();
+  });
+
+  it('loads .env assignments into process.env', () => {
+    const dir = tempDir();
+    setEnv('OKR_DOTENV_FROM_FILE', undefined);
+    writeFileSync(join(dir, '.env'), 'OKR_DOTENV_FROM_FILE=file-value\n', 'utf8');
+
+    const result = loadDotEnv(dir);
+
+    expect(result.loaded).toBe(true);
+    expect(result.error).toBeNull();
+    expect(process.env.OKR_DOTENV_FROM_FILE).toBe('file-value');
+  });
+
+  it('never overrides a variable that already exists in the environment', () => {
+    const dir = tempDir();
+    setEnv('OKR_DOTENV_PRECEDENCE', 'from-shell');
+    writeFileSync(join(dir, '.env'), 'OKR_DOTENV_PRECEDENCE=from-file\n', 'utf8');
+
+    loadDotEnv(dir);
+
+    expect(process.env.OKR_DOTENV_PRECEDENCE).toBe('from-shell');
+  });
+
+  it('reports an unusable file instead of throwing', () => {
+    const dir = tempDir();
+    // A directory named `.env` makes the loader fail; the server must still boot.
+    mkdirSync(join(dir, '.env'));
+
+    const result = loadDotEnv(dir);
+
+    expect(result.loaded).toBe(false);
+    expect(result.error).not.toBeNull();
+  });
+
+  it('makes PROVIDER_ALLOW_PRIVATE_HOSTS from .env reach loadConfig', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+    setEnv('PROVIDER_ALLOW_PRIVATE_HOSTS', undefined);
+    writeFileSync(join(dir, '.env'), 'PROVIDER_ALLOW_PRIVATE_HOSTS=true\n', 'utf8');
+
+    expect(loadDotEnv(dir).loaded).toBe(true);
+    expect(loadConfig().providerAllowPrivateHosts).toBe(true);
+  });
+});

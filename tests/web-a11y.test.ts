@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { fieldAriaIds, mergeDescribedBy } from '../web/src/lib/field-aria.js';
@@ -36,6 +36,7 @@ const overviewSource = readSource('pages/Overview.tsx');
 const logsSource = readSource('pages/Logs.tsx');
 const loginSource = readSource('pages/Login.tsx');
 const settingsSource = readSource('pages/Settings.tsx');
+const sidebarSource = readSource('components/layout/Sidebar.tsx');
 
 /* ------------------------------------------------------------- CSS helpers */
 
@@ -333,5 +334,33 @@ describe('W15 AreaChart geometry', () => {
     expect(deps).toContain('[series, width, height, maxValue, pad]');
     // The hover index stays out of the memo so the crosshair remains live.
     expect(deps).not.toContain('hover');
+  });
+});
+
+describe('brand assets', () => {
+  const indexHtml = normalizeEol(readFileSync(fileURLToPath(new URL('../web/index.html', import.meta.url)), 'utf8'));
+  const publicFile = (name: string): string => fileURLToPath(new URL(`../web/public/${name}`, import.meta.url));
+
+  it('links the local shortcut icon and apple-touch-icon', () => {
+    expect(indexHtml).toContain('<link rel="icon" href="/favicon-v3.ico" sizes="any" />');
+    expect(indexHtml).toContain('<link rel="apple-touch-icon" href="/apple-touch-icon-v3.png" />');
+    // The icon must be a real served file, not an inline data URI.
+    expect(indexHtml).not.toContain('data:image/svg+xml');
+  });
+
+  it('ships every asset the markup points at', () => {
+    for (const name of ['favicon-v3.ico', 'favicon.ico', 'apple-touch-icon-v3.png']) {
+      expect(existsSync(publicFile(name)), name).toBe(true);
+    }
+  });
+
+  it('ships valid ICO/PNG bytes instead of an error page', () => {
+    expect([...readFileSync(publicFile('favicon-v3.ico')).subarray(0, 4)]).toEqual([0, 0, 1, 0]);
+    expect(readFileSync(publicFile('apple-touch-icon-v3.png')).subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+  });
+
+  it('renders the brand mark from the shipped PNG', () => {
+    expect(sidebarSource).toContain('src="/apple-touch-icon-v3.png"');
+    expect(loginSource).toContain('src="/apple-touch-icon-v3.png"');
   });
 });
