@@ -433,6 +433,50 @@ export function createSelfTestCases(repo) {
 }
 
 /**
+ * B1: every case name `--self-test` is expected to execute. `runSelfTest` fails when one
+ * is missing, so an emptied or truncated `createSelfTestCases()` can no longer report
+ * "passed (0 case(s))" and leave CI green with no commit-message enforcement.
+ * @type {readonly string[]}
+ */
+export const COMMIT_SELF_TEST_CASE_NAMES = [
+  'good commit via --single',
+  'bad type via --single',
+  'unknown sha via --single',
+  'merge commit via --single',
+  'trailing period',
+  'missing BREAKING CHANGE footer',
+  'empty explicit range',
+  'range covering a bad commit',
+  'bad PR title',
+  'uppercase description',
+  'PR title with a tooling prefix',
+];
+
+/** B1: hard floor for the case count; below it the self-test cannot prove anything. */
+export const MIN_COMMIT_SELF_TEST_CASES = COMMIT_SELF_TEST_CASE_NAMES.length;
+
+/**
+ * B1: why a case list is unable to fail the linter (empty, too small, missing names).
+ * @param {readonly { name: string }[]} cases
+ * @returns {string[]}
+ */
+export function commitSelfTestRegistrationFailures(cases) {
+  /** @type {string[]} */
+  const failures = [];
+  if (cases.length < MIN_COMMIT_SELF_TEST_CASES) {
+    failures.push(
+      cases.length === 0
+        ? `no self-test cases were registered; the self-test would pass vacuously (expected at least ${MIN_COMMIT_SELF_TEST_CASES})`
+        : `only ${cases.length} self-test case(s) registered; at least ${MIN_COMMIT_SELF_TEST_CASES} are required or the self-test passes vacuously`,
+    );
+  }
+  const registered = new Set(cases.map((testCase) => testCase.name));
+  const missing = COMMIT_SELF_TEST_CASE_NAMES.filter((name) => !registered.has(name));
+  if (missing.length > 0) failures.push(`expected case(s) did not run: ${missing.join(', ')}`);
+  return failures;
+}
+
+/**
  * Verifies a single case: build the same lint call the CLI makes, then invert the
  * expectation when asked so a caller can prove the self-test detects a wrong result.
  * @param {SelfTestCase} testCase
@@ -466,11 +510,13 @@ export function runSelfTestCase(testCase, invert = false) {
 }
 
 /**
- * @param {{ invertCase?: string }} [options] `invertCase` deliberately flips one case's
- *   expectation so a caller can prove the self-test fails when the checker regresses.
+ * @param {{ invertCase?: string, createCases?: (repo: FixtureRepo) => SelfTestCase[] }} [options]
+ *   `invertCase` deliberately flips one case's expectation so a caller can prove the
+ *   self-test fails when the checker regresses. `createCases` is the B1 test seam that
+ *   proves an empty or truncated case list fails instead of passing vacuously.
  * @returns {number} exit code
  */
-export function runSelfTest({ invertCase } = {}) {
+export function runSelfTest({ invertCase, createCases } = {}) {
   let repo;
   try {
     repo = buildFixtureRepo();
@@ -479,7 +525,16 @@ export function runSelfTest({ invertCase } = {}) {
     return 1;
   }
   try {
-    const cases = createSelfTestCases(repo);
+    const cases = (createCases ?? createSelfTestCases)(repo);
+    // B1: an empty or truncated case list used to exit 0 while enforcing nothing.
+    const registrationFailures = commitSelfTestRegistrationFailures(cases);
+    if (registrationFailures.length > 0) {
+      for (const failure of registrationFailures) console.error(`FAIL  ${failure}`);
+      console.error(
+        `\ncommit-message self-test failed: the case list is incomplete (${cases.length} case(s)); refusing to pass vacuously.`,
+      );
+      return 1;
+    }
     // T5: an unknown case name used to invert nothing and still exit 0, so a typo
     // silently disabled the proof that the linter rejects bad input.
     if (invertCase !== undefined && !cases.some((testCase) => testCase.name === invertCase)) {
@@ -491,8 +546,10 @@ export function runSelfTest({ invertCase } = {}) {
     const previous = process.cwd();
     setRepoCwd(repo.dir);
     let failed = 0;
+    const executed = new Set();
     try {
       for (const testCase of cases) {
+        executed.add(testCase.name);
         const inverted = invertCase === testCase.name;
         const { ok, detail } = runSelfTestCase(testCase, inverted);
         console.log(`${ok ? 'ok  ' : 'FAIL'}  ${testCase.name} — ${detail}`);
@@ -500,6 +557,12 @@ export function runSelfTest({ invertCase } = {}) {
       }
     } finally {
       setRepoCwd(previous);
+    }
+    // B1: a registered case that never reaches the loop is a silent gap, not a pass.
+    const skipped = cases.filter((testCase) => !executed.has(testCase.name)).map((testCase) => testCase.name);
+    if (skipped.length > 0) {
+      console.error(`FAIL  registered case(s) did not run: ${skipped.join(', ')}`);
+      failed += skipped.length;
     }
     console.log(
       failed === 0

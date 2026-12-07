@@ -4,9 +4,20 @@
  */
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
-import type { ApiKeyRow } from '../types.js';
+import type { ApiKeyLimitsPatch, ApiKeyRow } from '../types.js';
 import { generateApiKey } from '../util/crypto.js';
-import { HttpError, asBool, audit, fail, jsonBody, requireString } from './util.js';
+import {
+  HttpError,
+  asBool,
+  audit,
+  fail,
+  jsonBody,
+  keyAllowedModelsCreateFrom,
+  keyAllowedModelsFrom,
+  keyNameFrom,
+  keyRateLimitCreateFrom,
+  keyRateLimitFrom,
+} from './util.js';
 
 export interface ApiKeyView {
   id: string;
@@ -18,6 +29,10 @@ export interface ApiKeyView {
   lastUsedAt: number | null;
   createdAt: number;
   revokedAt: number | null;
+  /** C3: requests per minute allowed for this key; `0` means unlimited. */
+  rateLimitRpm: number;
+  /** C3: exact model ids this key may call; an empty array allows every model. */
+  allowedModels: string[];
 }
 
 export function apiKeyView(row: ApiKeyRow): ApiKeyView {
@@ -31,6 +46,8 @@ export function apiKeyView(row: ApiKeyRow): ApiKeyView {
     lastUsedAt: row.lastUsedAt,
     createdAt: row.createdAt,
     revokedAt: row.revokedAt,
+    rateLimitRpm: row.rateLimitRpm,
+    allowedModels: row.allowedModels,
   };
 }
 
@@ -45,8 +62,13 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
 
   scope.post('/keys', async (request) => {
     const body = jsonBody(request);
-    const name = requireString(body.name, 'name');
-    const { row, plaintext } = ctx.repo.createApiKey(name);
+    // A9: same cap as the snapshot import so a created key always re-imports.
+    const name = keyNameFrom(body.name);
+    // C3: validated before anything is created, so an invalid limit cannot leave a key
+    // behind with a half-applied configuration.
+    const rateLimitRpm = keyRateLimitCreateFrom(body.rateLimitRpm);
+    const allowedModels = keyAllowedModelsCreateFrom(body.allowedModels);
+    const { row, plaintext } = ctx.repo.createApiKey(name, { rateLimitRpm, allowedModels });
     audit(ctx, 'key.create', row.id, `name=${name} prefix=${row.keyPrefix}`, request);
     return { key: apiKeyView(row), plaintext };
   });
@@ -55,13 +77,18 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     const id = (request.params as { id: string }).id;
     loadKey(ctx, id);
     const body = jsonBody(request);
-    const patch: { name?: string; enabled?: boolean } = {};
-    if (body.name !== undefined) patch.name = requireString(body.name, 'name');
+    const patch: { name?: string; enabled?: boolean } & ApiKeyLimitsPatch = {};
+    if (body.name !== undefined) patch.name = keyNameFrom(body.name);
     if (body.enabled !== undefined) {
       const enabled = asBool(body.enabled);
       if (enabled === null) fail(400, 'invalid_request', 'enabled must be true or false');
       patch.enabled = enabled;
     }
+    // C3: absent keeps the stored value; `allowedModels: []` clears the allowlist.
+    const rateLimitRpm = keyRateLimitFrom(body.rateLimitRpm);
+    if (rateLimitRpm !== undefined) patch.rateLimitRpm = rateLimitRpm;
+    const allowedModels = keyAllowedModelsFrom(body.allowedModels);
+    if (allowedModels !== undefined) patch.allowedModels = allowedModels;
     if (Object.keys(patch).length === 0) fail(400, 'invalid_request', 'No supported fields to update');
     const updated = ctx.repo.updateApiKey(id, patch);
     if (!updated) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);

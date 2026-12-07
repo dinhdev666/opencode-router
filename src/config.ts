@@ -11,6 +11,68 @@ export type TrustProxySetting = boolean | string | string[];
  */
 export const TRUST_PROXY_DEFAULT: TrustProxySetting = false;
 
+/**
+ * Upper bound on allowlisted CORS origins. A pasted list is bounded so no single
+ * misconfiguration can make the gateway compare an unbounded allowlist per request.
+ */
+export const GATEWAY_CORS_MAX_ORIGINS = 32;
+
+/**
+ * Parses `GATEWAY_CORS_ORIGINS`: a comma-separated allowlist of **exact** origins
+ * (scheme + host + optional port, no path/query/fragment, never `*`). Unset, empty or
+ * comma-only means CORS is disabled. A malformed entry aborts the boot instead of
+ * silently shipping a weaker allowlist; the offending value is never echoed (it is
+ * only described by position), so a boot log cannot leak a pasted secret.
+ */
+export function parseCorsOrigins(raw: string | undefined): string[] {
+  const value = (raw ?? '').trim();
+  if (value.length === 0) return [];
+  const origins: string[] = [];
+  for (const [index, entry] of value.split(',').entries()) {
+    const candidate = entry.trim();
+    // An empty segment (a trailing comma, a comma run) is a formatting artefact, not a
+    // malformed origin: it is skipped rather than failing the boot.
+    if (candidate.length === 0) continue;
+    if (!isBareHttpOrigin(candidate)) {
+      throw new Error(
+        `GATEWAY_CORS_ORIGINS entry ${index + 1} is not a bare http(s) origin. ` +
+          'Expected exactly the serialized origin a browser sends, e.g. https://app.example.com ' +
+          '(no "*", path, query, fragment, trailing slash, userinfo or whitespace).',
+      );
+    }
+    if (!origins.includes(candidate)) origins.push(candidate);
+  }
+  if (origins.length > GATEWAY_CORS_MAX_ORIGINS) {
+    throw new Error(
+      `GATEWAY_CORS_ORIGINS lists more than ${GATEWAY_CORS_MAX_ORIGINS} distinct origins; ` +
+        'split the allowlist across deployments instead of shipping one huge header check.',
+    );
+  }
+  return origins;
+}
+
+/** True when `entry` is exactly `<scheme>://<host>[:<port>]` for http/https. */
+function isBareHttpOrigin(entry: string): boolean {
+  // 512 bytes comfortably covers the longest legal host plus scheme and port while
+  // keeping a hostile/absurd entry out of `new URL`.
+  if (entry.length > 512) return false;
+  // `new URL('https://*')` parses (the WHATWG host parser accepts `*`), and a wildcard
+  // origin can never be an exact match, so it is rejected explicitly.
+  if (entry.includes('*')) return false;
+  let url: URL;
+  try {
+    url = new URL(entry);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username.length > 0 || url.password.length > 0) return false;
+  // `URL.origin` is the serialized form the browser sends (lowercased scheme/host, default
+  // port dropped); requiring equality rejects a path, a query, a fragment or a trailing
+  // slash, and rejects `*` (which is not parseable at all).
+  return url.origin === entry;
+}
+
 export interface AppConfig {
   host: string;
   port: number;
@@ -33,6 +95,18 @@ export interface AppConfig {
   trustProxy: TrustProxySetting;
   /** Provider probes/sync refuse loopback/link-local/private hosts unless enabled. */
   providerAllowPrivateHosts: boolean;
+  /**
+   * Exact browser origins allowed to call `/v1/*` (CORS). Empty disables CORS entirely,
+   * which is the default: no `access-control-*` header is ever emitted and a preflight
+   * keeps its pre-CORS `401`/`405` answer.
+   */
+  gatewayCorsOrigins: string[];
+  /**
+   * C4: bearer token that unlocks `GET /metrics` for a Prometheus scraper. `null` (the
+   * default) means the endpoint does not exist, so a fresh deployment exposes no metrics
+   * until the operator opts in.
+   */
+  metricsToken: string | null;
 }
 
 function envTrustProxy(): TrustProxySetting {
@@ -111,5 +185,13 @@ export function loadConfig(): AppConfig {
     publicUrl: process.env.PUBLIC_URL ?? null,
     trustProxy: envTrustProxy(),
     providerAllowPrivateHosts: envBool('PROVIDER_ALLOW_PRIVATE_HOSTS', false),
+    // Parsed eagerly so a malformed allowlist aborts the boot (fail fast) instead of
+    // being discovered per request. Never `*`: the allowlist is exact-match only.
+    gatewayCorsOrigins: parseCorsOrigins(process.env.GATEWAY_CORS_ORIGINS),
+    // C4: an empty/whitespace value is treated as unset (endpoint disabled) so a template
+    // copied verbatim does not accidentally expose metrics with an empty token.
+    metricsToken: (process.env.METRICS_TOKEN ?? '').trim().length > 0
+      ? (process.env.METRICS_TOKEN ?? '').trim()
+      : null,
   };
 }

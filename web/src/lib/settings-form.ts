@@ -54,6 +54,20 @@ export const DEFAULTS: SettingsValues = {
   upstream_response_max_bytes: '0',
 };
 
+/**
+ * Keys whose draft value differs from the loaded server baseline. A null draft or a null
+ * baseline yields no keys: before `GET /admin/api/settings` resolves there is nothing the
+ * form could legitimately PATCH, so a client-side default can never overwrite the live
+ * configuration (A14).
+ */
+export function computeDirtyKeys(
+  draft: SettingsValues | null,
+  baseline: SettingsValues | null,
+): string[] {
+  if (!draft || !baseline) return [];
+  return Object.keys(draft).filter((key) => draft[key] !== baseline[key]);
+}
+
 /** Empty drafts are rejected instead of coerced: `Number('') === 0` used to send 0 to the server. */
 export function validateSettings(draft: SettingsValues): Record<string, string> {
   const errors: Record<string, string> = {};

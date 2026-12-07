@@ -25,13 +25,29 @@ Response headers:
 
 Errors raised before an upstream attempt (auth, routing, validation) carry `x-opencode-router-request-id` only.
 
+### CORS (opt-in)
+
+CORS is disabled unless `GATEWAY_CORS_ORIGINS` lists exact browser origins (see `docs/SPEC.md` §2.8). When it
+is enabled, only those origins are allowed — never `*` — and only `/v1/*` is affected:
+
+- An `OPTIONS` on any `/v1/*` path from an allowlisted origin is answered `204` with
+  `access-control-allow-origin`, `vary: Origin`, `access-control-allow-methods: GET, HEAD, POST, OPTIONS`,
+  the sanitized reflection of `access-control-request-headers` and `access-control-max-age: 600`. No API key
+  is needed and no Logs row is written for it.
+- Every actual `/v1/*` response (success, error, auth rejection, proxied buffered/streamed reply) for an
+  allowlisted origin carries `access-control-allow-origin`, `vary: Origin` and
+  `access-control-expose-headers: x-opencode-router-request-id, x-opencode-router-provider,
+  x-opencode-router-name, x-opencode-router-attempts, x-opencode-router-cooldown-until, retry-after`.
+- A disallowed or absent `Origin` behaves exactly like a deployment without CORS. Dashboard sessions and CSRF
+  rules are unaffected.
+
 Upstream response headers are relayed to the client: `retry-after`, `request-id`, `x-request-id`,
 `openai-processing-ms`, `openai-version`, `anthropic-version`, `x-ratelimit-*`, `anthropic-ratelimit-*`
 and `x-stainless-*`. Router headers, `content-type` and `content-length` win, and `content-encoding` is
 never forwarded.
 
 Error envelope follows the client surface: OpenAI style `{"error":{"message","type","param","code"}}`
-for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}` for messages.
+for chat/responses/embeddings, Anthropic style `{"type":"error","error":{"type","message"}}` for messages.
 
 | HTTP | `code` | Meaning |
 | --- | --- | --- |
@@ -39,6 +55,8 @@ for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}
 | 401 | `no_api_key_configured` | no gateway key exists yet → create one in the dashboard |
 | 401 | `invalid_api_key` | unknown, disabled or revoked key |
 | 429 | `too_many_requests` | authentication-failure throttle: this IP sent too many rejected requests (carries `Retry-After`; no Logs row is written) |
+| 429 | `rate_limit_exceeded` | the API key exhausted its configured per-minute request budget (carries `Retry-After`; one Logs row) |
+| 403 | `model_not_allowed` | the API key's model allowlist does not include the requested model (no provider attempt) |
 | 400 | `model_required` | request body has no `model` |
 | 400 | `invalid_stream` | `stream` is present but not a boolean (`"true"`, `1`, …) |
 | 404 | `model_not_found` | model missing/disabled in the registry |
@@ -50,7 +68,7 @@ for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}
 | 429 | `all_providers_rate_limited` | every attempt hit a rate limit (carries `Retry-After`) |
 | 502 | `all_providers_failed` | every attempt failed (network/5xx) |
 | 502 | `upstream_body_failed` | a `2xx` upstream body could not be read (truncated/RST) |
-| 502 | `upstream_not_streaming` | a streaming request got a `2xx` upstream body that is not `text/event-stream` |
+| 502 | `upstream_not_streaming` | a streaming request got a `2xx` upstream body that is not `text/event-stream`, or a bodyless `2xx` (e.g. `204`) |
 | 502 | `upstream_unexpected_stream` | a buffered request got a `2xx` upstream body that is `text/event-stream` |
 | 502 | `response_write_failed` | the upstream response could not be written to the client before any byte was sent |
 | 502 | `upstream_frame_too_large` | an unterminated SSE frame exceeded the 1 MiB cap |
@@ -58,6 +76,7 @@ for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}
 | 502 | `invalid_provider_credentials` | the stored provider key cannot be encoded as an HTTP header value |
 | 504 | `upstream_timeout` | every candidate timed out (aggregated after exhaustion) |
 | 499 | `client_stalled` | logged only: the client stopped reading and the drain wait expired |
+| 499 | `client_aborted` | logged only: the client disconnected (streaming or while a buffered body was read); no provider failure, cooldown or failover |
 
 The router retries the next provider for `408`, `409`, `425`, `429`, every `5xx` (incl. `529`),
 network/timeout errors, an unreadable or shape-mismatched `2xx` body (`upstream_body_failed`,
@@ -73,6 +92,10 @@ other providers. When every attempt carried the same specific code, the aggregat
 
 Rejected credentials are throttled per client IP (20 failures, refilling 1/s): past that budget the router
 answers `429 too_many_requests` with `Retry-After` and deliberately writes **no** `request_logs` row.
+
+Each gateway key can also carry a per-minute request budget and a model allowlist (Dashboard → API Keys).
+A key over its budget answers `429 rate_limit_exceeded` with `Retry-After`; a model outside its allowlist
+answers `403 model_not_allowed` before any provider is contacted. Both still write exactly one Logs row.
 
 **Parameter compatibility.** Some OpenAI-compatible providers reject a parameter they do not implement with
 `400` code `unsupported_parameter`. `prompt_cache_key` is a cache-routing hint that cannot change the model
@@ -171,6 +194,33 @@ curl http://127.0.0.1:20125/v1/responses/input_tokens \
 {"object":"response.input_tokens","input_tokens":6}
 ```
 
+## `POST /v1/embeddings`
+
+OpenAI Embeddings, forwarded to `{provider}/embeddings` as a buffered pass-through (same auth, rotation,
+failover, timeout and single-log-row rules as the other surfaces; the row is written with
+`surface = "embeddings"`). The request body is forwarded byte-for-byte; the response body is forwarded
+unchanged apart from the usual `x_opencode` stripping.
+
+```bash
+curl http://127.0.0.1:20125/v1/embeddings \
+  -H "Authorization: Bearer okr-..." -H 'content-type: application/json' \
+  -d '{"model":"opencode/flint-40b-free","input":["first text","second text"]}'
+```
+
+```json
+{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],
+ "model":"opencode/flint-40b-free","usage":{"prompt_tokens":9,"total_tokens":9}}
+```
+
+- Tokens are recorded from `usage.prompt_tokens` → `inputTokens` and `usage.total_tokens` → `totalTokens`;
+  `outputTokens` stays `0` (an embedding has no completion).
+- The surface is buffered-only: the gateway never negotiates `text/event-stream` for it. A `2xx` upstream
+  answer that is an event stream is the documented **retryable** `502 upstream_unexpected_stream`, so the
+  request fails over to the next provider.
+- A client-supplied `stream` field is forwarded untouched (the body is the client's bytes); it does not make
+  the gateway stream, and the Logs row records `stream = false`.
+- Errors use the OpenAI envelope (`400 model_required`, `404 model_not_found`, `405 method_not_allowed`, …).
+
 ## `POST /v1/messages`
 
 Anthropic Messages API, forwarded to `{provider}/messages`.
@@ -242,13 +292,13 @@ request (successes and rejections alike).
 
 Token columns are extracted from whichever surface answered and are logged independently:
 
-| Log column | Chat Completions | Responses | Messages |
-| --- | --- | --- | --- |
-| `inputTokens` | `usage.prompt_tokens` | `usage.input_tokens` | `usage.input_tokens` |
-| `outputTokens` | `usage.completion_tokens` | `usage.output_tokens` | `usage.output_tokens` |
-| `reasoningTokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | — |
-| `cachedTokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens + cache_creation_input_tokens` |
-| `totalTokens` | `usage.total_tokens`, else input + output | `usage.total_tokens` | input + output (Anthropic sends no total) |
+| Log column | Chat Completions | Responses | Messages | Embeddings |
+| --- | --- | --- | --- | --- |
+| `inputTokens` | `usage.prompt_tokens` | `usage.input_tokens` | `usage.input_tokens` | `usage.prompt_tokens` |
+| `outputTokens` | `usage.completion_tokens` | `usage.output_tokens` | `usage.output_tokens` | — (stays `0`) |
+| `reasoningTokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | — | — |
+| `cachedTokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens + cache_creation_input_tokens` | — |
+| `totalTokens` | `usage.total_tokens`, else input + output | `usage.total_tokens` | input + output (Anthropic sends no total) | `usage.total_tokens` |
 
 For OpenAI surfaces, cached tokens are a **subset of the input tokens** and reasoning tokens a subset of the
 output tokens: the gateway never adds them on top, so a cache hit can never inflate the dashboard totals. For
@@ -259,7 +309,9 @@ therefore excludes cache tokens. Responses streaming usage is read from any term
 
 ## Streaming
 
-All three surfaces stream as `text/event-stream` when `stream: true` is set. Bytes are forwarded as they
+Chat Completions, Responses and Messages stream as `text/event-stream` when `stream: true` is set.
+Embeddings is buffered-only and never streams: an upstream event stream on that surface is a retryable
+`502 upstream_unexpected_stream`. Bytes are forwarded as they
 arrive from the upstream provider (`Cache-Control: no-cache`, `X-Accel-Buffering: no`). Frames are decoded
 only to extract token usage and to strip provider-internal `x_opencode` metadata, so invalid UTF-8 and a
 leading BOM reach the client unchanged. Every blank-line frame boundary is recognized (`\n\n`, `\r\n\r\n`,
@@ -273,6 +325,17 @@ idle timer is suspended while the gateway waits for a slow client to drain, so a
 aborted as a timeout; if that drain wait expires the request is logged with `client_stalled` (status 499).
 An unterminated SSE frame is capped at 1 MiB: the upstream is aborted and the request fails with
 `502 upstream_frame_too_large`. Client aborts terminate the upstream request and are logged with
-`client_aborted` (status 499). A retryable upstream `retry-after` (delta seconds or HTTP-date) is honoured,
+`client_aborted` (status 499) — the same classification applies when the client disconnects while a buffered
+JSON body is being read, so a disconnect never cools a healthy provider down or burns another provider.
+A retryable upstream `retry-after` (delta seconds or HTTP-date) is honoured,
 capped at one hour, and the provider cooldown becomes `max(provider_cooldown_ms, retryAfter)`; an existing
 longer cooldown is never shortened by a later failure.
+
+## Metrics (`GET /metrics`)
+
+Prometheus text-format metrics are served at the root path, not under `/v1`, and are **opt-in**: set
+`METRICS_TOKEN` and scrape with `Authorization: Bearer <token>` (or `X-Metrics-Token`). Without the token the
+endpoint answers `404`; with it configured, a missing/wrong token answers `401` with `WWW-Authenticate`.
+The payload carries process gauges, per-surface request/error/token/latency series, provider health, cooldown
+and lifetime success/failure counters, registry sizes and stored row counts. Scrapes are not gateway requests
+and never write a `request_logs` row; see `docs/SPEC.md` → *Metrics* for the full family list.

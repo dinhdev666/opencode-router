@@ -26,7 +26,15 @@ export function Drawer({ open, onClose, title, subtitle, children, footer }: Dra
 
   return (
     <>
-      <div className="backdrop" onClick={onClose} aria-hidden />
+      {/* A19: same target guard as Modal — a click that started inside the panel and ended
+          on the backdrop must not dismiss the drawer. */}
+      <div
+        className="backdrop"
+        onClick={(event) => {
+          if (event.target === event.currentTarget) onClose();
+        }}
+        aria-hidden
+      />
       <aside
         ref={panelRef}
         className="drawer"

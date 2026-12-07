@@ -741,32 +741,83 @@ export function createDocCheckFixtures(): DocCheckFixture[] {
 }
 
 /**
+ * B1: every fixture name `--self-test` is expected to run. `runSelfTest` fails when one
+ * of these is not registered, so a refactor that empties or truncates
+ * `createDocCheckFixtures()` can no longer report "passed (0 fixture(s))" in CI.
+ */
+export const DOC_SELF_TEST_CASE_NAMES: readonly string[] = [
+  'clean fixture tree',
+  'undocumented env var',
+  'undocumented double-quoted route',
+  'undocumented explicit-method route',
+  'documented admin route without a registration',
+  'documented gateway route without a registration',
+  'undocumented setting key',
+  'env var missing from .env.example',
+  'stale .env.example key',
+  'documented default contradicts the code',
+  'documented default row removed from the env table',
+  'documented env table removed entirely',
+  'documented method contradicts the registration',
+  'method-less documented path still matches the registration',
+  'non-registration receiver does not create a route',
+  'url literal without a registration does not create a route',
+  'documented setting default contradicts the code',
+  'settings defaults list removed',
+  'TRUST_PROXY code default flipped',
+];
+
+/** B1: hard floor for the fixture count; below it the self-test cannot prove anything. */
+export const MIN_DOC_SELF_TEST_CASES = DOC_SELF_TEST_CASE_NAMES.length;
+
+/** B1: why a fixture list is unable to fail the checker (empty, too small, missing names). */
+export function docSelfTestRegistrationFailures(fixtures: readonly { name: string }[]): string[] {
+  const failures: string[] = [];
+  if (fixtures.length < MIN_DOC_SELF_TEST_CASES) {
+    failures.push(
+      fixtures.length === 0
+        ? `no fixtures were registered; the self-test would pass vacuously (expected at least ${MIN_DOC_SELF_TEST_CASES})`
+        : `only ${fixtures.length} fixture(s) registered; at least ${MIN_DOC_SELF_TEST_CASES} are required or the self-test passes vacuously`,
+    );
+  }
+  const missing = DOC_SELF_TEST_CASE_NAMES.filter((name) => !fixtures.some((fixture) => fixture.name === name));
+  if (missing.length > 0) failures.push(`expected case(s) did not run: ${missing.join(', ')}`);
+  return failures;
+}
+
+/**
  * Runs every fixture against `runCheck` and reports the ones that behaved unexpectedly.
  * `mutateFixture` is the seam the unit tests use to prove a broken checker is caught:
  * it receives each fixture and may replace it with a deliberately wrong one.
+ * `createFixtures` is the seam that proves an empty/truncated list is a hard failure (B1).
  */
 export function runSelfTest(
   options: {
     mutateFixture?: (fixture: DocCheckFixture) => DocCheckFixture;
     /** Deliberately flips one case's expectation, proving the self-test can fail. */
     invertCase?: string;
+    /** B1: replaces the fixture builder so an empty or truncated list can be asserted. */
+    createFixtures?: () => DocCheckFixture[];
   } = {},
 ): { failures: string[]; cases: number } {
   const failures: string[] = [];
-  const fixtures = createDocCheckFixtures();
+  const fixtures = (options.createFixtures ?? createDocCheckFixtures)();
+  // B1: an empty or truncated fixture list used to exit 0 with "passed (0 fixture(s))",
+  // which is exactly the silently disabled check CI is supposed to reject.
+  failures.push(...docSelfTestRegistrationFailures(fixtures));
   // T5: an unknown case name used to invert nothing and still exit 0, so a typo in CI
   // (or in these docs) silently disabled the proof that the checker can fail.
   if (options.invertCase !== undefined && !fixtures.some((fixture) => fixture.name === options.invertCase)) {
-    return {
-      failures: [
-        `unknown --self-test-invert fixture "${options.invertCase}"; valid fixture(s): ${fixtures
-          .map((fixture) => fixture.name)
-          .join(', ')}`,
-      ],
-      cases: fixtures.length,
-    };
+    failures.push(
+      `unknown --self-test-invert fixture "${options.invertCase}"; valid fixture(s): ${fixtures
+        .map((fixture) => fixture.name)
+        .join(', ')}`,
+    );
+    return { failures, cases: fixtures.length };
   }
+  const executed = new Set<string>();
   for (const fixture of fixtures) {
+    executed.add(fixture.name);
     const root = mkdtempSync(join(tmpdir(), 'okr-doc-check-'));
     try {
       writeFixtureTree(root);
@@ -787,6 +838,9 @@ export function runSelfTest(
       rmSync(root, { recursive: true, force: true });
     }
   }
+  // B1: a registered fixture that never reaches the loop is a silent gap, not a pass.
+  const skipped = fixtures.filter((fixture) => !executed.has(fixture.name)).map((fixture) => fixture.name);
+  if (skipped.length > 0) failures.push(`registered case(s) did not run: ${skipped.join(', ')}`);
   return { failures, cases: fixtures.length };
 }
 

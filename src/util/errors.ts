@@ -138,6 +138,16 @@ export function sanitizeErrorMessage(text: string, secrets: readonly string[] = 
 }
 
 /**
+ * A5: builds the `unknown_endpoint` message from the parsed pathname only (never the raw
+ * `request.url`, whose query string is unbounded attacker input) and clamps it.
+ */
+export function unknownEndpointMessage(method: string, url: string): string {
+  const queryIndex = url.indexOf('?');
+  const path = queryIndex === -1 ? url : url.slice(0, queryIndex);
+  return sanitizeErrorMessage(`Unknown endpoint: ${method} ${path}`);
+}
+
+/**
  * Maps an upstream error body onto an `ApiError`. `secrets` are scrubbed from the
  * resulting message so a provider echoing the request cannot leak its own key into
  * `request_logs`, `providers.last_error` or a client-visible body (A-05).

@@ -168,3 +168,33 @@ describe('W8 fallback poll in-flight ownership', () => {
     expect(flight.inFlight()).toBe(false);
   });
 });
+const hooksSource = readFileSync(
+  fileURLToPath(new URL('../web/src/lib/hooks.ts', import.meta.url)),
+  'utf8',
+).replace(/\r\n/g, '\n');
+
+describe('A19 reconnect lifecycle', () => {
+  it('A19: connect() closes the previous EventSource before assigning the new one', () => {
+    const connectStart = realtimeSource.indexOf('const connect = (): void => {');
+    expect(connectStart).toBeGreaterThanOrEqual(0);
+    const connectBlock = realtimeSource.slice(connectStart, connectStart + 900);
+    const closeAt = connectBlock.indexOf('previous.close();');
+    const assignAt = connectBlock.indexOf('source = stream;');
+    expect(closeAt).toBeGreaterThanOrEqual(0);
+    expect(assignAt).toBeGreaterThan(closeAt);
+    expect(connectBlock).toContain('if (source) {');
+  });
+
+  it('A19: a disabled polled resource clears the stale wasHidden catch-up flag', () => {
+    // The disabled branch runs before the `!pollMs` branch, so a resource disabled while
+    // hidden cannot fire a redundant refresh when it is re-enabled.
+    expect(hooksSource).toContain(
+      'if (!enabled) {\n      // A19: a resource switched off while the tab was hidden must not carry the stale',
+    );
+    expect(hooksSource).toContain('wasHidden.current = false;\n      return;');
+    const setFlag = hooksSource.indexOf('wasHidden.current = false;\n      return;');
+    const pollGuard = hooksSource.indexOf('if (!pollMs || pollMs <= 0) return;');
+    expect(setFlag).toBeGreaterThanOrEqual(0);
+    expect(setFlag).toBeLessThan(pollGuard);
+  });
+});

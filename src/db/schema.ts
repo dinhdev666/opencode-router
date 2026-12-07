@@ -10,8 +10,12 @@
  * It is stamped by `openDatabase` (not by `SCHEMA_SQL`) because writing the header needs
  * the database write lock: keeping the boot script lock-free when the file is already
  * initialized lets a second process apply it while another holds a transaction.
+ *
+ * Generation 3 adds the per-key request budget (`rate_limit_rpm`) and model allowlist
+ * (`allowed_models`) to `api_keys`; a fresh file gets both from `CREATE TABLE` below and an
+ * existing one through the `ALTER TABLE` migration in `openDatabase` (`src/db/index.ts`).
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const SCHEMA_SQL = `
 -- B-04: set before the WAL switch so lock contention during boot also waits.
@@ -74,7 +78,12 @@ CREATE TABLE IF NOT EXISTS api_keys (
   request_count INTEGER NOT NULL DEFAULT 0,
   last_used_at  INTEGER,
   created_at    INTEGER NOT NULL,
-  revoked_at    INTEGER
+  revoked_at    INTEGER,
+  -- C3: per-key request budget (0 = unlimited) and exact model allowlist as a JSON
+  -- array (empty/invalid = every model). Existing files get both via the ALTER TABLE
+  -- migration in src/db/index.ts.
+  rate_limit_rpm INTEGER NOT NULL DEFAULT 0,
+  allowed_models TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_active ON api_keys (enabled, revoked_at);

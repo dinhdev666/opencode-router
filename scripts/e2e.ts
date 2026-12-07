@@ -4,6 +4,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { e2eFetch, optionalPortFromEnv, portFromEnv, setE2ePhase } from './e2e-http.js';
 
 /**
@@ -33,6 +34,13 @@ const MODEL = 'opencode/flint-40b-free';
 const VISION_MODEL = 'opencode/hy4-flash-free';
 const PLAIN_MODEL = 'opencode/big-pickle';
 const DEAD_UPSTREAM = 'http://127.0.0.1:9/v1';
+// C1: the main harness boots the gateway with this exact-origin CORS allowlist, so the
+// e2e suite can prove the preflight/actual-response behaviour end to end.
+const CORS_ORIGIN = 'https://app.e2e.example';
+/** C4: token the auxiliary harness server requires on `GET /metrics`. */
+const METRICS_TOKEN = 'e2e-metrics-token-8f4c2';
+const CORS_SECOND_ORIGIN = 'http://localhost:5173';
+const CORS_DISALLOWED_ORIGIN = 'https://evil.e2e.example';
 
 interface CheckResult {
   name: string;
@@ -72,6 +80,15 @@ function assert(condition: unknown, message: string): asserts condition {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Polls a synchronous condition (used to observe an upstream socket teardown). */
+async function waitUntil(condition: () => boolean, label: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await sleep(20);
+  }
 }
 
 /** Fails fast when a fixed e2e port is already taken by a stray process. */
@@ -151,6 +168,11 @@ interface LogRow {
   providerId: string | null;
   providerName: string | null;
   surface: string;
+  /** C2: the embeddings row is always buffered and carries prompt/total tokens only. */
+  stream: boolean;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
   userAgent: string | null;
 }
 
@@ -229,6 +251,58 @@ async function abortStreamAfterFirstByte(body: unknown, marker: string, key: str
     req.on('error', () => resolve());
     req.end(payload);
   });
+}
+
+/**
+ * A1: opens a buffered request and destroys the socket while the upstream body is still
+ * being read, so the gateway observes a client abort on the JSON (non-stream) path.
+ */
+async function abortBufferedRequest(
+  path: string,
+  body: unknown,
+  marker: string,
+  key: string,
+  afterMs = 200,
+): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const payload = JSON.stringify(body);
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: PORT,
+        path,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(payload),
+          authorization: `Bearer ${key}`,
+          'user-agent': marker,
+        },
+      },
+      (res) => {
+        res.on('error', () => resolve());
+        res.on('end', () => resolve());
+      },
+    );
+    req.on('error', () => resolve());
+    req.end(payload);
+    setTimeout(() => {
+      req.destroy();
+      resolve();
+    }, afterMs);
+  });
+}
+
+/** Provider health row used by the A1 buffered-abort assertion. */
+async function providerState(
+  id: string,
+): Promise<{ status: string; failureCount: number; cooldownUntil: number | null }> {
+  const body = await adminJson<{
+    providers: Array<{ id: string; status: string; failureCount: number; cooldownUntil: number | null }>;
+  }>('/providers');
+  const found = body.providers.find((provider) => provider.id === id);
+  assert(found, `provider ${id} not found`);
+  return found;
 }
 
 /* --------------------------------------------------------------- events feed */
@@ -358,10 +432,21 @@ async function mockControl(port: number, body: Record<string, unknown>): Promise
   });
 }
 
-async function mockStats(port: number): Promise<{ served: number; total: number }> {
+async function mockStats(port: number): Promise<{ served: number; total: number; anthropicVersion?: string | null }> {
   const response = await e2eFetch(`http://127.0.0.1:${port}/__stats`);
-  return (await response.json()) as { served: number; total: number };
+  return (await response.json()) as { served: number; total: number; anthropicVersion?: string | null };
 }
+
+interface HarnessState {
+  children: ChildProcess[];
+  recorder: RecordingUpstream | null;
+  dataDir: string;
+  /** Throw-away data dirs of auxiliary servers (B3 teardown must remove them too). */
+  extraDirs: string[];
+}
+
+/** B3: process-wide harness state, so the signal teardown also reaps auxiliary servers. */
+const harness: HarnessState = { children: [], recorder: null, dataDir: '', extraDirs: [] };
 
 /**
  * Boots a short-lived server on a free port with `PROVIDER_ALLOW_PRIVATE_HOSTS=false`
@@ -370,6 +455,7 @@ async function mockStats(port: number): Promise<{ served: number; total: number 
  */
 async function withAltServer(env: Record<string, string>, fn: (base: string) => Promise<void>): Promise<void> {
   const altDataDir = mkdtempSync(join(tmpdir(), 'okr-e2e-alt-'));
+  harness.extraDirs.push(altDataDir);
   // The port is picked per run: a fixed one can collide with a stray dev server.
   const port = optionalPortFromEnv('E2E_ALT_PORT') ?? (await freePort());
   const base = `http://127.0.0.1:${port}`;
@@ -377,14 +463,52 @@ async function withAltServer(env: Record<string, string>, fn: (base: string) => 
     port,
     env: { PROVIDER_ALLOW_PRIVATE_HOSTS: 'false', ...env },
   });
+  harness.children.push(child);
   collect(child);
   try {
     await waitForReady(`${base}/health`, child, `alt server on ${port}`);
     await fn(base);
   } finally {
     await stop(child);
+    harness.children.splice(harness.children.indexOf(child), 1);
+    harness.extraDirs.splice(harness.extraDirs.indexOf(altDataDir), 1);
     rmSync(altDataDir, { recursive: true, force: true });
   }
+}
+
+/**
+ * Boots a server that is expected to die during configuration parsing (the fail-fast
+ * `GATEWAY_CORS_ORIGINS` validation) and returns its exit code plus captured output.
+ * The child is reaped and its throw-away data dir removed either way, so a passing check
+ * leaves nothing behind.
+ */
+async function expectBootFailure(
+  env: Record<string, string>,
+): Promise<{ code: number | null; output: string }> {
+  const dir = mkdtempSync(join(tmpdir(), 'okr-e2e-badcfg-'));
+  harness.extraDirs.push(dir);
+  const child = startServer(dir, { port: await freePort(), env });
+  harness.children.push(child);
+  // Captured locally (not via `collect`): this child is *supposed* to exit non-zero, and
+  // `collect`'s "child exited with 1" noise would read like a suite failure.
+  const output: string[] = [];
+  child.stdout?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+  child.stderr?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+  const code = await new Promise<number | null>((resolve) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve(null);
+    }, 10_000);
+    child.once('exit', (exitCode) => {
+      clearTimeout(timer);
+      resolve(exitCode);
+    });
+  });
+  await stop(child);
+  harness.children.splice(harness.children.indexOf(child), 1);
+  harness.extraDirs.splice(harness.extraDirs.indexOf(dir), 1);
+  rmSync(dir, { recursive: true, force: true });
+  return { code, output: output.join('') };
 }
 
 /** Reserves an ephemeral loopback port for an auxiliary server. */
@@ -452,6 +576,8 @@ interface GatewayOptions {
   /** Send the key as `x-api-key` instead of `Authorization: Bearer`. */
   xApiKey?: boolean;
   userAgent?: string;
+  /** Extra request headers (e.g. `anthropic-version` forwarding probes). */
+  headers?: Record<string, string>;
 }
 
 async function gateway(path: string, options: GatewayOptions): Promise<Response> {
@@ -462,6 +588,7 @@ async function gateway(path: string, options: GatewayOptions): Promise<Response>
     else headers.authorization = `Bearer ${key}`;
   }
   if (options.userAgent) headers['user-agent'] = options.userAgent;
+  for (const [name, value] of Object.entries(options.headers ?? {})) headers[name] = value;
   return e2eFetch(`${BASE}${path}`, { method: 'POST', headers, body: JSON.stringify(options.body) });
 }
 
@@ -538,6 +665,21 @@ interface RecorderResponse {
   headers?: Record<string, string>;
   /** Delay before responding, used to keep a request in flight (activeRequests). */
   delayMs?: number;
+  /** B4: serve the payload gzip-encoded with `content-encoding: gzip` + `vary`. */
+  gzip?: boolean;
+  /** A2/A3: omit `content-length` so the gateway sees a chunked body. */
+  chunked?: boolean;
+  /** A2/A3: pause between 64 KiB chunks, so an early upstream cancel is observable. */
+  writeDelayMs?: number;
+  /** A1: write only the first half of the body and keep the socket open. */
+  partial?: boolean;
+}
+
+/** Outcome of the last configured response (A1/A2/A3 early-abort assertions). */
+interface RecordedWrite {
+  bytesWritten: number;
+  finished: boolean;
+  aborted: boolean;
 }
 
 interface RecordingUpstream {
@@ -551,6 +693,8 @@ interface RecordingUpstream {
   callsFor: (marker: string) => RecordedCall[];
   /** Recorded calls matching a path (the gateway replaces the client user-agent). */
   callsByPath: (path: string) => RecordedCall[];
+  /** Bytes of the last response body written before the client/upstream closed. */
+  lastWrite: () => RecordedWrite;
   close: () => Promise<void>;
 }
 
@@ -573,6 +717,7 @@ async function startRecordingUpstream(): Promise<RecordingUpstream> {
   const port = await freePort();
   const calls: RecordedCall[] = [];
   let response: RecorderResponse = {};
+  let lastWrite: RecordedWrite = { bytesWritten: 0, finished: false, aborted: false };
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     res.on('error', () => undefined);
@@ -587,7 +732,7 @@ async function startRecordingUpstream(): Promise<RecordingUpstream> {
 
     if (path === '/__recorder') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ calls, response }));
+      res.end(JSON.stringify({ calls, response, lastWrite }));
       return;
     }
     if (path === '/__recorder/reset') {
@@ -622,12 +767,44 @@ async function startRecordingUpstream(): Promise<RecordingUpstream> {
         receivedMethod: req.method ?? 'GET',
         ...(path.endsWith('/models') ? RECORDED_MODELS : {}),
       });
+    const encoded = response.gzip === true ? gzipSync(Buffer.from(payload)) : Buffer.from(payload);
+    lastWrite = { bytesWritten: 0, finished: false, aborted: false };
+    res.on('close', () => {
+      if (!lastWrite.finished) lastWrite.aborted = true;
+    });
     res.writeHead(status, {
       'content-type': response.contentType ?? 'application/json',
-      'content-length': Buffer.byteLength(payload),
+      ...(response.gzip === true ? { 'content-encoding': 'gzip', vary: 'accept-encoding' } : {}),
+      ...(response.chunked === true ? {} : { 'content-length': String(encoded.length) }),
       ...(response.headers ?? {}),
     });
-    res.end(payload);
+    if (response.partial === true) {
+      // A1: a half body with a declared content-length that never completes.
+      const half = Math.max(1, Math.floor(encoded.length / 2));
+      res.write(encoded.subarray(0, half));
+      lastWrite.bytesWritten = half;
+      return;
+    }
+    if (response.chunked === true) {
+      const chunkSize = 64 * 1024;
+      for (let offset = 0; offset < encoded.length; offset += chunkSize) {
+        if (res.destroyed || lastWrite.aborted) return;
+        const slice = encoded.subarray(offset, offset + chunkSize);
+        res.write(slice);
+        lastWrite.bytesWritten += slice.length;
+        if (response.writeDelayMs !== undefined && response.writeDelayMs > 0) {
+          await sleep(response.writeDelayMs);
+        }
+      }
+      if (!res.destroyed) {
+        res.end();
+        lastWrite.finished = true;
+      }
+      return;
+    }
+    res.end(encoded);
+    lastWrite.bytesWritten = encoded.length;
+    lastWrite.finished = true;
   });
   await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
 
@@ -644,6 +821,7 @@ async function startRecordingUpstream(): Promise<RecordingUpstream> {
     },
     callsFor: (marker) => calls.filter((call) => call.userAgent === marker),
     callsByPath: (path) => calls.filter((call) => call.path === path),
+    lastWrite: () => ({ ...lastWrite }),
     close: () =>
       new Promise<void>((resolve) =>
         server.close(() => {
@@ -677,16 +855,57 @@ async function withRecorderProvider(
 
 /* ---------------------------------------------------------------------- main */
 
+/**
+ * B3: one idempotent teardown shared by the normal `finally` and the SIGINT/SIGTERM
+ * handlers. A killed or failed run must never leave the gateway or the mock upstreams
+ * holding the fixed e2e ports for the next run.
+ */
+function createTeardown(state: HarnessState): () => Promise<void> {
+  let running: Promise<void> | null = null;
+  return (): Promise<void> => {
+    running ??= (async (): Promise<void> => {
+      if (state.recorder) await state.recorder.close().catch(() => undefined);
+      for (const child of [...state.children].reverse()) await stop(child).catch(() => undefined);
+      state.children.length = 0;
+      for (const dir of state.extraDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+      if (state.dataDir.length > 0) rmSync(state.dataDir, { recursive: true, force: true });
+    })();
+    return running;
+  };
+}
+
 async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), 'okr-e2e-'));
-  const children: ChildProcess[] = [];
+  harness.dataDir = dataDir;
+  harness.children.length = 0;
+  harness.extraDirs.length = 0;
+  harness.recorder = null;
+  const children = harness.children;
+  const teardown = createTeardown(harness);
   let recorder: RecordingUpstream | null = null;
+  const onSignal = (signal: NodeJS.Signals): void => {
+    void teardown().finally(() => {
+      process.removeListener('SIGINT', onSignal);
+      process.removeListener('SIGTERM', onSignal);
+      // Re-raise so the process exits with the conventional 130/143 status.
+      process.kill(process.pid, signal);
+    });
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
   try {
     // Fail fast (and with a usable message) when a stray process holds a fixed port.
     await Promise.all([assertPortFree(PORT), assertPortFree(MOCK_A_PORT), assertPortFree(MOCK_B_PORT)]);
     const mockA = startMock(MOCK_A_PORT, 'mockA');
     const mockB = startMock(MOCK_B_PORT, 'mockB');
-    const server = startServer(dataDir);
+    const server = startServer(dataDir, {
+      env: {
+        GATEWAY_CORS_ORIGINS: `${CORS_ORIGIN},${CORS_SECOND_ORIGIN}`,
+        // C4: the main harness runs with metrics enabled so the token gate is exercised;
+        // the disabled (`404`) case uses an auxiliary server with no token.
+        METRICS_TOKEN,
+      },
+    });
     children.push(mockA, mockB, server);
     collect(mockA);
     collect(mockB);
@@ -698,6 +917,7 @@ async function main(): Promise<void> {
     ]);
     console.log(`\nOpenCode Router e2e — server ${BASE}, mocks ${MOCK_A} / ${MOCK_B}, data ${dataDir}\n`);
     recorder = await startRecordingUpstream();
+    harness.recorder = recorder;
 
     /* ------------------------------------------------------------ routing/health */
     await check('GET /health', async () => {
@@ -988,6 +1208,116 @@ async function main(): Promise<void> {
       } finally {
         await adminJson(`/keys/${created.key.id}`, { method: 'DELETE' });
       }
+    });
+
+    /* ------------------------------------------------- C3: per-key limits/allowlist */
+    await check('C3: a key over its per-minute budget answers 429 rate_limit_exceeded with Retry-After', async () => {
+      const created = await adminJson<{ key: { id: string; rateLimitRpm: number }; plaintext: string }>('/keys', {
+        body: { name: 'rate-limited-e2e', rateLimitRpm: 2 },
+      });
+      try {
+        assert(created.key.rateLimitRpm === 2, `rateLimitRpm not persisted: ${created.key.rateLimitRpm}`);
+        const chat = (key: string): Promise<Response> =>
+          gateway('/v1/chat/completions', {
+            key,
+            body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+          });
+        const first = await chat(created.plaintext);
+        const second = await chat(created.plaintext);
+        assert(first.ok, `first request inside the budget failed: ${first.status}`);
+        assert(second.ok, `second request inside the budget failed: ${second.status}`);
+        const before = await logTotal();
+        const third = await chat(created.plaintext);
+        const body = (await third.json()) as { error?: { code?: string; type?: string } };
+        assert(third.status === 429, `expected 429, got ${third.status}`);
+        assert(body.error?.code === 'rate_limit_exceeded', `unexpected code ${body.error?.code}`);
+        const retryAfter = Number(third.headers.get('retry-after'));
+        assert(Number.isInteger(retryAfter) && retryAfter >= 1, `bad Retry-After ${third.headers.get('retry-after')}`);
+        const after = await waitForLogTotalStable(before + 1);
+        assert(after === before + 1, `expected exactly one new log row, delta=${after - before}`);
+        return `429 after 2, Retry-After=${retryAfter}s, log delta 1`;
+      } finally {
+        await adminJson(`/keys/${created.key.id}`, { method: 'DELETE' });
+      }
+    });
+
+    await check('C3: a model allowlist rejects an off-list model with 403 and no provider attempt', async () => {
+      const created = await adminJson<{ key: { id: string; allowedModels: string[] }; plaintext: string }>('/keys', {
+        body: { name: 'scoped-e2e', allowedModels: [MODEL] },
+      });
+      try {
+        assert(
+          Array.isArray(created.key.allowedModels) && created.key.allowedModels.length === 1,
+          `allowedModels not persisted: ${JSON.stringify(created.key.allowedModels)}`,
+        );
+        const allowed = await gateway('/v1/chat/completions', {
+          key: created.plaintext,
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+        });
+        assert(allowed.ok, `allow-listed model was rejected: ${allowed.status}`);
+        const servedBefore = (await mockStats(MOCK_A_PORT)).served + (await mockStats(MOCK_B_PORT)).served;
+        const before = await logTotal();
+        const denied = await gateway('/v1/chat/completions', {
+          key: created.plaintext,
+          body: { model: 'opencode/big-pickle', messages: [{ role: 'user', content: 'ping' }] },
+        });
+        const body = (await denied.json()) as { error?: { code?: string; type?: string } };
+        assert(denied.status === 403, `expected 403, got ${denied.status}`);
+        assert(body.error?.code === 'model_not_allowed', `unexpected code ${body.error?.code}`);
+        assert(body.error?.type === 'permission_error', `unexpected type ${body.error?.type}`);
+        const servedAfter = (await mockStats(MOCK_A_PORT)).served + (await mockStats(MOCK_B_PORT)).served;
+        assert(servedAfter === servedBefore, `an upstream was called: ${servedBefore} → ${servedAfter}`);
+        const after = await waitForLogTotalStable(before + 1);
+        assert(after === before + 1, `expected exactly one new log row, delta=${after - before}`);
+        return '403 model_not_allowed, no upstream call, log delta 1';
+      } finally {
+        await adminJson(`/keys/${created.key.id}`, { method: 'DELETE' });
+      }
+    });
+
+    /* ------------------------------------------------------------- C4: /metrics */
+    await check('C4: /metrics is token-gated and exposes Prometheus text', async () => {
+      const unauthenticated = await e2eFetch(`${BASE}/metrics`);
+      assert(unauthenticated.status === 401, `expected 401 without a token, got ${unauthenticated.status}`);
+      const wrong = await e2eFetch(`${BASE}/metrics`, {
+        headers: { authorization: 'Bearer not-the-token' },
+      });
+      assert(wrong.status === 401, `expected 401 for a wrong token, got ${wrong.status}`);
+      const response = await e2eFetch(`${BASE}/metrics`, {
+        headers: { authorization: `Bearer ${METRICS_TOKEN}` },
+      });
+      assert(response.status === 200, `expected 200, got ${response.status}`);
+      assert(
+        (response.headers.get('content-type') ?? '').startsWith('text/plain'),
+        `unexpected content-type ${response.headers.get('content-type')}`,
+      );
+      assert(response.headers.get('cache-control') === 'no-store', 'metrics must not be cached');
+      const text = await response.text();
+      for (const line of [
+        'opencode_router_up 1',
+        'opencode_router_active_requests',
+        'opencode_router_requests{surface="chat"}',
+        'opencode_router_provider_health{',
+        'opencode_router_storage_rows{table="request_logs"}',
+      ]) {
+        assert(text.includes(line), `missing metric line ${line}`);
+      }
+      assert(!/\b(NaN|Infinity)\b/.test(text), 'metrics payload contains a non-finite value');
+      assert(!text.includes('okr-'), 'metrics payload leaked a gateway key');
+      // The scrape endpoint is not a gateway request: it must not write a log row.
+      const before = await logTotal();
+      await e2eFetch(`${BASE}/metrics`, { headers: { 'x-metrics-token': METRICS_TOKEN } });
+      await sleep(300);
+      assert((await logTotal()) === before, 'a metrics scrape wrote a request log row');
+      return 'prometheus text, 401 without token, no log row';
+    });
+
+    await check('C4: /metrics answers 404 when METRICS_TOKEN is unset', async () => {
+      await withAltServer({}, async (base) => {
+        const response = await e2eFetch(`${base}/metrics`);
+        assert(response.status === 404, `expected 404, got ${response.status}`);
+      });
+      return '404 when disabled';
     });
 
     await check('unauthenticated malformed JSON: 401 missing_api_key, one log row, one start/end pair', async () => {
@@ -3172,10 +3502,640 @@ async function main(): Promise<void> {
       assert(restored.syncProviderId === 'primary', `catalog not restored: ${restored.syncProviderId}`);
       return 'deleted syncing provider → syncProviderId null, catalog restored';
     });
+
+    /* ------------------------------- IMPROVEMENT_PROPOSALS A1/A2/A3/A5/A6/A7 + B4 */
+
+    await check('A5: an unknown endpoint with a 14 KB query is logged clamped, not echoed', async () => {
+      const marker = `e2e-a5-unknown-${Date.now()}`;
+      const huge = `A5SECRET${'q'.repeat(14_000)}`;
+      const response = await e2eFetch(`${BASE}/v1/nope?token=${huge}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${gatewayKey}`,
+          'content-type': 'application/json',
+          'user-agent': marker,
+        },
+        body: '{}',
+      });
+      const body = (await response.json()) as { error?: { code?: string; message?: string } };
+      assert(response.status === 404, `expected 404, got ${response.status}`);
+      assert(body.error?.code === 'unknown_endpoint', `unexpected code ${body.error?.code}`);
+      assert((body.error?.message ?? '').length <= 500, `client message is ${body.error?.message?.length} chars`);
+      assert(!(body.error?.message ?? '').includes('A5SECRET'), 'the raw URL was echoed to the client');
+
+      const row = await findLogByUserAgent(marker);
+      assert(row, 'the unknown endpoint was never logged');
+      const detail = await adminJson<{ log: { errorMessage: string | null } }>(`/logs/${row.id}`);
+      const persisted = detail.log.errorMessage ?? '';
+      assert(persisted.length <= 500, `persisted message is ${persisted.length} chars`);
+      assert(!persisted.includes('A5SECRET'), 'the raw URL was persisted');
+      return `client=${body.error?.message?.length} chars, persisted=${persisted.length} chars`;
+    });
+
+    await check('A1: a buffered client abort keeps the provider healthy and logs 499', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      upstream.configure({ status: 200, body: JSON.stringify({ id: 'partial', pad: 'x'.repeat(400) }), partial: true });
+      const marker = `e2e-a1-abort-${Date.now()}`;
+      let detail = '';
+      await withRecorderProvider(upstream, 'rec-abort', async () => {
+        await abortBufferedRequest(
+          '/v1/chat/completions',
+          { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+          marker,
+          gatewayKey,
+        );
+        const row = await findLogByUserAgent(marker);
+        assert(row, 'the aborted request was never logged');
+        assert(row.status === 499, `expected 499, got ${row.status} (code=${row.errorCode})`);
+        assert(row.errorCode === 'client_aborted', `expected client_aborted, got ${row.errorCode}`);
+        const stored = await adminJson<{ attempts: Array<{ errorCode: string | null }> }>(`/logs/${row.id}`);
+        assert(
+          !stored.attempts.some((attempt) => attempt.errorCode === 'upstream_body_failed'),
+          'the client abort was booked as an upstream_body_failed attempt',
+        );
+        const provider = await providerState('rec-abort');
+        assert(provider.failureCount === 0, `provider failureCount=${provider.failureCount}`);
+        assert(provider.cooldownUntil === null, `provider was cooled down until ${provider.cooldownUntil}`);
+        detail = `499 client_aborted, failureCount=${provider.failureCount}`;
+      });
+      upstream.reset();
+      return detail;
+    });
+
+    await check('A2: a chunked body over the cap is aborted before it is fully buffered', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      const big = JSON.stringify({ object: 'chat.completion', padding: 'z'.repeat(4 * 1024 * 1024) });
+      upstream.configure({ status: 200, body: big, chunked: true, writeDelayMs: 1 });
+      await adminJson('/settings', { method: 'PATCH', body: { upstream_response_max_bytes: '1024' } });
+      try {
+        let detail = '';
+        await withRecorderProvider(upstream, 'rec-chunked', async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+            userAgent: 'e2e-a2-chunked',
+          });
+          const body = (await response.json()) as { error?: { code?: string } };
+          assert(response.status === 502, `expected 502, got ${response.status}`);
+          assert(body.error?.code === 'upstream_response_too_large', `unexpected code ${body.error?.code}`);
+          await waitUntil(
+            () => upstream.lastWrite().finished || upstream.lastWrite().aborted,
+            'the upstream write to stop',
+          );
+          const written = upstream.lastWrite().bytesWritten;
+          assert(
+            written < big.length / 4,
+            `the upstream wrote ${written} of ${big.length} bytes before the cap tripped`,
+          );
+          detail = `502 after ${written} of ${big.length} bytes`;
+        });
+        return detail;
+      } finally {
+        await adminJson('/settings', { method: 'PATCH', body: { upstream_response_max_bytes: '0' } });
+        upstream.reset();
+      }
+    });
+
+    await check('A3: a huge upstream error body is truncated, not buffered', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      const big = JSON.stringify({ error: { message: `E3${'e'.repeat(4 * 1024 * 1024)}` } });
+      upstream.configure({ status: 500, body: big, chunked: true, writeDelayMs: 1 });
+      await adminJson('/settings', { method: 'PATCH', body: { upstream_response_max_bytes: '1024' } });
+      try {
+        let detail = '';
+        await withRecorderProvider(upstream, 'rec-error-cap', async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+            userAgent: 'e2e-a3-error-cap',
+          });
+          const body = (await response.json()) as { error?: { message?: string } };
+          assert(response.status === 500, `expected 500, got ${response.status}`);
+          assert((body.error?.message ?? '').length <= 500, `message is ${body.error?.message?.length} chars`);
+          const row = await findLogByUserAgent('e2e-a3-error-cap');
+          assert(row, 'the failure was never logged');
+          await waitUntil(
+            () => upstream.lastWrite().finished || upstream.lastWrite().aborted,
+            'the upstream write to stop',
+          );
+          const written = upstream.lastWrite().bytesWritten;
+          assert(written < big.length / 4, `the upstream wrote ${written} of ${big.length} bytes`);
+          detail = `status 500, message=${body.error?.message?.length} chars, read ${written} bytes`;
+        });
+        return detail;
+      } finally {
+        await adminJson('/settings', { method: 'PATCH', body: { upstream_response_max_bytes: '0' } });
+        upstream.reset();
+      }
+    });
+
+    await check('A6: a 204 + text/event-stream on a streaming request is a retryable 502', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      await mockControl(MOCK_A_PORT, { streamNoBody: true });
+      try {
+        let detail = '';
+        await withOnlyProviders(['primary'], async () => {
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], stream: true, max_tokens: 8 },
+            userAgent: 'e2e-a6-204',
+          });
+          const body = (await response.json()) as { error?: { code?: string } };
+          assert(response.status === 502, `expected 502, got ${response.status}: ${JSON.stringify(body).slice(0, 200)}`);
+          assert(body.error?.code === 'upstream_not_streaming', `unexpected code ${body.error?.code}`);
+          const row = await findLogByUserAgent('e2e-a6-204');
+          assert(row, 'the bodyless stream was never logged');
+          assert(row.ok === false && row.status === 502, `log row ok=${row.ok} status=${row.status}`);
+          detail = `502 ${body.error?.code}`;
+        });
+        return detail;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+      }
+    });
+
+    await check('A7: proxied replies carry the static security headers (buffered + streamed)', async () => {
+      const expected: Record<string, string> = {
+        'x-content-type-options': 'nosniff',
+        'x-frame-options': 'DENY',
+        'referrer-policy': 'same-origin',
+      };
+      await withOnlyProviders(['primary'], async () => {
+        const buffered = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+        });
+        assert(buffered.ok, `buffered status ${buffered.status}`);
+        await buffered.text();
+        for (const [name, value] of Object.entries(expected)) {
+          assert(buffered.headers.get(name) === value, `buffered ${name}=${buffered.headers.get(name)}`);
+        }
+        assert(
+          (buffered.headers.get('content-security-policy') ?? '').includes("default-src 'self'"),
+          'buffered CSP missing',
+        );
+
+        const streamed = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], stream: true, max_tokens: 8 },
+        });
+        assert(streamed.ok, `streamed status ${streamed.status}`);
+        await streamed.text();
+        for (const [name, value] of Object.entries(expected)) {
+          assert(streamed.headers.get(name) === value, `streamed ${name}=${streamed.headers.get(name)}`);
+        }
+        assert(
+          (streamed.headers.get('content-security-policy') ?? '').includes("default-src 'self'"),
+          'streamed CSP missing',
+        );
+      });
+      return 'nosniff + x-frame-options + referrer-policy + CSP on both';
+    });
+
+    /* ----------------------------------------------------------- C1 gateway CORS */
+    await check('C1: an allowlisted CORS preflight answers 204 without auth, a log row or events', async () => {
+      const feed = await openEventFeed();
+      try {
+        const before = await logTotal();
+        const preflight = await e2eFetch(`${BASE}/v1/chat/completions`, {
+          method: 'OPTIONS',
+          headers: {
+            origin: CORS_ORIGIN,
+            'access-control-request-method': 'POST',
+            'access-control-request-headers': 'authorization, content-type, x-stainless-lang',
+            'user-agent': 'e2e-c1-preflight',
+          },
+        });
+        await preflight.text();
+        assert(preflight.status === 204, `expected 204, got ${preflight.status}`);
+        assert(
+          preflight.headers.get('access-control-allow-origin') === CORS_ORIGIN,
+          `allow-origin=${preflight.headers.get('access-control-allow-origin')}`,
+        );
+        assert(
+          (preflight.headers.get('access-control-allow-methods') ?? '').includes('POST'),
+          `allow-methods=${preflight.headers.get('access-control-allow-methods')}`,
+        );
+        assert(
+          (preflight.headers.get('access-control-allow-headers') ?? '').includes('x-stainless-lang'),
+          `allow-headers=${preflight.headers.get('access-control-allow-headers')}`,
+        );
+        assert(
+          preflight.headers.get('access-control-max-age') === '600',
+          `max-age=${preflight.headers.get('access-control-max-age')}`,
+        );
+        assert(
+          (preflight.headers.get('vary') ?? '').toLowerCase().includes('origin'),
+          `vary=${preflight.headers.get('vary')}`,
+        );
+        assert(
+          preflight.headers.get('access-control-allow-credentials') === null,
+          'a preflight must never allow credentials',
+        );
+
+        // Documented exception: no log row, no request:start/request:end pair.
+        await sleep(400);
+        const after = await logTotal();
+        assert(after === before, `the preflight wrote ${after - before} log row(s)`);
+        const lifecycle = feed.events.filter(
+          (event) => event.event === 'request:start' || event.event === 'request:end',
+        );
+        assert(lifecycle.length === 0, `the preflight emitted ${lifecycle.length} request event(s)`);
+        return '204 + allow-origin/methods/headers/max-age/vary, 0 log rows, 0 events';
+      } finally {
+        feed.close();
+      }
+    });
+
+    await check('C1: an allowlisted origin gets CORS headers on buffered, streamed and error replies', async () => {
+      let detail = '';
+      await withOnlyProviders(['primary'], async () => {
+        const buffered = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+          headers: { origin: CORS_ORIGIN },
+          userAgent: 'e2e-c1-buffered',
+        });
+        await buffered.text();
+        assert(buffered.ok, `buffered status ${buffered.status}`);
+        assert(
+          buffered.headers.get('access-control-allow-origin') === CORS_ORIGIN,
+          `buffered allow-origin=${buffered.headers.get('access-control-allow-origin')}`,
+        );
+        assert(
+          (buffered.headers.get('vary') ?? '').toLowerCase().includes('origin'),
+          `buffered vary=${buffered.headers.get('vary')}`,
+        );
+        const exposed = buffered.headers.get('access-control-expose-headers') ?? '';
+        assert(
+          exposed.includes('x-opencode-router-provider') && exposed.includes('retry-after'),
+          `expose-headers=${exposed}`,
+        );
+
+        const streamed = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], stream: true, max_tokens: 8 },
+          headers: { origin: CORS_ORIGIN },
+        });
+        const streamedText = await streamed.text();
+        assert(streamed.ok, `streamed status ${streamed.status}`);
+        assert(streamedText.length > 0, 'streamed reply was empty');
+        assert(
+          streamed.headers.get('access-control-allow-origin') === CORS_ORIGIN,
+          `hijacked streamed reply allow-origin=${streamed.headers.get('access-control-allow-origin')}`,
+        );
+        assert(
+          (streamed.headers.get('vary') ?? '').toLowerCase().includes('origin'),
+          `hijacked streamed reply vary=${streamed.headers.get('vary')}`,
+        );
+
+        const bad = await gateway('/v1/chat/completions', {
+          body: { messages: [] },
+          headers: { origin: CORS_ORIGIN },
+        });
+        const badBody = (await bad.json()) as { error?: { code?: string } };
+        assert(bad.status === 400 && badBody.error?.code === 'model_required', `error status ${bad.status}`);
+        assert(
+          bad.headers.get('access-control-allow-origin') === CORS_ORIGIN,
+          `error envelope allow-origin=${bad.headers.get('access-control-allow-origin')}`,
+        );
+        detail = 'buffered + hijacked streamed + 400 envelope carry allow-origin/vary/expose';
+      });
+      return detail;
+    });
+
+    await check('C1: a disallowed or absent origin behaves exactly as before CORS', async () => {
+      const before = await logTotal();
+      const disallowed = await e2eFetch(`${BASE}/v1/chat/completions`, {
+        method: 'OPTIONS',
+        headers: { origin: CORS_DISALLOWED_ORIGIN, authorization: `Bearer ${gatewayKey}` },
+      });
+      await disallowed.text();
+      assert(disallowed.status === 405, `disallowed OPTIONS expected 405, got ${disallowed.status}`);
+      assert(disallowed.headers.get('allow') === 'POST', `Allow=${disallowed.headers.get('allow')}`);
+      assert(
+        disallowed.headers.get('access-control-allow-origin') === null,
+        'a disallowed origin must not receive allow-origin',
+      );
+
+      const noOrigin = await e2eFetch(`${BASE}/v1/chat/completions`, {
+        method: 'OPTIONS',
+        headers: { authorization: `Bearer ${gatewayKey}` },
+      });
+      await noOrigin.text();
+      assert(noOrigin.status === 405, `origin-less OPTIONS expected 405, got ${noOrigin.status}`);
+      assert(noOrigin.headers.get('access-control-allow-origin') === null, 'an origin-less OPTIONS gained CORS headers');
+
+      const actual = await gateway('/v1/chat/completions', {
+        body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+        headers: { origin: CORS_DISALLOWED_ORIGIN },
+        userAgent: 'e2e-c1-disallowed',
+      });
+      await actual.text();
+      assert(actual.ok, `actual request status ${actual.status}`);
+      assert(actual.headers.get('access-control-allow-origin') === null, 'actual reply gained allow-origin');
+      assert(actual.headers.get('vary') === null, `actual reply gained vary=${actual.headers.get('vary')}`);
+
+      // A bodyless (GET) auth rejection must stay a 401: the CORS `onSend` hook is
+      // synchronous precisely so it cannot defer the reply write past the auth hook and
+      // let the models route re-handle the request (double send).
+      const anonymousGet = await e2eFetch(`${BASE}/v1/models`, {
+        headers: { origin: CORS_DISALLOWED_ORIGIN, 'user-agent': 'e2e-c1-anon-get' },
+      });
+      const anonymousBody = (await anonymousGet.json()) as { error?: { code?: string } };
+      assert(anonymousGet.status === 401, `anonymous GET expected 401, got ${anonymousGet.status}`);
+      assert(anonymousBody.error?.code === 'missing_api_key', `anonymous GET code=${anonymousBody.error?.code}`);
+      assert(
+        anonymousGet.headers.get('access-control-allow-origin') === null,
+        'the anonymous GET gained allow-origin',
+      );
+
+      const after = await waitForLogTotalStable(before + 4);
+      assert(after === before + 4, `expected 4 ordinary log rows, delta=${after - before}`);
+      return '405 + Allow: POST, no access-control-*, anonymous GET 401, 4 log rows';
+    });
+
+    await check('C1: a malformed GATEWAY_CORS_ORIGINS aborts the boot without echoing the value', async () => {
+      const failed = await expectBootFailure({
+        GATEWAY_CORS_ORIGINS: 'https://fine.e2e.example,https://secret-value.e2e.example/path',
+      });
+      assert(failed.code !== null && failed.code !== 0, `expected a non-zero exit, got ${failed.code}`);
+      assert(
+        failed.output.includes('GATEWAY_CORS_ORIGINS entry 2'),
+        `boot message did not name the offending entry: ${failed.output.slice(0, 300)}`,
+      );
+      assert(!failed.output.includes('secret-value'), 'the boot log echoed the rejected origin value');
+      return `exit ${failed.code}, entry 2 named, value not echoed`;
+    });
+
+    /* -------------------------------------------------------- C2 embeddings API */
+    await check('C2: POST /v1/embeddings passthrough logs one row on the embeddings surface', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      let detail = '';
+      await withOnlyProviders(['primary'], async () => {
+        const before = await logTotal();
+        const response = await e2eFetch(`${BASE}/v1/embeddings`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${gatewayKey}`,
+            'user-agent': 'e2e-c2-embeddings',
+          },
+          body: JSON.stringify({
+            model: MODEL,
+            input: ['alpha', 'beta'],
+            x_opencode: { session_id: 'ses_should_be_stripped' },
+          }),
+        });
+        const body = (await response.json()) as {
+          object?: string;
+          data?: Array<{ object?: string; embedding?: number[] }>;
+          usage?: { prompt_tokens?: number; total_tokens?: number };
+        };
+        assert(response.ok, `status ${response.status}: ${JSON.stringify(body).slice(0, 200)}`);
+        assert(body.object === 'list', `object=${body.object}`);
+        assert(Array.isArray(body.data?.[0]?.embedding), 'embeddings vector missing');
+        assert(body.data?.[0]?.object === 'embedding', 'data[0].object must be "embedding"');
+        assert(!JSON.stringify(body).includes('x_opencode'), 'x_opencode leaked from the embeddings response');
+        assert(
+          response.headers.get('x-opencode-router-provider') === 'primary',
+          `provider header=${response.headers.get('x-opencode-router-provider')}`,
+        );
+        assert(Number(response.headers.get('x-opencode-router-attempts')) === 1, 'expected a single attempt');
+
+        const after = await waitForLogTotalStable(before + 1);
+        assert(after === before + 1, `expected exactly one log row, delta=${after - before}`);
+        const row = await findLogByUserAgent('e2e-c2-embeddings');
+        assert(row, 'the embeddings request was never logged');
+        assert(row.surface === 'embeddings', `log surface=${row.surface}`);
+        assert(row.stream === false, 'the embeddings row must be logged as buffered');
+        assert(
+          row.inputTokens === 9 && row.totalTokens === 9 && row.outputTokens === 0,
+          `tokens in=${row.inputTokens} out=${row.outputTokens} total=${row.totalTokens}`,
+        );
+
+        // The dashboard's Logs surface filter accepts the new value end to end.
+        const filtered = await adminJson<{ logs: Array<{ surface: string }> }>('/logs?surface=embeddings&limit=5');
+        assert(filtered.logs.length > 0, 'surface=embeddings returned no rows');
+        assert(
+          filtered.logs.every((log) => log.surface === 'embeddings'),
+          'surface=embeddings returned another surface',
+        );
+        detail = `200 list, row surface=embeddings in/total=${row.inputTokens}, filter ok`;
+      });
+      return detail;
+    });
+
+    await check('C2: an embeddings client error keeps the OpenAI envelope and burns no other provider', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      await mockControl(MOCK_A_PORT, { alwaysStatus: 400 });
+      try {
+        let detail = '';
+        await withOnlyProviders(['primary'], async () => {
+          const before = await logTotal();
+          const response = await e2eFetch(`${BASE}/v1/embeddings`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${gatewayKey}`,
+              'user-agent': 'e2e-c2-embed-error',
+            },
+            body: JSON.stringify({ model: MODEL, input: 'alpha' }),
+          });
+          const body = (await response.json()) as {
+            type?: string;
+            error?: { message?: string; type?: string; code?: string };
+          };
+          assert(response.status === 400, `expected 400, got ${response.status}`);
+          assert(typeof body.error?.message === 'string' && body.error.message.length > 0, 'missing error message');
+          assert(body.type === undefined, 'embeddings errors must use the OpenAI envelope, not the Anthropic one');
+          assert(Number(response.headers.get('x-opencode-router-attempts')) === 1, 'a 400 must not fail over');
+
+          const after = await waitForLogTotalStable(before + 1);
+          assert(after === before + 1, `expected exactly one log row, delta=${after - before}`);
+          const row = await findLogByUserAgent('e2e-c2-embed-error');
+          assert(row, 'the failed embeddings request was never logged');
+          assert(
+            row.surface === 'embeddings' && row.status === 400 && row.ok === false,
+            `row surface=${row.surface} status=${row.status} ok=${row.ok}`,
+          );
+          detail = '400 OpenAI envelope, single attempt, surface=embeddings';
+        });
+        return detail;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+      }
+    });
+
+    await check('C2: an embeddings event stream is the retryable 502 upstream_unexpected_stream', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      upstream.configure({ status: 200, contentType: 'text/event-stream', body: 'data: {"object":"list"}\n\n' });
+      let detail = '';
+      await withRecorderProvider(upstream, 'rec-embed-sse', async () => {
+        const before = await logTotal();
+        const response = await e2eFetch(`${BASE}/v1/embeddings`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${gatewayKey}`,
+            'user-agent': 'e2e-c2-embed-sse',
+          },
+          body: JSON.stringify({ model: MODEL, input: 'alpha' }),
+        });
+        const body = (await response.json()) as { error?: { code?: string } };
+        assert(response.status === 502, `expected 502, got ${response.status}: ${JSON.stringify(body).slice(0, 200)}`);
+        assert(body.error?.code === 'upstream_unexpected_stream', `unexpected code ${body.error?.code}`);
+        assert(
+          upstream.callsByPath('/v1/embeddings').length === 1,
+          `upstream calls=${upstream.callsByPath('/v1/embeddings').length}`,
+        );
+
+        const after = await waitForLogTotalStable(before + 1);
+        assert(after === before + 1, `expected exactly one log row, delta=${after - before}`);
+        const row = await findLogByUserAgent('e2e-c2-embed-sse');
+        assert(row, 'the failed embeddings stream was never logged');
+        assert(
+          row.surface === 'embeddings' && row.status === 502,
+          `row surface=${row.surface} status=${row.status}`,
+        );
+        detail = '502 upstream_unexpected_stream, surface=embeddings';
+      });
+      upstream.reset();
+      return detail;
+    });
+
+    await check('C2: GET /v1/embeddings answers 405 + Allow: POST on the embeddings surface', async () => {
+      const before = await logTotal();
+      const response = await e2eFetch(`${BASE}/v1/embeddings`, {
+        headers: { authorization: `Bearer ${gatewayKey}`, 'user-agent': 'e2e-c2-embed-method' },
+      });
+      const body = (await response.json()) as { error?: { code?: string } };
+      assert(response.status === 405, `expected 405, got ${response.status}`);
+      assert(response.headers.get('allow') === 'POST', `Allow=${response.headers.get('allow')}`);
+      assert(body.error?.code === 'method_not_allowed', `code=${body.error?.code}`);
+      const after = await waitForLogTotalStable(before + 1);
+      assert(after === before + 1, `expected exactly one log row, delta=${after - before}`);
+      const row = await findLogByUserAgent('e2e-c2-embed-method');
+      assert(row, 'the 405 was never logged');
+      assert(
+        row.surface === 'embeddings' && row.status === 405,
+        `row surface=${row.surface} status=${row.status}`,
+      );
+      return '405 Allow: POST, surface=embeddings';
+    });
+
+    await check('B4: GET /v1/models with anthropic-version returns the Anthropic envelope', async () => {
+      const response = await e2eFetch(`${BASE}/v1/models`, {
+        headers: { authorization: `Bearer ${gatewayKey}`, 'anthropic-version': '2023-06-01' },
+      });
+      const body = (await response.json()) as {
+        data?: Array<Record<string, unknown>>;
+        first_id?: string | null;
+        last_id?: string | null;
+        has_more?: boolean;
+        has_next_page?: boolean;
+      };
+      assert(response.ok, `status ${response.status}`);
+      assert(Array.isArray(body.data) && body.data.length === 3, `expected 3 models, got ${body.data?.length}`);
+      for (const model of body.data!) {
+        assert(model.type === 'model', `type=${String(model.type)}`);
+        assert(typeof model.display_name === 'string', 'display_name missing');
+        assert(
+          typeof model.created_at === 'string' && !Number.isNaN(Date.parse(model.created_at)),
+          `created_at is not ISO: ${String(model.created_at)}`,
+        );
+      }
+      assert(body.first_id === body.data![0]!.id, `first_id=${String(body.first_id)}`);
+      assert(body.last_id === body.data![body.data!.length - 1]!.id, `last_id=${String(body.last_id)}`);
+      assert(body.has_more === false && body.has_next_page === false, 'pagination flags must be false');
+      return `anthropic envelope, ${body.data!.length} models`;
+    });
+
+    await check('B4: an empty anthropic-version keeps the OpenAI model envelope', async () => {
+      const response = await e2eFetch(`${BASE}/v1/models`, {
+        headers: { authorization: `Bearer ${gatewayKey}`, 'anthropic-version': '' },
+      });
+      const body = (await response.json()) as { object?: string; data?: Array<Record<string, unknown>> };
+      assert(response.ok, `status ${response.status}`);
+      assert(body.object === 'list', `object=${String(body.object)}`);
+      assert(body.data?.[0]?.object === 'model', 'expected the OpenAI model object shape');
+      return 'empty header → OpenAI envelope';
+    });
+
+    await check('B4: GET /v1/models/:id with anthropic-version returns the Anthropic model object', async () => {
+      const response = await e2eFetch(`${BASE}/v1/models/${MODEL}`, {
+        headers: { authorization: `Bearer ${gatewayKey}`, 'anthropic-version': '2023-06-01' },
+      });
+      const body = (await response.json()) as Record<string, unknown>;
+      assert(response.ok, `status ${response.status}`);
+      assert(body.id === MODEL, `id=${String(body.id)}`);
+      assert(body.type === 'model', `type=${String(body.type)}`);
+      assert(typeof body.display_name === 'string', 'display_name missing');
+      assert(
+        typeof body.created_at === 'string' && !Number.isNaN(Date.parse(body.created_at)),
+        'created_at is not ISO',
+      );
+      assert(body.object === undefined, 'the Anthropic object must not carry the OpenAI `object` key');
+      return `anthropic model object for ${MODEL}`;
+    });
+
+    await check('B4: a client anthropic-version is forwarded to the upstream', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      try {
+        let detail = '';
+        await withOnlyProviders(['primary'], async () => {
+          const response = await gateway('/v1/messages/count_tokens', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }] },
+            headers: { 'anthropic-version': '2025-01-01' },
+          });
+          assert(response.ok, `status ${response.status}`);
+          await response.text();
+          const stats = await mockStats(MOCK_A_PORT);
+          assert(
+            stats.anthropicVersion === '2025-01-01',
+            `upstream saw anthropic-version=${String(stats.anthropicVersion)}`,
+          );
+          detail = `upstream saw ${String(stats.anthropicVersion)}`;
+        });
+        return detail;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+      }
+    });
+
+    await check('B4: a gzip upstream body is served decoded without content-encoding', async () => {
+      assert(recorder, 'recorder not started');
+      const upstream = recorder;
+      upstream.reset();
+      const original = JSON.stringify({ id: 'gz', object: 'chat.completion', choices: [] });
+      upstream.configure({ status: 200, body: original, gzip: true });
+      let detail = '';
+      await withRecorderProvider(upstream, 'rec-gzip', async () => {
+        const response = await gateway('/v1/chat/completions', {
+          body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8 },
+          userAgent: 'e2e-b4-gzip',
+        });
+        assert(response.ok, `status ${response.status}`);
+        assert(
+          response.headers.get('content-encoding') === null,
+          `content-encoding leaked: ${response.headers.get('content-encoding')}`,
+        );
+        const text = await response.text();
+        assert(text === original, `body was not the decoded upstream JSON: ${text.slice(0, 120)}`);
+        assert(
+          response.headers.get('content-length') === String(Buffer.byteLength(original)),
+          `content-length=${response.headers.get('content-length')} for a ${Buffer.byteLength(original)}-byte body`,
+        );
+        detail = `${Buffer.byteLength(original)}-byte body served identity`;
+      });
+      upstream.reset();
+      return detail;
+    });
   } finally {
-    if (recorder) await recorder.close();
-    for (const child of children.reverse()) await stop(child);
-    rmSync(dataDir, { recursive: true, force: true });
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    await teardown();
   }
 
   const failures = results.filter((result) => !result.ok);

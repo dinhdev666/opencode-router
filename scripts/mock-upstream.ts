@@ -3,7 +3,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 /**
  * Deterministic mock upstream that mirrors the reference provider's API surface:
  * OpenAI Chat Completions, OpenAI Responses, Anthropic Messages (stream + non-stream),
- * `/models`, `/messages/count_tokens`, `/responses/input_tokens`, tool calls, vision and reasoning usage.
+ * OpenAI Embeddings, `/models`, `/messages/count_tokens`, `/responses/input_tokens`,
+ * tool calls, vision and reasoning usage.
  *
  * Test-only. It exists so gateway mechanics can be verified without burning the real
  * provider's free quota. Quota/rate-limit behaviour is injectable via `/__control`.
@@ -64,6 +65,8 @@ interface Control {
    * `\r\n\n` proves the gateway's boundary scanner handles mixed line endings.
    */
   frameTerminator: string;
+  /** A6: answer a streaming chat request with `204` + `text/event-stream` and no body. */
+  streamNoBody: boolean;
   served: number;
   total: number;
 }
@@ -78,9 +81,12 @@ const control: Control = {
   omitUsage: false,
   chatStreamXOpencode: false,
   frameTerminator: '\n\n',
+  streamNoBody: false,
   served: 0,
   total: 0,
 };
+/** Most recent `anthropic-version` the upstream received, echoed by `/__stats` (B4). */
+let lastAnthropicVersion: string | null = null;
 /** Cap for the diagnostic list: `/__control` only ever returns the last 5 entries. */
 const AUTH_FAILURE_LIMIT = 20;
 const authFailures: string[] = [];
@@ -254,6 +260,12 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
   if (!(await gate(res))) return;
   const model = String(body.model ?? 'mock-model');
   const stream = body.stream === true;
+  // A6: a provider that negotiates streaming but answers `204` with an SSE content type.
+  if (stream && control.streamNoBody) {
+    res.writeHead(204, { 'content-type': 'text/event-stream' });
+    res.end();
+    return;
+  }
   const includeUsage = includeUsageRequested(body);
   const reasoning = reasoningRequested(body, 'chat');
   const useTool = wantsTool(body);
@@ -582,6 +594,34 @@ async function handleMessages(req: IncomingMessage, res: ServerResponse): Promis
   json(res, 200, payload);
 }
 
+/* ---------------------------------------------------------- embeddings (C2) */
+
+/**
+ * OpenAI Embeddings pass-through target. Always buffered: the reference provider has no
+ * streaming embeddings mode, and the gateway must treat an event-stream answer as the
+ * retryable `502 upstream_unexpected_stream` rather than inventing SSE support.
+ * Usage reports `prompt_tokens`/`total_tokens` only (there are no completion tokens).
+ */
+async function handleEmbeddings(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+  if (!(await gate(res))) return;
+  const model = String(body.model ?? 'mock-model');
+  const input = body.input;
+  const items = Array.isArray(input) ? input.length : input === undefined ? 0 : 1;
+  const dimensions = typeof body.dimensions === 'number' ? body.dimensions : 4;
+  const vector = Array.from({ length: Math.max(1, Math.min(dimensions, 8)) }, (_, index) =>
+    Number(((items + index + 1) / 10).toFixed(2)),
+  );
+  const promptTokens = 7 + items;
+  json(res, 200, {
+    object: 'list',
+    data: [{ object: 'embedding', index: 0, embedding: vector }],
+    model,
+    usage: { prompt_tokens: promptTokens, total_tokens: promptTokens },
+    x_opencode: { session_id: 'ses_mock_should_be_stripped' },
+  });
+}
+
 /* ----------------------------------------------------------------- routing */
 
 const server = createServer(async (req, res) => {
@@ -592,8 +632,22 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://127.0.0.1:${PORT}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
+    // B4: expose what the gateway forwarded so the e2e suite can prove that a
+    // client-supplied `anthropic-version` survives the proxy hop.
+    const receivedVersion = req.headers['anthropic-version'];
+    if (typeof receivedVersion === 'string' && receivedVersion.trim().length > 0) {
+      lastAnthropicVersion = receivedVersion;
+    }
+
     if (path === '/__stats') {
-      json(res, 200, { name: NAME, served: control.served, total: control.total, failAfter: control.failAfter, alwaysStatus: control.alwaysStatus });
+      json(res, 200, {
+        name: NAME,
+        served: control.served,
+        total: control.total,
+        failAfter: control.failAfter,
+        alwaysStatus: control.alwaysStatus,
+        anthropicVersion: lastAnthropicVersion,
+      });
       return;
     }
     if (path === '/__control') {
@@ -610,6 +664,8 @@ const server = createServer(async (req, res) => {
         control.omitUsage = false;
         control.chatStreamXOpencode = false;
         control.frameTerminator = '\n\n';
+        control.streamNoBody = false;
+        lastAnthropicVersion = null;
         // T18: a reset is a clean slate, so the credential-failure view must not be stale.
         authFailures.length = 0;
       }
@@ -622,6 +678,7 @@ const server = createServer(async (req, res) => {
       if (body.omitUsage !== undefined) control.omitUsage = body.omitUsage;
       if (body.chatStreamXOpencode !== undefined) control.chatStreamXOpencode = body.chatStreamXOpencode;
       if (body.frameTerminator !== undefined) control.frameTerminator = String(body.frameTerminator);
+      if (body.streamNoBody !== undefined) control.streamNoBody = body.streamNoBody === true;
       json(res, 200, { ...control, authFailures: authFailures.slice(-5) });
       return;
     }
@@ -644,6 +701,7 @@ const server = createServer(async (req, res) => {
     if (path === '/v1/chat/completions') return await handleChat(req, res);
     if (path === '/v1/responses') return await handleResponses(req, res);
     if (path === '/v1/messages') return await handleMessages(req, res);
+    if (path === '/v1/embeddings') return await handleEmbeddings(req, res);
     if (path === '/v1/messages/count_tokens') {
       const body = JSON.parse((await readBody(req)) || '{}') as { messages?: unknown };
       json(res, 200, { input_tokens: 5 + (Array.isArray(body.messages) ? body.messages.length : 0) });

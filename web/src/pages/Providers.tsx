@@ -64,6 +64,8 @@ export function ProvidersPage(): ReactNode {
   const [pendingDelete, setPendingDelete] = useState<Provider | null>(null);
   /** WEB-4: in-flight ref so a same-tick double submit cannot PATCH/POST twice. */
   const savingRef = useRef(false);
+  /** A19: same-tick double dispatch guard for the row test/delete actions. */
+  const actionRef = useRef(false);
 
   const providers = resource.data?.providers ?? [];
   const sorted = useMemo(
@@ -205,6 +207,8 @@ export function ProvidersPage(): ReactNode {
   };
 
   const testProvider = async (provider: Provider): Promise<void> => {
+    if (actionRef.current) return;
+    actionRef.current = true;
     setBusy(provider.id);
     try {
       const result = await api.providers.test(provider.id);
@@ -214,6 +218,7 @@ export function ProvidersPage(): ReactNode {
     } catch (cause) {
       toast.error('Test failed', extractErrorMessage(cause));
     } finally {
+      actionRef.current = false;
       setBusy(null);
     }
   };
@@ -236,7 +241,9 @@ export function ProvidersPage(): ReactNode {
   };
 
   const remove = async (): Promise<void> => {
+    if (actionRef.current) return;
     if (!pendingDelete) return;
+    actionRef.current = true;
     setBusy(pendingDelete.id);
     try {
       await api.providers.remove(pendingDelete.id);
@@ -247,6 +254,7 @@ export function ProvidersPage(): ReactNode {
     } catch (cause) {
       toast.error('Delete failed', extractErrorMessage(cause));
     } finally {
+      actionRef.current = false;
       setBusy(null);
     }
   };

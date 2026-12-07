@@ -1,0 +1,274 @@
+/**
+ * C4: Prometheus text-format metrics for a self-hosted operator.
+ *
+ * Everything here is derived from state the router already keeps (SQLite aggregates, the
+ * in-memory active-request counter, process uptime) — scraping adds no per-request write
+ * and no new table. Two deliberate caveats, both documented in `docs/SPEC.md`:
+ *
+ * - The aggregate series describe a trailing window (`METRICS_WINDOW_MS`), so they are
+ *   exported as gauges named after what they measure, not as monotonic counters. The two
+ *   lifetime `_total` counters come straight from `providers.success_count/failure_count`.
+ * - `Repo.statsOverview` sorts the window's latencies to compute p50/p95, so the endpoint
+ *   is meant for a scrape interval of ≥ 15 s, not for a tight poll loop.
+ */
+import type { AppContext } from '../core/context.js';
+import { getActiveRequests } from '../core/context.js';
+
+/** Prometheus text exposition format (version 0.0.4). */
+export const METRICS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
+/** Trailing window every aggregate gauge describes. */
+export const METRICS_WINDOW_MS = 3_600_000;
+/** Bucket size for the window scan; the dashboard's 1h window uses the same value. */
+export const METRICS_BUCKET_MS = 60_000;
+/** Trailing window for the exact `*_last_60s` gauges (independent of the bucket size). */
+export const METRICS_TRAILING_MS = 60_000;
+
+export interface MetricSample {
+  labels?: Record<string, string>;
+  value: number;
+}
+
+function escapeLabelValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"');
+}
+
+function escapeHelp(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/\n/g, '\\n');
+}
+
+/** Prometheus rejects `NaN`/`Infinity`; a missing measurement is reported as `0`. */
+function formatValue(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  return String(value);
+}
+
+function renderLabels(labels: Record<string, string> | undefined): string {
+  const entries = Object.entries(labels ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (entries.length === 0) return '';
+  return `{${entries.map(([name, value]) => `${name}="${escapeLabelValue(value)}"`).join(',')}}`;
+}
+
+/** One `# HELP` / `# TYPE` block plus its samples, with stable ordering. */
+function renderMetric(
+  lines: string[],
+  name: string,
+  type: 'gauge' | 'counter',
+  help: string,
+  samples: readonly MetricSample[],
+): void {
+  lines.push(`# HELP ${name} ${escapeHelp(help)}`);
+  lines.push(`# TYPE ${name} ${type}`);
+  for (const sample of samples) {
+    lines.push(`${name}${renderLabels(sample.labels)} ${formatValue(sample.value)}`);
+  }
+}
+
+/**
+ * Renders the whole exposition. Deterministic for a given state: label sets are sorted and
+ * provider series are ordered by provider id, so a scrape diff stays readable.
+ */
+export function renderPrometheusMetrics(ctx: AppContext, now: number = Date.now()): string {
+  const lines: string[] = [];
+  const overview = ctx.repo.statsOverview(METRICS_WINDOW_MS, METRICS_BUCKET_MS, getActiveRequests());
+  const trailing = ctx.repo.recentCounts(METRICS_TRAILING_MS);
+  const providers = [...ctx.repo.listProviders()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  renderMetric(lines, 'opencode_router_up', 'gauge', 'Always 1 while the router process is serving.', [
+    { value: 1 },
+  ]);
+  renderMetric(
+    lines,
+    'opencode_router_uptime_seconds',
+    'gauge',
+    'Seconds since the router process started.',
+    [{ value: Math.max(0, (now - ctx.startedAt) / 1000) }],
+  );
+  renderMetric(
+    lines,
+    'opencode_router_active_requests',
+    'gauge',
+    'Gateway requests currently in flight (matches /health and the dashboard).',
+    [{ value: getActiveRequests() }],
+  );
+  renderMetric(
+    lines,
+    'opencode_router_requests_last_60s',
+    'gauge',
+    'Request log rows written in the trailing 60 seconds.',
+    [{ value: trailing.requests }],
+  );
+  renderMetric(
+    lines,
+    'opencode_router_errors_last_60s',
+    'gauge',
+    'Failed request log rows written in the trailing 60 seconds.',
+    [{ value: trailing.errors }],
+  );
+
+  renderMetric(
+    lines,
+    'opencode_router_requests',
+    'gauge',
+    `Requests logged in the trailing ${METRICS_WINDOW_MS / 1000}s, by surface.`,
+    [...overview.bySurface]
+      .sort((a, b) => (a.surface < b.surface ? -1 : a.surface > b.surface ? 1 : 0))
+      .map((entry) => ({ labels: { surface: entry.surface }, value: entry.requests })),
+  );
+  renderMetric(
+    lines,
+    'opencode_router_request_errors',
+    'gauge',
+    `Failed requests in the trailing ${METRICS_WINDOW_MS / 1000}s, by surface.`,
+    [...overview.bySurface]
+      .sort((a, b) => (a.surface < b.surface ? -1 : a.surface > b.surface ? 1 : 0))
+      .map((entry) => ({ labels: { surface: entry.surface }, value: entry.errors })),
+  );
+  renderMetric(
+    lines,
+    'opencode_router_responses',
+    'gauge',
+    `Responses in the trailing ${METRICS_WINDOW_MS / 1000}s, by HTTP status.`,
+    [...overview.byStatus]
+      .sort((a, b) => a.status - b.status)
+      .map((entry) => ({ labels: { status: String(entry.status) }, value: entry.requests })),
+  );
+  renderMetric(
+    lines,
+    'opencode_router_tokens',
+    'gauge',
+    `Tokens in the trailing ${METRICS_WINDOW_MS / 1000}s, by kind. Cached and reasoning tokens are subsets of input/output, never added to them.`,
+    [
+      { labels: { kind: 'input' }, value: overview.totals.tokensIn },
+      { labels: { kind: 'output' }, value: overview.totals.tokensOut },
+      { labels: { kind: 'cached' }, value: overview.totals.cachedTokens },
+      { labels: { kind: 'reasoning' }, value: overview.totals.reasoningTokens },
+      { labels: { kind: 'total' }, value: overview.totals.tokensTotal },
+    ],
+  );
+  renderMetric(
+    lines,
+    'opencode_router_latency_ms',
+    'gauge',
+    `Request latency in the trailing ${METRICS_WINDOW_MS / 1000}s (quantiles plus the mean).`,
+    [
+      { labels: { quantile: '0.5' }, value: overview.totals.p50LatencyMs },
+      { labels: { quantile: '0.95' }, value: overview.totals.p95LatencyMs },
+      { labels: { quantile: 'avg' }, value: overview.totals.avgLatencyMs },
+    ],
+  );
+  renderMetric(
+    lines,
+    'opencode_router_ttfb_ms_avg',
+    'gauge',
+    `Mean time to first byte in the trailing ${METRICS_WINDOW_MS / 1000}s.`,
+    [{ value: overview.totals.avgTtfbMs }],
+  );
+  renderMetric(
+    lines,
+    'opencode_router_success_rate',
+    'gauge',
+    `Successful-request ratio in the trailing ${METRICS_WINDOW_MS / 1000}s (0..1).`,
+    [{ value: overview.totals.successRate }],
+  );
+
+  renderMetric(
+    lines,
+    'opencode_router_providers_enabled',
+    'gauge',
+    'Enabled providers.',
+    [{ value: providers.filter((provider) => provider.enabled).length }],
+  );
+  renderMetric(lines, 'opencode_router_providers_total', 'gauge', 'Configured providers.', [
+    { value: providers.length },
+  ]);
+  renderMetric(
+    lines,
+    'opencode_router_provider_health',
+    'gauge',
+    '1 for the provider\'s current status label, 0 for the others.',
+    providers.flatMap((provider) =>
+      (['ok', 'cooldown', 'error', 'unknown'] as const).map((status) => ({
+        labels: { provider: provider.id, name: provider.name, status },
+        value: provider.status === status ? 1 : 0,
+      })),
+    ),
+  );
+  renderMetric(
+    lines,
+    'opencode_router_provider_cooldown_seconds',
+    'gauge',
+    'Seconds until the provider leaves cooldown (0 when it is not cooling down).',
+    providers.map((provider) => ({
+      labels: { provider: provider.id, name: provider.name },
+      value: provider.cooldownUntil === null ? 0 : Math.max(0, (provider.cooldownUntil - now) / 1000),
+    })),
+  );
+  renderMetric(
+    lines,
+    'opencode_router_provider_success_total',
+    'counter',
+    'Successful upstream calls recorded for the provider since the database was created.',
+    providers.map((provider) => ({
+      labels: { provider: provider.id, name: provider.name },
+      value: provider.successCount,
+    })),
+  );
+  renderMetric(
+    lines,
+    'opencode_router_provider_failure_total',
+    'counter',
+    'Failed upstream calls recorded for the provider since the database was created.',
+    providers.map((provider) => ({
+      labels: { provider: provider.id, name: provider.name },
+      value: provider.failureCount,
+    })),
+  );
+  renderMetric(
+    lines,
+    'opencode_router_provider_requests',
+    'gauge',
+    `Requests served by the provider in the trailing ${METRICS_WINDOW_MS / 1000}s.`,
+    [...overview.byProvider]
+      .sort((a, b) => (a.providerId < b.providerId ? -1 : a.providerId > b.providerId ? 1 : 0))
+      .map((entry) => ({
+        labels: { provider: entry.providerId, name: entry.providerName },
+        value: entry.requests,
+      })),
+  );
+  renderMetric(
+    lines,
+    'opencode_router_provider_latency_ms_avg',
+    'gauge',
+    `Mean upstream latency per provider in the trailing ${METRICS_WINDOW_MS / 1000}s.`,
+    [...overview.byProvider]
+      .sort((a, b) => (a.providerId < b.providerId ? -1 : a.providerId > b.providerId ? 1 : 0))
+      .map((entry) => ({
+        labels: { provider: entry.providerId, name: entry.providerName },
+        value: entry.avgLatencyMs,
+      })),
+  );
+
+  renderMetric(lines, 'opencode_router_models_enabled', 'gauge', 'Enabled models in the registry.', [
+    { value: ctx.repo.countEnabledModels() },
+  ]);
+  renderMetric(lines, 'opencode_router_models_total', 'gauge', 'Models in the registry.', [
+    { value: ctx.repo.countModels() },
+  ]);
+  renderMetric(lines, 'opencode_router_keys_total', 'gauge', 'Gateway API keys (enabled, disabled and revoked).', [
+    { value: ctx.repo.countApiKeys() },
+  ]);
+  renderMetric(lines, 'opencode_router_sessions_active', 'gauge', 'Unexpired dashboard sessions.', [
+    { value: ctx.repo.countActiveSessions() },
+  ]);
+  renderMetric(
+    lines,
+    'opencode_router_storage_rows',
+    'gauge',
+    'Rows currently stored per table (subject to the configured retention windows).',
+    Object.entries(ctx.repo.tableCounts())
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([table, rows]) => ({ labels: { table }, value: rows })),
+  );
+
+  return `${lines.join('\n')}\n`;
+}

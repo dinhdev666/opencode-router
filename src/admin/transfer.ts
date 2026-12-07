@@ -22,6 +22,8 @@ import { clearHeartbeatMemo, clearStatsCache } from './stats.js';
 import {
   ADMIN_VERSION,
   HttpError,
+  MAX_PROVIDER_BASE_URL_CHARS,
+  MAX_PROVIDER_ID_CHARS,
   asBool,
   asString,
   assertApiKey,
@@ -32,7 +34,15 @@ import {
   fail,
   httpBaseUrl,
   jsonBody,
+  keyAllowedModelsImportFrom,
+  keyNameFrom,
+  keyRateLimitImportFrom,
+  modelIdFrom,
+  modelNameFrom,
   optionalStrictInt,
+  priorityFrom,
+  providerIdFrom,
+  providerNameFrom,
   strictInt,
   validateSetting,
 } from './util.js';
@@ -196,12 +206,15 @@ function parseProviders(value: unknown, ctx: AppContext): ProviderRow[] {
   return entries.map((entry, index) => {
     const field = `data.providers[${index}]`;
     if (!isRecord(entry)) fail(400, 'invalid_request', `${field} must be an object`);
-    const id = requireField(entry.id, `${field}.id`, 64);
+    // A9: id/name/priority/baseUrl run the same validators as POST/PATCH /providers,
+    // so an exported snapshot always re-imports and an import cannot install state
+    // the admin routes would refuse.
+    const id = providerIdFrom(entry.id, `${field}.id`);
     if (seen.has(id)) fail(400, 'invalid_request', `${field}.id "${id}" is duplicated`);
     seen.add(id);
     // Length/control-character gate first, then the same scheme/userinfo checks the
     // admin routes apply (`httpBaseUrl` returns the normalized, slash-stripped URL).
-    const baseUrl = httpBaseUrl(requireField(entry.baseUrl, `${field}.baseUrl`, 2_000));
+    const baseUrl = httpBaseUrl(requireField(entry.baseUrl, `${field}.baseUrl`, MAX_PROVIDER_BASE_URL_CHARS));
     // The SSRF guard still applies to a restore: a snapshot must not smuggle in a URL the
     // current deployment is configured to refuse.
     assertPublicProviderUrl(baseUrl, ctx.config.providerAllowPrivateHosts);
@@ -216,11 +229,12 @@ function parseProviders(value: unknown, ctx: AppContext): ProviderRow[] {
     const now = Date.now();
     return {
       id,
-      name: requireField(entry.name, `${field}.name`, 120),
+      name: providerNameFrom(entry.name, `${field}.name`),
       baseUrl,
       apiKey,
       enabled: optionalFlag(entry.enabled, `${field}.enabled`, true),
-      priority: requireCount(entry.priority, `${field}.priority`, 100),
+      priority:
+        entry.priority === undefined ? 100 : priorityFrom(entry.priority, `${field}.priority`),
       status: status as ProviderStatus,
       cooldownUntil: optionalTimestamp(entry.cooldownUntil, `${field}.cooldownUntil`),
       lastError: entry.lastError === undefined || entry.lastError === null
@@ -242,7 +256,8 @@ function parseModels(value: unknown): ModelRow[] {
   return entries.map((entry, index) => {
     const field = `data.models[${index}]`;
     if (!isRecord(entry)) fail(400, 'invalid_request', `${field} must be an object`);
-    const id = requireField(entry.id, `${field}.id`, 200);
+    // A9: same caps as POST/PATCH /models.
+    const id = modelIdFrom(entry.id, `${field}.id`);
     if (seen.has(id)) fail(400, 'invalid_request', `${field}.id "${id}" is duplicated`);
     seen.add(id);
     const source = entry.source === undefined ? 'manual' : requireField(entry.source, `${field}.source`, 16);
@@ -250,12 +265,13 @@ function parseModels(value: unknown): ModelRow[] {
       fail(400, 'invalid_request', `${field}.source must be sync or manual`);
     }
     const now = Date.now();
+    const rawName = entry.name === undefined || entry.name === null ? null : modelNameFrom(entry.name, `${field}.name`);
     return {
       id,
-      name: requireField(entry.name ?? id, `${field}.name`, 200),
+      name: rawName ?? id,
       providerId: entry.providerId === undefined || entry.providerId === null
         ? null
-        : requireField(entry.providerId, `${field}.providerId`, 64),
+        : requireField(entry.providerId, `${field}.providerId`, MAX_PROVIDER_ID_CHARS),
       contextLength: optionalTimestamp(entry.contextLength, `${field}.contextLength`),
       maxOutputTokens: optionalTimestamp(entry.maxOutputTokens, `${field}.maxOutputTokens`),
       capabilities: parseCapabilities(entry.capabilities, `${field}.capabilities`),
@@ -287,7 +303,8 @@ function parseApiKeys(value: unknown): ApiKeyRow[] {
     const now = Date.now();
     return {
       id,
-      name: requireField(entry.name, `${field}.name`, 120),
+      // A9: same cap as POST/PATCH /keys.
+      name: keyNameFrom(entry.name, `${field}.name`),
       keyHash,
       keyPrefix: requireField(entry.keyPrefix, `${field}.keyPrefix`, 16),
       keySuffix: requireField(entry.keySuffix, `${field}.keySuffix`, 16),
@@ -296,6 +313,11 @@ function parseApiKeys(value: unknown): ApiKeyRow[] {
       lastUsedAt: optionalTimestamp(entry.lastUsedAt, `${field}.lastUsedAt`),
       createdAt: requireTimestamp(entry.createdAt, `${field}.createdAt`, now),
       revokedAt: optionalTimestamp(entry.revokedAt, `${field}.revokedAt`),
+      // C3: the same validators as POST/PATCH /keys, so a budget or allowlist the admin
+      // routes accept always re-imports. An older snapshot without the fields falls back
+      // to "unlimited / every model" instead of being refused.
+      rateLimitRpm: keyRateLimitImportFrom(entry.rateLimitRpm, `${field}.rateLimitRpm`),
+      allowedModels: keyAllowedModelsImportFrom(entry.allowedModels, `${field}.allowedModels`),
     };
   });
 }
@@ -362,7 +384,7 @@ function pruneTransferAttempts(now: number): void {
 }
 
 /** Seconds to wait, or 0 when another attempt is allowed. */
-function transferRateLimit(sessionId: string | null, now: number): number {
+export function transferRateLimit(sessionId: string | null, now: number): number {
   if (sessionId === null) return 0;
   const record = transferAttempts.get(sessionId);
   if (!record || now - record.firstAt >= TRANSFER_WINDOW_MS) {
@@ -373,7 +395,7 @@ function transferRateLimit(sessionId: string | null, now: number): number {
   return Math.max(1, Math.ceil((record.firstAt + TRANSFER_WINDOW_MS - now) / 1000));
 }
 
-function recordTransferFailure(sessionId: string | null, now: number): void {
+export function recordTransferFailure(sessionId: string | null, now: number): void {
   if (sessionId === null) return;
   pruneTransferAttempts(now);
   const record = transferAttempts.get(sessionId);
@@ -385,22 +407,46 @@ function recordTransferFailure(sessionId: string | null, now: number): void {
 }
 
 /**
+ * A10: a successful password confirmation forgets the session's bucket, so a later
+ * run of wrong attempts starts from zero. Shared by the transfer routes and
+ * `POST /settings/password`, since both endpoints verify the same credential.
+ */
+export function clearTransferAttempts(sessionId: string | null): void {
+  if (sessionId !== null) transferAttempts.delete(sessionId);
+}
+
+/**
+ * A10: shared gate for every endpoint that verifies the dashboard password. Returns when
+ * another attempt is allowed; throws the documented `429 too_many_attempts` (+ `Retry-After`)
+ * once the session's bucket is hot. Callers record their own failure/denial audit row so
+ * each route keeps its existing error shape.
+ */
+export function assertPasswordAttemptAllowed(
+  ctx: AppContext,
+  sessionId: string | null,
+  action: string,
+  request: FastifyRequest,
+  reply: FastifyReply,
+): void {
+  const retryAfter = transferRateLimit(sessionId, Date.now());
+  if (retryAfter <= 0) return;
+  audit(ctx, `${action}.throttled`, null, `retryAfter=${retryAfter}s`, request);
+  reply.header('retry-after', String(retryAfter));
+  throw new HttpError(
+    429,
+    'too_many_attempts',
+    `Too many failed password attempts. Try again in ${retryAfter}s.`,
+  );
+}
+
+/**
  * Both directions re-ask for the dashboard password, because the snapshot it hands out —
  * or takes in — contains every credential the instance holds.
  */
 function confirmPassword(ctx: AppContext, request: FastifyRequest, reply: FastifyReply, action: string): void {
   const sessionId = request.adminSession?.id ?? null;
   const now = Date.now();
-  const retryAfter = transferRateLimit(sessionId, now);
-  if (retryAfter > 0) {
-    audit(ctx, `${action}.throttled`, null, `retryAfter=${retryAfter}s`, request);
-    reply.header('retry-after', String(retryAfter));
-    throw new HttpError(
-      429,
-      'too_many_attempts',
-      `Too many failed password attempts. Try again in ${retryAfter}s.`,
-    );
-  }
+  assertPasswordAttemptAllowed(ctx, sessionId, action, request, reply);
   const body = jsonBody(request);
   const password = asString(body.password);
   if (!password) fail(400, 'invalid_request', 'password is required');
@@ -410,7 +456,7 @@ function confirmPassword(ctx: AppContext, request: FastifyRequest, reply: Fastif
     audit(ctx, `${action}.denied`, null, 'invalid password', request);
     throw new HttpError(401, 'invalid_password', 'Invalid password');
   }
-  if (sessionId !== null) transferAttempts.delete(sessionId);
+  clearTransferAttempts(sessionId);
 }
 
 export function registerTransferRoutes(scope: FastifyInstance, ctx: AppContext): void {

@@ -12,11 +12,12 @@ import {
   capabilitiesFrom,
   fail,
   jsonBody,
+  modelIdFrom,
+  modelNameFrom,
   optionalInt,
   reasoningFrom,
   settingTimestamp,
   stringList,
-  requireString,
 } from './util.js';
 import {
   SETTING_MODELS_SYNC_PROVIDER_ID,
@@ -47,11 +48,13 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
 
   scope.post('/models', async (request) => {
     const body = jsonBody(request);
-    const id = requireString(body.id, 'id');
+    // A9: same validators as the snapshot import, so a created row always re-imports.
+    const id = modelIdFrom(body.id);
     if (ctx.repo.getModel(id)) {
       throw new HttpError(409, 'model_exists', `Model "${id}" already exists`);
     }
-    const name = asString(body.name) ?? id;
+    const rawName = asString(body.name);
+    const name = rawName === null ? id : modelNameFrom(rawName);
     const contextLength = optionalInt(body.contextLength, 'contextLength');
     const maxOutputTokens = optionalInt(body.maxOutputTokens, 'maxOutputTokens');
     const capabilities = capabilitiesFrom(body.capabilities);
@@ -81,7 +84,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     const changed: string[] = [];
 
     if (body.name !== undefined) {
-      patch.name = requireString(body.name, 'name');
+      patch.name = modelNameFrom(body.name);
       changed.push('name');
     }
     if (body.enabled !== undefined) {

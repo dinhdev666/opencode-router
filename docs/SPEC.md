@@ -1,8 +1,8 @@
 # OpenCode Router — Build Spec (frozen contract)
 
 Multi-provider LLM gateway. Node.js + Fastify + TypeScript + pnpm. Default port **20125**.
-Serves OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`), Anthropic-compatible (`/v1/messages`)
-and a premium glassmorphism dashboard with mandatory login (default password `123456`).
+Serves OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`), Anthropic-compatible
+(`/v1/messages`) and a premium glassmorphism dashboard with mandatory login (default password `123456`).
 
 ## 0. Frozen contracts
 
@@ -34,8 +34,13 @@ incActiveRequests(); decActiveRequests(); getActiveRequests();
 `listModels/getModel/upsertModel/updateModel/deleteModel/deleteAllModels/enabledModelIds/hasEnabledModel/countEnabledModels/setModelsEnabled/deleteModels/deleteModelsByProvider`,
 `listApiKeys/hasActiveApiKey/countActiveApiKeys/createApiKey/getApiKey/findApiKeyByPlaintext/updateApiKey/rotateApiKey/deleteApiKey/touchApiKey`,
 `insertLog/insertAttempt/listAttempts/getLog/listLogs/deleteLogsBefore/clearLogs/statsOverview`,
-`createSession/getSession/touchSession/deleteSession/deleteAllSessions/deleteOtherSessions/purgeExpiredSessions/listSessions`,
-`audit/listAudit/deleteAuditBefore/tableCounts/transaction`.
+`createSession/getSession/touchSession/deleteSession/deleteAllSessions/deleteOtherSessions/purgeExpiredSessions/listSessions/countActiveSessions`,
+`audit/listAudit/deleteAuditBefore/tableCounts/transaction`. `countActiveSessions()` counts every unexpired
+session row (the `listSessions` page is capped at 50), and `tableCounts()` includes `audit_logs`.
+Every api-key read maps `rateLimitRpm` and `allowedModels`; `createApiKey(name, limits?)` defaults them to
+`0`/`[]`, `updateApiKey` keeps an omitted field and clears the allowlist on `[]`, `rotateApiKey` keeps both,
+a malformed `allowed_models` JSON value reads as `[]` instead of throwing, and `restoreSnapshot` backfills a
+snapshot key that omits them.
 `upsertModel(input, known?)` accepts the already-loaded row (provider sync is not N+1);
 `countEnabledModels()` answers the dashboard's count questions with one `COUNT(*)` (the gateway hot path uses
 `hasEnabledModel()` instead of materializing ids). `getInt(key, fallback)` accepts only a strict integer
@@ -60,12 +65,19 @@ active cooldown.
 `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON` and `PRAGMA busy_timeout = 5000`, so a second connection
 (dashboard, script or a second server on one data dir) waits for the write lock instead of surfacing
 `SQLITE_BUSY` as `500 internal_error`. `openDatabase` additionally stamps `PRAGMA user_version` with
-`SCHEMA_VERSION` (currently `2`, exported from the schema module and bumped on every migration) only when it
-differs, so the boot script stays lock-free for an already-initialized file while
-`/admin/api/diagnostics` can report a data file written by a different build.
+`SCHEMA_VERSION` (currently `3`, exported from the schema module and bumped on every migration) only when
+the file's version is lower (or absent), so the boot script stays lock-free for an already-initialized file
+and an older binary never downgrades the stamp of a file written by a newer build;
+`/admin/api/diagnostics` can therefore report a data file written by a different build, including that
+newer-than-build case.
 Schema generation 2 adds two indexes for real predicates (created idempotently on an existing file):
 `idx_sessions_last_seen ON sessions (last_seen_at DESC)` (the `listSessions` ordering) and
 `idx_request_logs_ts_provider ON request_logs (ts, provider_id)` (the `statsOverview` provider grouping).
+Schema generation 3 adds `rate_limit_rpm INTEGER NOT NULL DEFAULT 0` (requests per minute for that gateway
+key; `0` means unlimited) and `allowed_models TEXT NOT NULL DEFAULT '[]'` (a JSON array of exact model ids;
+empty means every model) to `api_keys`. A fresh file gets them from `CREATE TABLE`; an existing file gets
+them through an idempotent `ALTER TABLE ... ADD COLUMN` guarded by `PRAGMA table_info(api_keys)`, which never
+re-stamps a file whose `user_version` is newer.
 
 Settings keys with defaults: `dashboard_password_hash`, `rotation_strategy` (`round-robin`),
 `max_retries` (`3`), `provider_cooldown_ms` (`60000`), `request_timeout_ms` (`600000`),
@@ -81,7 +93,11 @@ stored value is an explicit operator choice and is left untouched.
 
 `upstream_response_max_bytes` caps a buffered (non-streaming) upstream response body: `0` means unlimited
 (the default) and any other value must be `1024`…`1073741824`. A larger body aborts the request with
-`502 upstream_response_too_large`. Streaming responses are never buffered and are unaffected.
+`502 upstream_response_too_large`. The cap is enforced **while the body is read**: a declared oversized
+`content-length` is refused before the first byte, and a chunked body is cancelled as soon as the running
+byte count crosses the cap instead of being buffered whole first. Upstream **error** bodies are read through
+`min(upstream_response_max_bytes, 256 KiB)` (`256 KiB` when the cap is `0`), because only the leading
+characters are ever mapped into an error message. Streaming responses are never buffered and are unaffected.
 
 Environment variables (`src/config.ts` unless noted):
 
@@ -99,6 +115,8 @@ Environment variables (`src/config.ts` unless noted):
 | `PUBLIC_URL` | unset | Absolute public base URL; an `https://` value also forces `Secure` session cookies |
 | `TRUST_PROXY` | `false` | Trust `X-Forwarded-*` for `request.ip`, `client_ip` logging and the `Secure` cookie decision |
 | `PROVIDER_ALLOW_PRIVATE_HOSTS` | `false` | Allow provider test/**sync** to reach loopback/link-local/private hosts (SSRF guard off) |
+| `GATEWAY_CORS_ORIGINS` | unset | Comma-separated **exact** browser origins allowed to call `/v1/*` (CORS); unset/empty disables CORS. Every entry must be a bare `http(s)` origin — no `*`, path, query, fragment, trailing slash or userinfo; a malformed entry aborts the boot. See §2.8 |
+| `METRICS_TOKEN` | unset | Bearer token that unlocks `GET /metrics` (Prometheus text format); unset/empty means the endpoint answers `404` and the router exposes no metrics |
 | `NODE_ENV` | `development` | Read by `src/server.ts`: `production` disables the pretty logger and keeps JSON logs |
 
 Booting with the shipped default dashboard password (`123456`) logs a one-line warning; it never blocks
@@ -132,9 +150,11 @@ Any other `Authorization` scheme (for example `Basic …`) counts as no credenti
 
 Authentication runs in a gateway `onRequest` hook **before** the body is parsed: unauthenticated requests
 are rejected without reading or buffering the body and still produce exactly one `request_logs` row plus a
-paired `request:start`/`request:end` event pair. The one exception is the authentication-failure throttle
-(§ "Auth failure throttle" below): a flood from one IP is answered `429 too_many_requests` **without** a log
-row and without events, so a rejected request cannot be used as a cheap database-write/SSE amplifier.
+paired `request:start`/`request:end` event pair. There are exactly two documented exceptions:
+the authentication-failure throttle (§ "Auth failure throttle" below), where a flood from one IP is answered
+`429 too_many_requests` **without** a log row and without events so a rejected request cannot be used as a
+cheap database-write/SSE amplifier, and the CORS preflight (§2.8), which is answered `204` before
+authentication **without** a log row, request events or an active-request increment.
 `request.ip` is the socket address unless `TRUST_PROXY` is configured, so the admin login brute-force guard
 and `client_ip` logs cannot be spoofed with `X-Forwarded-For` by default.
 
@@ -152,7 +172,23 @@ at the first matching row.
 gateway answers `429` code `too_many_requests` with a whole-second `Retry-After` header, and that rejection
 deliberately writes **no** `request_logs` row and emits **no** request events — the single documented
 exception to the one-row/one-event-pair rule. A successful authenticated request is unaffected, and the
-bucket resets when the process restarts (like the admin login guard).
+bucket resets when the process restarts (like the admin login guard). The bucket map is bounded: at most
+`MAX_TRACKED_IPS` (4096) IPs are tracked, fully refilled buckets are evicted by a bounded amortized sweep and
+an oldest-first hard cap applies when the sweep cannot free enough, so a flood of distinct addresses (or
+spoofed `X-Forwarded-For` values behind `TRUST_PROXY`) cannot grow the map without bound or make every
+rejection scan it.
+
+**Per-key request budget and model allowlist (schema generation 3).** `api_keys.rate_limit_rpm` (`0` =
+unlimited) is enforced with an in-memory token bucket per key id in `src/gateway/key-limits.ts`, checked in the
+pre-body authentication hook: over budget the gateway answers `429` code `rate_limit_exceeded` with a
+whole-second `Retry-After` header, and — unlike the auth-failure throttle — that refusal is a real client
+request, so it keeps exactly one `request_logs` row and its paired `request:start`/`request:end` events (no
+body is read and no provider attempt is made). The bucket is bounded (`MAX_TRACKED_KEY_BUCKETS`), refills
+continuously at `rpm/60` per second, treats `0` as unlimited and resets when the operator changes the limit.
+`api_keys.allowed_models` (exact model ids; empty = every model) is enforced after the model registry check:
+an off-list model is refused with `403` code `model_not_allowed` (`permission_error`, OpenAI-shaped envelope)
+before any provider is selected, so it burns no attempt and no cooldown and still writes one log row. A model
+that is not in the registry stays a `404 model_not_found` — the registry check wins.
 
 Unknown `/v1/*` paths (and bare `/v1`) are **not** handled by the root not-found handler: an authenticated
 catch-all inside the gateway scope requires a key, writes exactly one `request_logs` row/event pair and
@@ -170,11 +206,12 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
 | `POST /v1/responses/input_tokens` | pass-through token counter for the Responses surface |
 | `POST /v1/messages` | Anthropic Messages, stream + non-stream |
 | `POST /v1/messages/count_tokens` | pass-through |
+| `POST /v1/embeddings` | OpenAI Embeddings, buffered pass-through (see §2.1a) |
 | `GET /v1/models` | OpenAI list built from enabled DB models (see §2.4); the Anthropic list shape when the request carries `anthropic-version` |
 | `GET /v1/models/:id` | single model or `404 model_not_found` (Anthropic model object with `anthropic-version`) |
 | `ALL /v1`, `ALL /v1/*` | authenticated catch-all for unknown endpoints (see § Auth) |
 
-### 2.1 Request pipeline (all three surfaces)
+### 2.1 Request pipeline (all four surfaces)
 1. `onRequest` hook: authenticate the key (§ Auth) and emit `request:start`; a rejection here writes one
    `request_logs` row and never reads the body.
 2. Parse JSON body (invalid JSON → `400 invalid_request_error`).
@@ -187,7 +224,8 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    bytes so they can be forwarded unchanged. The normalized/trimmed `model` id is written back into the
    forwarded body.
 6. Select provider order (§2.2) and attempt the upstream call as a **pass-through to the same surface**:
-   `POST {provider.baseUrl}/chat/completions` / `/responses` / `/messages` / `/messages/count_tokens`
+   `POST {provider.baseUrl}/chat/completions` / `/responses` / `/messages` / `/messages/count_tokens` /
+   `/embeddings`
    with the provider's API key in both `Authorization: Bearer` and `x-api-key`. The client's raw query
    string is forwarded unchanged (`POST /v1/messages?beta=true` reaches the upstream with `?beta=true`),
    and a provider `baseUrl` that already carries a query string keeps it. The body is forwarded
@@ -199,10 +237,11 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    router. `anthropic-version: 2023-06-01` is only defaulted for the `messages`/`count_tokens` surfaces;
    a streaming request with no/wildcard `accept` is forwarded as `text/event-stream`.
    The upstream answer must match the negotiated shape: a streaming request whose `2xx` upstream body is not
-   `text/event-stream` is a **retryable** `502 upstream_not_streaming` (the JSON body is discarded before any
-   header is written), and a buffered request whose upstream answered `text/event-stream` is a **retryable**
-   `502 upstream_unexpected_stream`. Both fail over to the next provider instead of handing the client a body
-   its SDK cannot parse.
+   `text/event-stream` — or that carries no body at all (for example `204`, even when the content type says
+   `text/event-stream`) — is a **retryable** `502 upstream_not_streaming` (the JSON body is discarded before
+   any header is written), and a buffered request whose upstream answered `text/event-stream` is a
+   **retryable** `502 upstream_unexpected_stream`. Both fail over to the next provider instead of handing
+   the client a body its SDK cannot parse.
    For the token-counting pass-throughs (`POST /v1/messages/count_tokens`,
    `POST /v1/responses/input_tokens`) a client-supplied `stream` field is removed from the forwarded body
    (the body is marked normalized, so raw bytes are not used) and the counted tokens are never recorded as
@@ -219,7 +258,9 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    exhausted, and the log row/attempts are attributed to the provider that timed out. Any terminal
    failure reached after at least one real upstream call is attributed to the last attempted provider
    (`provider_id`/`provider_name` in the log row plus the `x-opencode-router-*` headers below); only
-   pre-attempt rejections carry the request id alone.
+   pre-attempt rejections carry the request id alone. A client that disconnects while the upstream body is
+   being read is **not** an upstream failure: it is logged `499 client_aborted` with no `request_attempts`
+   provider failure, no cooldown and no failover, on both the buffered and the streaming path.
    **Upstream parameter compatibility retry.** A provider that does not implement a cache-routing hint
    rejects the whole request with `400` code `unsupported_parameter`. When that 400 names a *droppable*
    hint the gateway knows cannot change the model output — currently `prompt_cache_key` — and the client
@@ -234,16 +275,21 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
 9. Log the request (§2.6) exactly once per client request — `GET /v1/models*` included — and log every
    attempt via `insertAttempt` (timed-out attempts included). Provider success is only recorded after the
    upstream body was fully read (buffered surfaces) or the first complete frame was forwarded (streaming), so
-   a provider that answers headers and then truncates the body is never marked healthy.
+   a provider that answers headers and then truncates the body is never marked healthy — and a bodyless
+   streaming `2xx` (`204`) forwards no frame and is therefore a retryable failure, never a success.
 10. A `2xx` upstream whose body cannot be read (truncated/RST), or whose body violates the negotiated shape
     (step 6), is a **retryable** attempt: it gets its `request_attempts` row, cools the provider down like any
-    other retryable failure, and the next candidate is tried. Its specific code is only surfaced when no
+    other retryable failure, and the next candidate is tried — unless the failure is the **client
+    disconnecting**, which is `499 client_aborted` with no attempt row, no provider failure/cooldown and no
+    failover. Its specific code is only surfaced when no
     candidate could serve the request — `502 upstream_body_failed` (the upstream status is kept when it is
     already ≥ 400; a timeout stays `504 upstream_timeout`), `upstream_not_streaming` or
     `upstream_unexpected_stream` (single-provider failures therefore still answer the documented 502 instead of
     a generic `all_providers_failed`).
     A streaming body that exceeds the unterminated-frame cap aborts with `502 upstream_frame_too_large`;
-    a buffered body that exceeds `upstream_response_max_bytes` aborts with `502 upstream_response_too_large`.
+    a buffered body is aborted with `502 upstream_response_too_large` as soon as it crosses
+    `upstream_response_max_bytes` while being read (a declared oversized `content-length` is refused before the
+    first byte).
     A failure that happens before any upstream header/body byte is written to the client (including a failed
     `reply.raw.writeHead`) is answered `502 response_write_failed`, never with the upstream `2xx` status.
 11. A request that exceeds `BODY_LIMIT` is rejected with `413`, code `payload_too_large` (the Fastify
@@ -271,6 +317,21 @@ Upstream response headers relayed to the client: `retry-after`, `request-id`, `x
 and `x-stainless-*`; router headers, `content-type` and `content-length` win, and `content-encoding` is
 never forwarded. `429 all_providers_rate_limited` carries `Retry-After` (whole seconds, min 1) plus
 `x-opencode-router-cooldown-until` (epoch ms).
+
+#### 2.1a Embeddings (`POST /v1/embeddings`)
+`'embeddings'` is a first-class `Surface` value (it joins `chat`/`responses`/`messages` in `src/types.ts`):
+authentication, rotation, retry/failover, timeout handling, pass-through fidelity, `x_opencode` stripping,
+the single `request_logs` row and the OpenAI-shaped error envelope all work exactly as for the other
+surfaces, and the row is written with `surface = 'embeddings'`. The upstream call is
+`POST {provider.baseUrl}/embeddings`; the body — including a stray `stream` field the client sent — is
+forwarded byte-for-byte (no reasoning normalization applies, because embeddings has no reasoning concept).
+
+The surface is **buffered-only**: the gateway never negotiates SSE for it. An upstream `2xx` whose body is
+`text/event-stream` (or that carries no readable JSON body) is the documented **retryable**
+`502 upstream_unexpected_stream`, so the request fails over to the next provider instead of handing the SDK a
+stream it cannot parse. Usage is read from `usage.prompt_tokens` → `input_tokens` and `usage.total_tokens` →
+`total_tokens`; there are no completion tokens, so `output_tokens` stays `0` (as do the reasoning/cached
+columns unless the provider reports them).
 
 ### 2.2 Rotation (round-robin + failover)
 - `rotation_strategy` selects the order: `round-robin` (default, in-memory cursor advanced per request),
@@ -377,9 +438,11 @@ While forwarding, feed bytes through `SseParser` to extract usage:
   (`input_tokens`/`input_tokens_details.cached_tokens`, `output_tokens`/`output_tokens_details.reasoning_tokens`,
   `total_tokens`); an event without usage (or with `usage: null`) never clears a value already extracted
 - messages: `message_delta` → `usage` (`input_tokens`/`output_tokens`, `cache_read_input_tokens`)
-Record `ttfb_ms` (time to first byte) on the log row. Handle client aborts without crashing
-(destroy the upstream body, log with `ok=false`, code `client_aborted`, status `499`). An idle gap or the
-total deadline aborts the upstream: `504` + code `upstream_timeout` while the response is still unsent, or
+Record `ttfb_ms` (time to first byte) on the log row. Handle client aborts without crashing (destroy the
+upstream body, log with `ok=false`, code `client_aborted`, status `499`). The same classification applies when
+the client disconnects while a buffered upstream body is being read: no provider failure is recorded, no
+cooldown is applied and no failover happens. An idle gap or the total deadline aborts the upstream: `504` +
+code `upstream_timeout` while the response is still unsent, or
 a `504` status on the already-flushed stream. Retryable failures honour an upstream `retry-after` header
 (delta seconds or HTTP-date): the cooldown becomes `max(provider_cooldown_ms, retryAfter)` with
 `retryAfter` clamped to one hour (`MAX_RETRY_AFTER_MS`). With a non-zero `upstream_response_max_bytes`, a
@@ -390,14 +453,18 @@ streaming is never buffered.
 One `request_logs` row per client request — `GET /v1/models` and `GET /v1/models/:id` included, logged with
 the OpenAI (`chat`) surface — with:
 `id` (uuid), `ts`, `key_id`, `key_name`,
-`provider_id`/`provider_name` (winning provider), `model`, `surface`, `stream`, `status`, `ok`,
+`provider_id`/`provider_name` (winning provider), `model`, `surface` (`chat`/`responses`/`messages`/
+`embeddings`), `stream`, `status`, `ok`,
 `error_code`, `error_message`, `latency_ms`, `ttfb_ms`, token fields, `attempts`, `client_ip`, `user_agent`.
 Emit `ctx.events.emitRequestStart(...)` right after auth and `ctx.events.emitRequestEnd({log})` at the end.
 Event emission is guarded: a throwing dashboard/SSE listener is logged as a warning and can never fail the
 request. Upstream error messages redact URL userinfo and query strings, are stripped of control characters,
 clamped to 500 characters and additionally scrubbed of the provider credential and any `Bearer …`/`sk-…`/
 `x-api-key`-shaped token, so provider credentials never reach `request_logs.error_message`,
-`providers.last_error` or a client-visible error body. An upstream error `type` that is not a known
+`providers.last_error` or a client-visible error body. The clamp/scrub runs at the single logging choke point
+(`recordRequestLog`), so a gateway-generated message (connection error, body/stream failure, write failure)
+cannot bypass it; the `unknown_endpoint` message is built from the parsed pathname only — never the raw
+`request.url` query string — and clamped. An upstream error `type` that is not a known
 gateway error type is recorded as `api_error`.
 
 Minimal logging is the default: request/response bodies are not stored at all (the old `log_store_bodies`
@@ -421,10 +488,48 @@ still holding the legacy `30` default is migrated once at boot, see §2 "Legacy 
 | `cached_tokens` | `prompt_tokens_details.cached_tokens` / `input_tokens_details.cached_tokens` (cache **reads** only) | `cache_read_input_tokens + cache_creation_input_tokens`: the row has one cache column, so hits and writes are summed and the operator should read it as "cache activity" |
 | `total_tokens` | upstream `total_tokens` when present, else `input_tokens + output_tokens` | derived `input_tokens + output_tokens` (Anthropic sends no total), so cache tokens are **not** included and `messages` totals are conservative |
 
+Embeddings rows follow the OpenAI column: `usage.prompt_tokens` → `input_tokens`, `usage.total_tokens` →
+`total_tokens`, and `output_tokens`/`reasoning_tokens` stay `0` because an embedding has no completion.
+
 Cached/reasoning tokens are never added to `input_tokens`/`total_tokens`, so the dashboard's token KPIs cannot
 double count a cache hit; the Logs page shows the cached number as its own field. A token-counting route
 (`/v1/messages/count_tokens`, `/v1/responses/input_tokens`) never writes generation usage: its log row keeps
 all token columns at `0` and still counts as exactly one request.
+
+### 2.8 Gateway CORS (`GATEWAY_CORS_ORIGINS`, opt-in)
+
+`GATEWAY_CORS_ORIGINS` is a comma-separated allowlist of **exact** browser origins
+(`src/config.ts` → `parseCorsOrigins`). Unset, empty or comma-only means CORS is disabled and the gateway
+behaves exactly as it did before the feature: no `access-control-*` header is ever emitted and an `OPTIONS`
+keeps its normal `401`/`405` answer. Every entry must be a bare `http(s)` origin as a browser serializes it
+(`https://app.example.com`, `http://localhost:5173`), i.e. no `*`, path, query, fragment, trailing slash,
+userinfo, uppercase scheme/host or whitespace. A malformed entry aborts the boot with a message naming its
+position (the value itself is never echoed), and the allowlist is capped at 32 entries. `*` is never
+accepted: `access-control-allow-origin` only ever echoes a configured origin, and
+`access-control-allow-credentials` is never sent.
+
+Only the gateway (`/v1/*`) is wrapped. Dashboard sessions, cookie rules and the CSRF guard on
+`/admin/api/*` mutations are untouched: those paths never emit a CORS header.
+
+**Preflight (documented one-row exception).** An `OPTIONS` request on any `/v1/*` path whose `Origin` is
+allowlisted is answered `204` with `access-control-allow-origin` (the echoed origin), `vary: Origin`,
+`access-control-allow-methods: GET, HEAD, POST, OPTIONS`,
+`access-control-allow-headers` (the sanitized `access-control-request-headers` reflection — header-token
+names only, deduped and capped; the fallback list is `authorization, content-type, x-api-key`) and
+`access-control-max-age: 600`. It is answered **before** authentication, because a browser sends no API key
+on a preflight, and it deliberately writes **no** `request_logs` row, emits **no** `request:start`/`request:end`
+event and does **not** increment the active-request counter. That is the second documented exception to the
+one-row/one-event-pair rule (§ Auth). An `OPTIONS` from an origin that is not allowlisted is not treated as a
+preflight and follows the normal pipeline (so it still needs a key and still logs one row).
+
+**Actual responses.** Every `/v1/*` response for an allowlisted `Origin` — success, error envelope, auth
+rejection and proxied reply — carries `access-control-allow-origin: <origin>`, `vary: Origin` (merged with
+any existing `Vary` value) and
+`access-control-expose-headers: x-opencode-router-request-id, x-opencode-router-provider,
+x-opencode-router-name, x-opencode-router-attempts, x-opencode-router-cooldown-until, retry-after`, so a
+browser SDK can read the attribution/backoff headers. This includes hijacked buffered/streamed proxied
+replies, whose router-owned `writeHead` bypasses the `onSend` hook and therefore writes the same three
+headers itself. Disabled CORS or a disallowed/absent origin adds nothing.
 
 ## 3. Admin API (`src/admin/**`, prefix `/admin/api`)
 
@@ -470,7 +575,9 @@ all token columns at `0` and still counts as exactly one request.
   `health.activeRequests` always agree within one response.
 - `GET /admin/api/events` (SSE) → emits `request:start`, `request:end`, `provider:update`, plus a
   `stats` heartbeat every 5s with `{activeRequests, requestsLast60s, errorsLast60s}`. Writes apply
-  per-client backpressure (bounded queue + `drain` resume; the stream is ended after repeated stalls).
+  per-client backpressure (bounded queue + `drain` resume; the stream is ended after repeated stalls). A
+  flush whose `raw.write()` fails keeps draining and re-arms the `drain` listener, so later frames queue
+  behind the unflushed ones instead of overtaking them (event order is never inverted).
   The session row is re-validated on every heartbeat and the stream is closed when the session disappears or
   expires; at most 32 concurrent streams are allowed, above that the endpoint answers `503 too_many_streams`.
   A heartbeat that throws (e.g. a database error inside the count query) is logged, never rethrown, and closes
@@ -487,7 +594,9 @@ all token columns at `0` and still counts as exactly one request.
   storage:{dbPath,walSizeBytes,dbSizeBytes,busyTimeoutMs,logRows,attemptRows,sessionRows,oldestLogTs},
   checks:[{id,status:'ok'|'warn'|'fail',detail}]}`. Check ids: `password.default` (warn while the shipped
   default password is in use), `providers.enabled`, `keys.active`, `models.enabled`, `version.schema`
-  (`PRAGMA user_version` vs `SCHEMA_VERSION` **and** the presence of every expected table), `clock.skew` (newest log/audit timestamp more than 60 s in
+  (`PRAGMA user_version` vs `SCHEMA_VERSION` **and** the presence of every expected table; a `user_version`
+  **newer** than this build is reported as the mismatch, because the data file was written by a newer
+  release), `clock.skew` (newest log/audit timestamp more than 60 s in
   the future) and `providers.cooldown`. `scheduler.nextSyncInMs` is `null` when the scheduler is stopped or
   `auto_sync_models=false`. Session-protected like every other `/admin/api/*` route. Every read it performs is
   guarded, so a database missing a table still yields a report (with `version.schema` = `warn`) instead of a
@@ -496,7 +605,7 @@ all token columns at `0` and still counts as exactly one request.
 **Providers**
 - `GET /admin/api/providers` → `{providers:[{id,name,baseUrl,apiKeyMasked,hasApiKey,enabled,priority,status,cooldownUntil,lastError,lastCheckedAt,lastLatencyMs,successCount,failureCount,createdAt,updatedAt}]}` (never return the raw key).
   `apiKeyMasked` reveals at most 4 characters and is `****` for keys shorter than 12 characters.
-- `POST /admin/api/providers {id?, name, baseUrl, apiKey, enabled?, priority?}` → `{provider}` (validate: name and baseUrl required, baseUrl must start with http:// or https://, apiKey required; `id`/`name`/`baseUrl` reject control characters, `baseUrl` rejects userinfo).
+- `POST /admin/api/providers {id?, name, baseUrl, apiKey, enabled?, priority?}` → `{provider}` (validate: name and baseUrl required, baseUrl must start with http:// or https://, apiKey required; `id`/`name`/`baseUrl` reject control characters, `baseUrl` rejects userinfo; shared caps: `id` ≤ 64 chars, `name` ≤ 120 chars, `baseUrl` ≤ 2000 chars and `priority` an integer `0`…`10000`).
   `apiKey` must additionally be a non-empty printable ASCII string (`0x20`–`0x7E`) of at most 4096 characters (control
   characters, NUL/CR/LF and other byte ranges that would make an HTTP header value invalid are rejected with
   `400 invalid_request`, without echoing the submitted value).
@@ -521,7 +630,7 @@ all token columns at `0` and still counts as exactly one request.
 
 **Models**
 - `GET /admin/api/models` → `{models:[ModelRow...], syncedAt, syncProviderId, providers:[{id,name}]}`.
-- `POST /admin/api/models {id, name?, contextLength?, maxOutputTokens?, capabilities?, reasoning?, enabled?}` → `{model}` (source `manual`; `409` when the id exists).
+- `POST /admin/api/models {id, name?, contextLength?, maxOutputTokens?, capabilities?, reasoning?, enabled?}` → `{model}` (source `manual`; `409` when the id exists; `id` and `name` are capped at 200 characters on both the create route and the snapshot import).
 - `PATCH /admin/api/models/:id {...}` → `{model}`.
 - `DELETE /admin/api/models/:id` → `{ok:true}`.
 - `POST /admin/api/models/bulk {action:'enable'|'disable'|'delete', ids:[...]}` → `{updated}`; `ids` is capped
@@ -549,9 +658,14 @@ all token columns at `0` and still counts as exactly one request.
   `models_sync_provider_id` in settings for the single-provider case.
 
 **API keys**
-- `GET /admin/api/keys` → `{keys:[{id,name,prefix,suffix,enabled,requestCount,lastUsedAt,createdAt,revokedAt}]}`.
-- `POST /admin/api/keys {name}` → `{key, plaintext}` — plaintext returned **once**.
-- `PATCH /admin/api/keys/:id {name?, enabled?}` → `{key}`.
+- `GET /admin/api/keys` → `{keys:[{id,name,prefix,suffix,enabled,requestCount,lastUsedAt,createdAt,revokedAt,rateLimitRpm,allowedModels}]}`.
+- `POST /admin/api/keys {name, rateLimitRpm?, allowedModels?}` → `{key, plaintext}` — plaintext returned
+  **once** (`name` ≤ 120 characters). `rateLimitRpm` is an integer `0`…`100000` (`0` = unlimited) and
+  `allowedModels` is an array of at most 200 non-empty exact model ids of at most 200 characters each with no
+  control characters and with duplicates collapsed; an empty array means every model. Invalid values are
+  `400 invalid_request` and are never echoed back. Defaults: `rateLimitRpm: 0`, `allowedModels: []`.
+- `PATCH /admin/api/keys/:id {name?, enabled?, rateLimitRpm?, allowedModels?}` → `{key}`. An omitted field
+  keeps its stored value; `allowedModels: []` clears the allowlist (back to every model).
 - `POST /admin/api/keys/:id/revoke` → `{key}` (sets `revokedAt`, disables).
 - `POST /admin/api/keys/:id/rotate` → `{key, plaintext}` — replaces the stored hash with a new plaintext
   (returned exactly once) while keeping the id, name and request counters; `404 key_not_found` for unknown ids.
@@ -559,7 +673,8 @@ all token columns at `0` and still counts as exactly one request.
 
 **Logs**
 - `GET /admin/api/logs?limit&offset&surface&model&providerId&keyId&ok&stream&search&since&until` →
-  `{logs:[...], total, limit, offset}`. `model` is a case-insensitive **contains** match (the dashboard labels
+  `{logs:[...], total, limit, offset}`. `surface` accepts exactly the gateway surface values
+  (`chat`, `responses`, `messages`, `embeddings`); anything else is `400 invalid_request`. `model` is a case-insensitive **contains** match (the dashboard labels
   it "Model contains"); `%` and `_` in the value are matched literally. `search` is a substring scan over
   `model`/`key_name`/`provider_name`/`error_message`; a term longer than 200 characters is rejected with
   `400 invalid_request` at the route (the repository layer additionally truncates as defence in depth).
@@ -574,6 +689,10 @@ all token columns at `0` and still counts as exactly one request.
 **Settings**
 - `GET /admin/api/settings` → `{settings, passwordSet, sessions:[{id,createdAt,expiresAt,lastSeenAt,clientIp,userAgent,current}], dbPath, dataDir, version, uptimeMs, counts}`
   (`sessions` lists at most the 50 newest sessions; `passwordSet` reports whether a dashboard password hash exists).
+  `counts` is the documented dashboard contract — exactly `{providers, models, modelsEnabled, keys, logs,
+  sessions, audit}`: every provider/model row, the enabled-model count, every gateway key row, every
+  `request_logs` row, the number of **unexpired** session rows (`countActiveSessions()`, not the 50-row page)
+  and every audit row. Raw table names are never published.
 - `PATCH /admin/api/settings {..known keys..}` → `{settings, changed, ignored}`. Every entry is validated
   first and valid ones are applied in one transaction, so one bad value changes nothing. Unknown keys —
   inherited object properties such as `constructor` included — are reported as `ignored`;
@@ -582,7 +701,10 @@ all token columns at `0` and still counts as exactly one request.
   `upstream_response_max_bytes` exactly `0` or 1024..1073741824; `upstream_user_agent` rejects
   control characters.
 - `POST /admin/api/settings/password {currentPassword, newPassword}` → `{ok:true}` (`400` wrong current,
-  `400` when shorter than 4 chars); invalidates all other sessions.
+  `400` when shorter than 4 chars); invalidates all other sessions. Wrong `currentPassword` values share the
+  per-session transfer limiter: the 11th failure within 5 minutes answers `429 too_many_attempts` with
+  `Retry-After`, failures are audited as `settings.password.denied` (the throttled rejection as
+  `settings.password.throttled`) and a success clears that session's bucket.
 - `DELETE /admin/api/settings/sessions` → `{ok:true, revoked}` (revokes **every** other session, not just the
   50 newest; keeps the current session).
 - `DELETE /admin/api/settings/sessions/:id` → `{ok:true, revoked:1}` for one session by id;
@@ -600,26 +722,36 @@ all token columns at `0` and still counts as exactly one request.
   `cache-control: no-store`). The snapshot is
   `{kind:'opencode-router.settings', version:1, exportedAt, app:{name,version}, settings, providers, models, apiKeys}`:
   all settings **including `dashboard_password_hash`**, every provider (with its plaintext `apiKey`), every
-  model and every gateway key row (with `keyHash`, since the plaintext exists only at creation). Request
+  model and every gateway key row (with `keyHash`, since the plaintext exists only at creation, plus
+  `rateLimitRpm` and `allowedModels`). Request
   logs, audit rows and sessions are never exported. Requires a valid dashboard session and the password
   again (`401 invalid_password` otherwise); after 10 wrong passwords in 5 minutes one session gets
   `429 too_many_attempts` (with `Retry-After`) on both transfer routes, so the endpoints cannot be used as a
-  password oracle; the action is audited as `settings.export`.
+  password oracle; the bucket is the same per-session limiter `POST /admin/api/settings/password` uses and a
+  success clears it; the action is audited as `settings.export`.
 - `POST /admin/api/settings/import {password, data}` where `data` is such a snapshot → `{ok:true,
   imported:{settings,providers,models,apiKeys}, sessionsRevoked}`. The whole configuration is replaced in
   one transaction (`Repo.restoreSnapshot`); logs, audit rows and the signing secret are untouched. Unknown
   or malformed fields are rejected with `400 invalid_request` (never partially applied), the snapshot
   `kind`/`version` must match, provider URLs still pass the SSRF guard, duplicates and oversized collections
   (500 providers / 20 000 models / 1 000 keys) are refused, the body is capped at 16 MiB, and an empty
-  `dashboard_password_hash` keeps the current password instead of resetting it. Every imported setting runs
+  `dashboard_password_hash` keeps the current password instead of resetting it — an invariant enforced inside
+  `Repo.restoreSnapshot` itself (not only by the snapshot parser), so no future caller can silently
+  reintroduce the shipped default password. Every imported setting runs
   through the **same validator as `PATCH /admin/api/settings`** (`validateSetting`): a range or boolean that
   the PATCH route rejects (`log_retention_days:'0'`, `request_timeout_ms:'999999999'`,
   `upstream_response_max_bytes:'1023'`, `auto_sync_models:'lol'`, control characters in `upstream_user_agent`)
   is a `400` and nothing is applied; booleans are normalized, and only `dashboard_password_hash` plus the two
-  internal bookkeeping keys stay on the raw path. Imported providers obey the `/providers` rules too
-  (`apiKey` printable ASCII ≤ 4096 chars, `baseUrl` http(s) without userinfo), and imported numeric fields
+  internal bookkeeping keys stay on the raw path. Imported providers, models and keys go through the **same
+  field validators as their create/PATCH routes** (`src/admin/util.ts`): `apiKey` printable ASCII ≤ 4096 chars,
+  `baseUrl` http(s) without userinfo and ≤ 2000 chars, provider `id` ≤ 64 / `name` ≤ 120,
+  `priority` an integer `0`…`10000`, model `id`/`name` ≤ 200, key `name` ≤ 120 and the key request
+  budget/allowlist (`rateLimitRpm` `0`…`100000`, `allowedModels` ≤ 200 exact ids — so an exported snapshot always
+  re-imports and nothing is more permissive), and imported numeric fields
   must be non-negative integers — a fractional or present-but-unparsable value is a `400` (absent/`null` is
-  still allowed). The admin-internal bookkeeping keys an export writes (`models_synced_at`,
+  still allowed). An exported snapshot therefore always re-imports, and no import path is more permissive than
+  the route it mirrors; a snapshot written before generation 3 may omit the two key-limit fields, which then
+  restore as `0` (unlimited) and `[]` (every model). The admin-internal bookkeeping keys an export writes (`models_synced_at`,
   `models_sync_provider_id`) are accepted so a snapshot always re-imports. A successful import also invalidates the stats TTL cache and the SSE heartbeat memo, resets
   the round-robin rotation cursor and drops the transfer rate-limit buckets, so no derived process state keeps
   pointing at the replaced configuration. Every other dashboard
@@ -635,6 +767,27 @@ all token columns at `0` and still counts as exactly one request.
   database hiccup can neither suppress the next 30 s of touches nor turn an authenticated request into a `500`.
 - Expired transfer rate-limit buckets (settings export/import password attempts) are pruned when a failure is
   recorded, so entries for sessions deleted by logout/rotate/import do not accumulate.
+
+### Metrics (`GET /metrics`, root route)
+Opt-in Prometheus scrape endpoint, unlocked by `METRICS_TOKEN` (`src/admin/metrics.ts`). Without a token
+the route answers `404 not_found` (it does not advertise itself); with one configured, a request must carry
+`Authorization: Bearer <token>` or `X-Metrics-Token: <token>` (constant-time comparison) or it gets
+`401 unauthorized` with `WWW-Authenticate`. A successful scrape returns `text/plain; version=0.0.4` with
+`cache-control: no-store` and no `request_logs` row (it is not a gateway request).
+
+Families: `opencode_router_up`, `opencode_router_uptime_seconds`, `opencode_router_active_requests`,
+`opencode_router_requests_last_60s`, `opencode_router_errors_last_60s`,
+`opencode_router_requests{surface}` / `_request_errors{surface}` / `_responses{status}` /
+`_tokens{kind}` / `_latency_ms{quantile}` / `_ttfb_ms_avg` / `_success_rate` (trailing
+`METRICS_WINDOW_MS` = 1 hour, gauges, never derived counters), `opencode_router_providers_enabled`,
+`opencode_router_providers_total`, `opencode_router_provider_health{provider,name,status}`,
+`opencode_router_provider_cooldown_seconds{provider,name}`,
+`opencode_router_provider_success_total{provider,name}` / `_failure_total` (lifetime counters from the
+provider row), `opencode_router_provider_requests{provider,name}` / `_latency_ms_avg`,
+`opencode_router_models_enabled`, `opencode_router_models_total`, `opencode_router_keys_total`,
+`opencode_router_sessions_active` and `opencode_router_storage_rows{table}`. Label values are escaped and
+non-finite numbers are reported as `0`, so the payload always parses. `statsOverview` sorts the window's
+latencies, so the scrape interval should be ≥ 15 s.
 
 ### Scheduler (`src/admin/scheduler.ts`)
 `startScheduler(ctx)` returns a stop function. It:
@@ -733,13 +886,15 @@ server-side session gate first.
   Overview instead of a blank page.
 - Every overlay (`Modal`, `Drawer`) traps focus, holds one ref-counted body-scroll lock and must never set
   `inert` on a live region (the toast stack stays announceable and dismissable while a dialog is open).
-- A modal is dismissed by a target-guarded click on the covering layer, Escape (unless `busy`) or the close
-  button; a modal showing a one-time secret (a freshly created/rotated gateway key) is opened `busy`, so the
-  only way out is the explicit "I copied it" action.
+- A modal **or drawer** is dismissed by a target-guarded click on the covering layer, Escape (unless `busy`) or
+  the close button; a modal showing a one-time secret (a freshly created/rotated gateway key) is opened `busy`,
+  so the only way out is the explicit "I copied it" action — and that action only reports success when the
+  clipboard write actually succeeded (a failed copy shows an error and keeps the dialog open).
 - Data tables are keyboard-operable: a Logs row is clickable for pointer users and the row's details button is
   the single keyboard/AT entry point (no `role="button"`/`tabIndex` on the `<tr>`, so a row never nests
-  interactive controls), charts and KPI dots
-  expose non-hover semantics, the shell offers a "Skip to content" link, and the Logs search field carries
+  interactive controls), charts expose their values without hover (bar/slice points are focusable and carry a
+  label+value, the area chart's accessible name carries totals, peak and the newest bucket, and hover tooltips
+  remain), the shell offers a "Skip to content" link, and the Logs search field carries
   `maxLength=200`, mirroring the server limit.
 - A route-level `ErrorBoundary` wraps the shell outlet (keyed by location, so navigating clears the error) and
   the app-level boundary stays as the last resort: a page crash no longer blanks the sidebar/topbar.
@@ -749,7 +904,14 @@ server-side session gate first.
 - Settings blocks saving only on invalid **dirty** keys (an out-of-range stored value is reported as
   informational and gets a per-field "reset to default" action), and the backup/restore card shows the
   snapshot's exported-at timestamp and provider/model/key counts next to the current counts and requires a
-  typed confirmation before replacing the live configuration.
+  typed confirmation before replacing the live configuration. Dirty keys are always computed against the
+  **loaded** `GET /admin/api/settings` payload: no draft can exist before it resolves (Save is disabled and
+  labelled "Loading settings", edits are inert), so the client-side defaults can never be PATCHed over the live
+  configuration. The Security card reports the shipped-default-password warning only once `passwordSet` is
+  known, never while the payload is in flight.
+- Toast auto-dismiss pauses while a toast is hovered or focused and an evicted toast cancels its timer; the
+  `prefers-color-scheme` listener is detached before re-registering; every busy mutation carries a same-tick
+  in-flight guard, and an SSE reconnect closes the previous `EventSource`.
 - A resource payload is never rendered under a different key: switching the Overview window or a Logs filter
   shows the loading/empty state while the new payload is in flight (`useResource().stale`).
 - Settings exposes every server-side numeric setting, including `upstream_response_max_bytes`
@@ -760,7 +922,10 @@ server-side session gate first.
 `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: same-origin` and a
 `content-security-policy` of `default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self';
 object-src 'none'` with `script-src 'self'` plus the sha256 hash of the shell's inline theme bootstrap,
-`style-src 'self' 'unsafe-inline'`, `img-src 'self' data:` and `font-src 'self'`. `/admin/api/*` responses also
+`style-src 'self' 'unsafe-inline'`, `img-src 'self' data:` and `font-src 'self'`. The same static set is written
+by the router-owned `raw.writeHead` of every hijacked `/v1/*` proxied reply (buffered and streamed) through the
+shared `src/gateway/security-headers.ts` helper, so a proxied response cannot carry a weaker header policy
+than the shell. `/admin/api/*` responses also
 carry `cache-control: no-store`; the SSE `/admin/api/events` route writes its own headers through `raw.writeHead`
 and is unaffected.
 
@@ -783,9 +948,15 @@ and is unaffected.
   refusal (single attempt, provider cooled down, the provider key is never replayed), the per-session revoke
   route (`404 session_not_found`, `400 cannot_revoke_current`, success), single-log-row assertions with a
   settle window, revoked/disabled keys, cookie attributes, brute-force 429, admin endpoints and the built
-  dashboard shell. Every HTTP call goes through a helper that applies `E2E_REQUEST_TIMEOUT_MS`
+  dashboard shell. The Anthropic `GET /v1/models*` shapes (`anthropic-version` selecting the Anthropic list and
+  single-model objects), the `anthropic-version` header forwarded upstream, a `204`-with-event-stream failover,
+  oversized chunked bodies (both the buffered cap and the error-body cap), a `content-encoding: gzip` upstream
+  body served without a forwarded `content-encoding`, and the security headers on buffered **and** streamed
+  proxied replies are covered too. Every HTTP call goes through a helper that applies `E2E_REQUEST_TIMEOUT_MS`
   (default `30000`) so a wedged server fails with the phase and URL instead of stalling until the CI
-  timeout; the two long-lived SSE feeds opt out of the deadline.
+  timeout; the two long-lived SSE feeds opt out of the deadline. The harness installs its own idempotent
+  `SIGINT`/`SIGTERM` teardown, so a killed run never leaves the server or the two mock upstreams holding the
+  fixed ports.
 - Tooling checks: `pnpm check:docs` diffs every env var read anywhere under `src/**`, the registered routes
   (method included: a documented `GET` never matches a registered `POST`, and only registration receivers
   such as `app`/`scope` count as route registrations) and the `DEFAULT_SETTINGS` keys *and literal values*
@@ -795,7 +966,10 @@ and is unaffected.
   `pnpm check:docs --self-test`, `pnpm exec tsx scripts/check-env-example.ts --self-test` and
   `node scripts/check-commit-messages.mjs --self-test`
   prove the gates still reject deliberately broken fixtures, and **negative results are a failure**: if a
-  checker stops reporting a real problem, the self-test fails rather than passing. `--self-test-invert <case>`
+  checker stops reporting a real problem, the self-test fails rather than passing. Each self-test also
+  enforces a floor on its fixture list (docs 19, env 7, commits 11 cases) and that every expected case name
+  actually registered and ran, so an emptied or truncated list fails loudly instead of reporting "passed
+  (0 fixture(s))". `--self-test-invert <case>`
   flips one case's expectation and must therefore exit non-zero with `[inverted expectation]`; an unknown case
   name fails and prints the valid names instead of silently passing. `check-docs` reads the documented
   `TRUST_PROXY` default from the exported `TRUST_PROXY_DEFAULT` in `src/config.ts` instead of guessing it from
@@ -812,8 +986,10 @@ and is unaffected.
   `self-test:commits`, `lint:commits`, `build`, `smoke` and `test:e2e` in order, stopping at the first failure
   (`--fast` skips `build` and `test:e2e`; `smoke` stays in the fast gate and prints SKIP when `dist/` is absent
   but fails when `dist/` exists and cannot boot). It is the single local gate that mirrors CI, including the
-  checkers' negative self-tests, and each stage has a budget mirroring CI's `timeout-minutes` with
-  `SIGINT`/`SIGTERM` forwarded to the running child. `pnpm smoke` (`scripts/smoke-dist.ts`) boots the compiled
+  checkers' negative self-tests. Each stage is spawned as its own process-group leader and `SIGINT`/`SIGTERM`
+  is forwarded to the whole group, escalating to `SIGKILL` after a five-second grace period; the gate waits
+  for the group to disappear before reporting, so Ctrl-C cannot leave an e2e server or a mock upstream on the
+  fixed ports. `pnpm smoke` (`scripts/smoke-dist.ts`) boots the compiled
   `dist/src/index.js` on a free port against a throw-away `DATA_DIR` and asserts `GET /health` → `200` with
   `"status":"ok"`, `/dashboard` → `302` → `/login` and a clean `SIGTERM` shutdown.
 - CI runs the same gate instead of repeating the stage list: the required `Lint & test` job (Node 22.13, the

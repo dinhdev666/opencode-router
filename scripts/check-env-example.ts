@@ -223,6 +223,41 @@ export interface EnvSelfTestOptions {
   mutateFixture?: (fixture: EnvFixture) => EnvFixture;
   /** Flips one case's expectation, proving the self-test itself can fail. */
   invertCase?: string;
+  /** B1: replaces the fixture builder so an empty or truncated list can be asserted. */
+  createFixtures?: () => EnvFixture[];
+}
+
+/**
+ * B1: every fixture name `--self-test` is expected to run. `runSelfTest` fails when one of
+ * these is missing, so an emptied or truncated `createEnvExampleFixtures()` can no longer
+ * report "passed (0 fixture(s))" and green-light CI with no enforcement left.
+ */
+export const ENV_SELF_TEST_CASE_NAMES: readonly string[] = [
+  'consistent template',
+  'env var missing from the template',
+  'template key no code reads',
+  'documented default contradicts the code',
+  'documented default row missing for a code default',
+  'commented-out key still counts as documented',
+  'stale key no code reads',
+];
+
+/** B1: hard floor for the fixture count; below it the self-test cannot prove anything. */
+export const MIN_ENV_SELF_TEST_CASES = ENV_SELF_TEST_CASE_NAMES.length;
+
+/** B1: why a fixture list is unable to fail the checker (empty, too small, missing names). */
+export function envSelfTestRegistrationFailures(fixtures: readonly { name: string }[]): string[] {
+  const failures: string[] = [];
+  if (fixtures.length < MIN_ENV_SELF_TEST_CASES) {
+    failures.push(
+      fixtures.length === 0
+        ? `no fixtures were registered; the self-test would pass vacuously (expected at least ${MIN_ENV_SELF_TEST_CASES})`
+        : `only ${fixtures.length} fixture(s) registered; at least ${MIN_ENV_SELF_TEST_CASES} are required or the self-test passes vacuously`,
+    );
+  }
+  const missing = ENV_SELF_TEST_CASE_NAMES.filter((name) => !fixtures.some((fixture) => fixture.name === name));
+  if (missing.length > 0) failures.push(`expected case(s) did not run: ${missing.join(', ')}`);
+  return failures;
 }
 
 /**
@@ -234,19 +269,21 @@ export interface EnvSelfTestOptions {
  */
 export function runSelfTest(options: EnvSelfTestOptions = {}): { failures: string[]; cases: number } {
   const failures: string[] = [];
-  const fixtures = createEnvExampleFixtures();
+  const fixtures = (options.createFixtures ?? createEnvExampleFixtures)();
+  // B1: an empty or truncated fixture list used to exit 0 while enforcing nothing.
+  failures.push(...envSelfTestRegistrationFailures(fixtures));
   // T5: an unknown case name used to invert nothing and still exit 0.
   if (options.invertCase !== undefined && !fixtures.some((fixture) => fixture.name === options.invertCase)) {
-    return {
-      failures: [
-        `unknown --self-test-invert fixture "${options.invertCase}"; valid fixture(s): ${fixtures
-          .map((fixture) => fixture.name)
-          .join(', ')}`,
-      ],
-      cases: fixtures.length,
-    };
+    failures.push(
+      `unknown --self-test-invert fixture "${options.invertCase}"; valid fixture(s): ${fixtures
+        .map((fixture) => fixture.name)
+        .join(', ')}`,
+    );
+    return { failures, cases: fixtures.length };
   }
+  const executed = new Set<string>();
   for (const fixture of fixtures) {
+    executed.add(fixture.name);
     const applied = options.mutateFixture ? options.mutateFixture(fixture) : fixture;
     const files: Record<string, string> = { [ENV_EXAMPLE_FILE]: FIXTURE_ENV_EXAMPLE };
     const defaults = new Map(FIXTURE_DEFAULTS);
@@ -272,6 +309,9 @@ export function runSelfTest(options: EnvSelfTestOptions = {}): { failures: strin
       );
     }
   }
+  // B1: a registered fixture that never reaches the loop is a silent gap, not a pass.
+  const skipped = fixtures.filter((fixture) => !executed.has(fixture.name)).map((fixture) => fixture.name);
+  if (skipped.length > 0) failures.push(`registered case(s) did not run: ${skipped.join(', ')}`);
   return { failures, cases: fixtures.length };
 }
 

@@ -1,9 +1,10 @@
 import type { ReactNode } from 'react';
-import { Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, TriangleAlert } from 'lucide-react';
 import { useCopy } from '../../lib/hooks';
 import { formatNumber } from '../../lib/format';
 import { pageSizeOptions } from '../../lib/pagination';
 import { IconButton } from './Button';
+import { useToast } from './Toast';
 
 export function CopyButton({
   value,
@@ -16,17 +17,30 @@ export function CopyButton({
   size?: 'sm' | 'md';
   className?: string;
 }): ReactNode {
-  const { copied, copy } = useCopy();
+  const { copied, failed, copy } = useCopy();
+  const toast = useToast();
   return (
     <button
       type="button"
       className={`btn btn-ghost btn-sm ${className}`}
-      onClick={() => copy(value)}
-      aria-label={copied ? 'Copied' : label}
-      title={copied ? 'Copied' : label}
+      onClick={() => {
+        // A16: never claim success for a copy that did not happen (one-time secrets are
+        // lost otherwise). The modal stays open; the operator is told to copy manually.
+        void copy(value).then((ok) => {
+          if (!ok) toast.error('Copy failed', 'Select the value and copy it manually before closing this dialog.');
+        });
+      }}
+      aria-label={copied ? 'Copied' : failed ? 'Copy failed — select and copy manually' : label}
+      title={copied ? 'Copied' : failed ? 'Copy failed — select and copy manually' : label}
     >
-      {copied ? <Check className="h-3.5 w-3.5" style={{ color: 'var(--ok)' }} aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
-      {size === 'md' ? <span>{copied ? 'Copied' : label}</span> : null}
+      {copied ? (
+        <Check className="h-3.5 w-3.5" style={{ color: 'var(--ok)' }} aria-hidden />
+      ) : failed ? (
+        <TriangleAlert className="h-3.5 w-3.5" style={{ color: 'var(--warn)' }} aria-hidden />
+      ) : (
+        <Copy className="h-3.5 w-3.5" aria-hidden />
+      )}
+      {size === 'md' ? <span>{copied ? 'Copied' : failed ? 'Copy failed' : label}</span> : null}
     </button>
   );
 }
@@ -43,7 +57,8 @@ export function CopyableId({
   className?: string;
   title?: string;
 }): ReactNode {
-  const { copied, copy } = useCopy();
+  const { copied, failed, copy } = useCopy();
+  const toast = useToast();
   const display = truncateAt > 0 && value.length > truncateAt ? `${value.slice(0, truncateAt)}…` : value;
   return (
     <span className={`copy-id inline-flex max-w-full items-center gap-1 ${className}`}>
@@ -53,11 +68,21 @@ export function CopyableId({
       <button
         type="button"
         className="copy-btn flex-none rounded p-0.5 transition-opacity"
-        style={{ color: copied ? 'var(--ok)' : 'var(--fg-subtle)' }}
-        onClick={() => copy(value)}
-        aria-label={copied ? 'Copied' : `Copy ${value}`}
+        style={{ color: copied ? 'var(--ok)' : failed ? 'var(--warn)' : 'var(--fg-subtle)' }}
+        onClick={() => {
+          void copy(value).then((ok) => {
+            if (!ok) toast.error('Copy failed', 'Select the value and copy it manually.');
+          });
+        }}
+        aria-label={copied ? 'Copied' : failed ? 'Copy failed' : `Copy ${value}`}
       >
-        {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
+        {copied ? (
+          <Check className="h-3 w-3" aria-hidden />
+        ) : failed ? (
+          <TriangleAlert className="h-3 w-3" aria-hidden />
+        ) : (
+          <Copy className="h-3 w-3" aria-hidden />
+        )}
       </button>
     </span>
   );

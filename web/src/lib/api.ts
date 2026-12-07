@@ -1,6 +1,8 @@
 import type {
   ActivityItem,
   ApiKey,
+  ApiKeyLimitsInput,
+  ApiKeyLimitsPatch,
   AuditItem,
   Bootstrap,
   BulkAction,
@@ -244,10 +246,16 @@ export const api = {
     list(signal?: AbortSignal): Promise<{ keys: ApiKey[] }> {
       return request<{ keys: ApiKey[] }>('/keys', { signal });
     },
-    create(name: string): Promise<{ key: ApiKey; plaintext: string }> {
-      return request<{ key: ApiKey; plaintext: string }>('/keys', { method: 'POST', body: { name } });
+    create(name: string, limits: ApiKeyLimitsInput = {}): Promise<{ key: ApiKey; plaintext: string }> {
+      return request<{ key: ApiKey; plaintext: string }>('/keys', {
+        method: 'POST',
+        body: { name, ...limits },
+      });
     },
-    update(id: string, patch: { name?: string; enabled?: boolean }): Promise<{ key: ApiKey }> {
+    update(
+      id: string,
+      patch: { name?: string; enabled?: boolean } & ApiKeyLimitsPatch,
+    ): Promise<{ key: ApiKey }> {
       return request<{ key: ApiKey }>(`/keys/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch });
     },
     revoke(id: string): Promise<{ key: ApiKey }> {

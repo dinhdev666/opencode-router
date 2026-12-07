@@ -80,7 +80,11 @@ export function normalizeBody(
   let requestedEffort = requestedEffortFor(surface, body);
   let appliedEffort: string | null = null;
 
-  if (model && model.reasoning.supported === false) {
+  // C2: embeddings has no reasoning concept, so the reasoning hints below must never
+  // rewrite (or drop) anything in an embeddings payload — those bodies are forwarded
+  // byte-for-byte, like every other field the gateway does not own.
+  const reasonsOn = surface !== 'embeddings';
+  if (reasonsOn && model && model.reasoning.supported === false) {
     // Non-reasoning models: providers reject unknown reasoning hints. Only a key that
     // is actually present counts as a change (`undefined` is dropped by JSON anyway).
     for (const key of ['reasoning_effort', 'reasoning', 'thinking']) {
@@ -90,7 +94,7 @@ export function normalizeBody(
       }
     }
     requestedEffort = null;
-  } else if (model && model.reasoning.supported) {
+  } else if (reasonsOn && model && model.reasoning.supported) {
     const hintSurface = surface === 'chat' ? 'reasoning_effort' : surface === 'responses' ? 'reasoning' : null;
     if (hintSurface !== null && requestedEffort !== null) {
       appliedEffort = resolveEffort(

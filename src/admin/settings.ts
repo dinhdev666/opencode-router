@@ -12,7 +12,6 @@ import {
   ADMIN_CREDENTIAL_BODY_LIMIT,
   ADMIN_VERSION,
   HttpError,
-  activeKeyCount,
   asString,
   assertPasswordLength,
   audit,
@@ -23,6 +22,11 @@ import {
   settingTimestamp,
   validateSetting,
 } from './util.js';
+import {
+  assertPasswordAttemptAllowed,
+  clearTransferAttempts,
+  recordTransferFailure,
+} from './transfer.js';
 import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from './sync.js';
 
 function settingsView(ctx: AppContext): { settings: Record<string, string | boolean>; passwordSet: boolean } {
@@ -42,7 +46,10 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
       current: session.id === currentId,
     }));
     const view = settingsView(ctx);
-    const counts = ctx.repo.tableCounts();
+    // A8: the counts object is a documented dashboard contract, not a dump of table
+    // names. Every key here is read by `web/src/pages/Settings.tsx` (or listed in
+    // docs/SPEC.md §3), so the two sides cannot drift silently again.
+    const tableCounts = ctx.repo.tableCounts();
     return {
       settings: view.settings,
       sessions,
@@ -52,10 +59,15 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
       uptimeMs: Date.now() - ctx.startedAt,
       startedAt: ctx.startedAt,
       counts: {
-        ...counts,
-        keysActive: activeKeyCount(ctx),
+        providers: tableCounts.providers ?? 0,
+        models: tableCounts.models ?? 0,
         modelsEnabled: ctx.repo.countEnabledModels(),
-        sessionsActive: sessions.length,
+        keys: tableCounts.api_keys ?? 0,
+        logs: tableCounts.request_logs ?? 0,
+        // A9: a true count, not `sessions.length` (capped at 50 and including rows
+        // `resolveSession` would already reject).
+        sessions: ctx.repo.countActiveSessions(),
+        audit: tableCounts.audit_logs ?? 0,
       },
       syncedAt: settingTimestamp(ctx, SETTING_MODELS_SYNCED_AT),
       syncProviderId: ctx.repo.getSetting(SETTING_MODELS_SYNC_PROVIDER_ID) || null,
@@ -84,7 +96,7 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     return { ...settingsView(ctx), changed, ignored };
   });
 
-  scope.post('/settings/password', { bodyLimit: ADMIN_CREDENTIAL_BODY_LIMIT }, async (request) => {
+  scope.post('/settings/password', { bodyLimit: ADMIN_CREDENTIAL_BODY_LIMIT }, async (request, reply) => {
     const body = jsonBody(request);
     const currentPassword = asString(body.currentPassword);
     const newPassword = asString(body.newPassword);
@@ -93,15 +105,22 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     assertPasswordLength(currentPassword, 'currentPassword');
     assertPasswordLength(newPassword, 'newPassword');
     if (newPassword.length < 4) fail(400, 'invalid_request', 'newPassword must be at least 4 characters');
+    // A10: a stolen session cookie must not give an unlimited scrypt oracle on the
+    // password guarding the instance. The bucket is shared with the transfer routes
+    // (same credential, same per-session window); failures are audited.
+    const sessionId = request.adminSession?.id ?? null;
+    assertPasswordAttemptAllowed(ctx, sessionId, 'settings.password', request, reply);
     if (!verifyDashboardPassword(ctx, currentPassword)) {
+      recordTransferFailure(sessionId, Date.now());
+      audit(ctx, 'settings.password.denied', null, 'invalid current password', request);
       throw new HttpError(400, 'invalid_password', 'Current password is incorrect');
     }
     if (newPassword === currentPassword) {
       fail(400, 'invalid_request', 'newPassword must differ from the current password');
     }
     setDashboardPassword(ctx, newPassword);
-    const currentId = request.adminSession?.id ?? null;
-    const revoked = ctx.repo.deleteOtherSessions(currentId);
+    clearTransferAttempts(sessionId);
+    const revoked = ctx.repo.deleteOtherSessions(sessionId);
     audit(ctx, 'settings.password.change', null, `revokedSessions=${revoked}`, request);
     return { ok: true, revoked };
   });

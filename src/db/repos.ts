@@ -1,6 +1,8 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { hashApiKey, generateApiKey, uuid } from '../util/crypto.js';
 import type {
+  ApiKeyLimitsInput,
+  ApiKeyLimitsPatch,
   ApiKeyRow,
   AttemptRow,
   AuditRow,
@@ -28,6 +30,18 @@ function parseJson<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+/**
+ * C3: `api_keys.allowed_models` is a JSON array written by the admin layer, but a row
+ * restored by an older build, hand-edited on disk or holding a truncated value must never
+ * throw while the gateway is authenticating: anything that is not a JSON array of strings
+ * degrades to "no allowlist" (every model), never to a 500.
+ */
+function parseAllowedModels(raw: unknown): string[] {
+  const parsed = parseJson<unknown>(raw, []);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter((entry): entry is string => typeof entry === 'string');
 }
 
 export const DEFAULT_SETTINGS: Record<string, string> = {
@@ -238,6 +252,12 @@ export class Repo {
    */
   restoreSnapshot(data: SnapshotData): SnapshotCounts {
     return this.transaction(() => {
+      // A11: this method deletes every settings row, so the "an empty dashboard password
+      // hash keeps the current password" rule must live here too — not only in the import
+      // parser. Any future caller (recovery script, second import path) would otherwise
+      // silently re-open the dashboard with the shipped default password.
+      const currentPasswordHash = this.getSetting('dashboard_password_hash') ?? '';
+
       this.stmt('DELETE FROM providers').run();
       this.stmt('DELETE FROM models').run();
       this.stmt('DELETE FROM api_keys').run();
@@ -291,8 +311,8 @@ export class Repo {
 
       const insertKey = this.stmt(
         `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count,
-           last_used_at, created_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           last_used_at, created_at, revoked_at, rate_limit_rpm, allowed_models)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const key of data.apiKeys) {
         insertKey.run(
@@ -306,6 +326,11 @@ export class Repo {
           key.lastUsedAt,
           key.createdAt,
           key.revokedAt,
+          // A snapshot written before C3 has neither field; the columns are NOT NULL, so a
+          // missing value falls back to the documented default instead of aborting a
+          // restore that is otherwise valid.
+          key.rateLimitRpm ?? 0,
+          JSON.stringify(key.allowedModels ?? []),
         );
       }
 
@@ -313,10 +338,26 @@ export class Repo {
         'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
       );
       const now = Date.now();
-      for (const [key, value] of Object.entries(data.settings)) insertSetting.run(key, value, now);
+      let hashWritten = false;
+      let settingsCount = 0;
+      for (const [key, value] of Object.entries(data.settings)) {
+        if (key !== 'dashboard_password_hash') {
+          insertSetting.run(key, value, now);
+          settingsCount += 1;
+          continue;
+        }
+        // A11: an omitted/empty snapshot hash must not clear the current credential.
+        hashWritten = true;
+        insertSetting.run(key, value.length > 0 ? value : currentPasswordHash, now);
+        settingsCount += 1;
+      }
+      if (!hashWritten && currentPasswordHash.length > 0) {
+        insertSetting.run('dashboard_password_hash', currentPasswordHash, now);
+        settingsCount += 1;
+      }
 
       return {
-        settings: Object.keys(data.settings).length,
+        settings: settingsCount,
         providers: data.providers.length,
         models: data.models.length,
         apiKeys: data.apiKeys.length,
@@ -724,6 +765,8 @@ export class Repo {
       lastUsedAt: numOrNull(row.last_used_at),
       createdAt: num(row.created_at),
       revokedAt: numOrNull(row.revoked_at),
+      rateLimitRpm: num(row.rate_limit_rpm),
+      allowedModels: parseAllowedModels(row.allowed_models),
     };
   }
 
@@ -763,15 +806,26 @@ export class Repo {
     return Number(res.changes);
   }
 
-  createApiKey(name: string): { row: ApiKeyRow; plaintext: string } {
+  /** C3: `limits` defaults to "unlimited / every model" when omitted. */
+  createApiKey(name: string, limits: ApiKeyLimitsInput = {}): { row: ApiKeyRow; plaintext: string } {
     const plaintext = generateApiKey();
     const id = uuid();
     const now = Date.now();
     this.stmt(
-        `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count, created_at)
-         VALUES (?, ?, ?, ?, ?, 1, 0, ?)`,
+        `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count, created_at,
+           rate_limit_rpm, allowed_models)
+         VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?)`,
       )
-      .run(id, name, hashApiKey(plaintext), plaintext.slice(0, 8), plaintext.slice(-4), now);
+      .run(
+        id,
+        name,
+        hashApiKey(plaintext),
+        plaintext.slice(0, 8),
+        plaintext.slice(-4),
+        now,
+        limits.rateLimitRpm ?? 0,
+        JSON.stringify(limits.allowedModels ?? []),
+      );
     return { row: this.getApiKey(id)!, plaintext };
   }
 
@@ -787,15 +841,26 @@ export class Repo {
     return row ? this.mapApiKey(row) : null;
   }
 
-  updateApiKey(id: string, patch: { name?: string; enabled?: boolean; revoked?: boolean }): ApiKeyRow | null {
+  /**
+   * Renames/enables/revokes a key and, since C3, replaces its request budget and model
+   * allowlist. An omitted limit keeps the stored value (`allowedModels: []` explicitly
+   * clears the allowlist back to "every model").
+   */
+  updateApiKey(
+    id: string,
+    patch: { name?: string; enabled?: boolean; revoked?: boolean } & ApiKeyLimitsPatch,
+  ): ApiKeyRow | null {
     const existing = this.getApiKey(id);
     if (!existing) return null;
     this.stmt(
-      'UPDATE api_keys SET name = ?, enabled = ?, revoked_at = ? WHERE id = ?')
+      `UPDATE api_keys SET name = ?, enabled = ?, revoked_at = ?, rate_limit_rpm = ?, allowed_models = ?
+       WHERE id = ?`)
       .run(
         patch.name ?? existing.name,
         (patch.enabled ?? existing.enabled) ? 1 : 0,
         patch.revoked ? Date.now() : patch.revoked === false ? null : existing.revokedAt,
+        patch.rateLimitRpm ?? existing.rateLimitRpm,
+        JSON.stringify(patch.allowedModels ?? existing.allowedModels),
         id,
       );
     return this.getApiKey(id);
@@ -803,7 +868,7 @@ export class Repo {
 
   /**
    * Replaces the plaintext hash of an existing key (rotation) while keeping the
-   * id, name, counters and audit trail. Returns null for unknown ids.
+   * id, name, counters, C3 limits and audit trail. Returns null for unknown ids.
    */
   rotateApiKey(id: string, plaintext: string): ApiKeyRow | null {
     const existing = this.getApiKey(id);
@@ -1266,6 +1331,16 @@ export class Repo {
     }));
   }
 
+  /**
+   * A8/A9: an exact count of unexpired sessions. `listSessions()` is capped at 50 rows
+   * and does not filter expiry, so its length must never stand in for the dashboard's
+   * `counts.sessions`. Uses the same comparator as `resolveSession`/`purgeExpiredSessions`.
+   */
+  countActiveSessions(now = Date.now()): number {
+    const row = this.stmt('SELECT COUNT(*) AS c FROM sessions WHERE expires_at > ?').get(now) as Row;
+    return num(row.c);
+  }
+
   /* --------------------------------------------------------------------- audit */
 
   deleteAuditBefore(ts: number): number {
@@ -1310,7 +1385,9 @@ export class Repo {
   }
 
   tableCounts(): Record<string, number> {
-    const tables = ['providers', 'models', 'api_keys', 'request_logs', 'sessions'];
+    // A8: `audit_logs` is included so `/admin/api/settings` can publish the documented
+    // `counts.audit` without a second ad-hoc query in the route.
+    const tables = ['providers', 'models', 'api_keys', 'request_logs', 'sessions', 'audit_logs'];
     const out: Record<string, number> = {};
     for (const table of tables) {
       const row = this.stmt(`SELECT COUNT(*) AS c FROM ${table}`).get() as Row;

@@ -85,7 +85,16 @@ export function HttpStatusPill({ status, ok }: { status: number; ok?: boolean })
 }
 
 export function SurfaceBadge({ surface }: { surface: string }): ReactNode {
-  const label = surface === 'chat' ? 'Chat' : surface === 'responses' ? 'Responses' : surface === 'messages' ? 'Messages' : surface;
+  const label =
+    surface === 'chat'
+      ? 'Chat'
+      : surface === 'responses'
+        ? 'Responses'
+        : surface === 'messages'
+          ? 'Messages'
+          : surface === 'embeddings'
+            ? 'Embeddings'
+            : surface;
   return <Pill tone="accent">{label}</Pill>;
 }
 

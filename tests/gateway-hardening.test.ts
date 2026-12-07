@@ -491,3 +491,230 @@ describe('A-14 all-5xx failover', () => {
     expect(attempts.map((attempt) => attempt.status)).toEqual([501, 200]);
   });
 });
+
+describe('A1 client abort during a buffered body read', () => {
+  it('A1: keeps the provider healthy and logs 499 client_aborted', async () => {
+    const upstream = await startUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '400' });
+      res.write('{"partial":');
+      // Keep the body open: only the client abort can end this exchange.
+    });
+    addProvider('p1', upstream.baseUrl, 1);
+    db.repo.setSetting('provider_cooldown_ms', '60000');
+
+    const controller = new AbortController();
+    const pending = gatewayFetch(CHAT, { method: 'POST', body: chatBody(), signal: controller.signal });
+    setTimeout(() => controller.abort(), 150);
+    await pending.catch(() => undefined);
+
+    const row = await waitFor(() => db.repo.listLogs({}).rows[0], 'the aborted request log row');
+    expect(row.status).toBe(499);
+    expect(row.ok).toBe(false);
+    expect(row.errorCode).toBe('client_aborted');
+
+    const provider = db.repo.getProvider('p1')!;
+    expect(provider.status).not.toBe('cooldown');
+    expect(provider.failureCount).toBe(0);
+    expect(provider.cooldownUntil).toBeNull();
+    expect(db.repo.listAttempts(row.id)).toHaveLength(0);
+  });
+});
+
+describe('A2 buffered response cap is enforced while reading', () => {
+  it('A2: aborts a chunked oversized body early with 502 upstream_response_too_large', async () => {
+    let written = 0;
+    let closed = false;
+    const upstream = await startUpstream((_req, res) => {
+      // No content-length: the declared-size fast path cannot catch this one.
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.on('close', () => {
+        closed = true;
+      });
+      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      const pump = (): void => {
+        if (res.destroyed || res.writableEnded) return;
+        res.write(chunk);
+        written += chunk.length;
+        setTimeout(pump, 1);
+      };
+      pump();
+    });
+    addProvider('p1', upstream.baseUrl, 1);
+    db.repo.setSetting('upstream_response_max_bytes', '1024');
+
+    const response = await gatewayFetch(CHAT, { method: 'POST', body: chatBody() });
+    expect(response.status).toBe(502);
+    const body = (await response.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe('upstream_response_too_large');
+
+    const deadline = Date.now() + 3_000;
+    while (!closed && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(closed).toBe(true);
+    expect(written).toBeLessThan(2 * 1024 * 1024);
+
+    const row = db.repo.listLogs({}).rows[0]!;
+    expect(row.errorCode).toBe('upstream_response_too_large');
+    expect(row.status).toBe(502);
+  });
+
+  it('A2: an accepted body under the cap stays byte-identical', async () => {
+    const payload = { id: 'x', nested: { 'ключ': 'значение' }, list: [1, 2, 3] };
+    const upstream = await startUpstream((_req, res) => jsonResponse(res, 200, payload));
+    addProvider('p1', upstream.baseUrl, 1);
+    db.repo.setSetting('upstream_response_max_bytes', '1024');
+
+    const response = await gatewayFetch(CHAT, { method: 'POST', body: chatBody() });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(JSON.stringify(payload));
+  });
+});
+
+describe('A3 upstream error-body cap', () => {
+  it('A3: truncates a huge chunked error body and keeps the mapped message bounded', async () => {
+    let written = 0;
+    let closed = false;
+    const upstream = await startUpstream((_req, res) => {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.on('close', () => {
+        closed = true;
+      });
+      const chunk = Buffer.alloc(64 * 1024, 0x62);
+      const pump = (): void => {
+        if (res.destroyed || res.writableEnded) return;
+        res.write(chunk);
+        written += chunk.length;
+        setTimeout(pump, 1);
+      };
+      pump();
+    });
+    addProvider('p1', upstream.baseUrl, 1);
+    db.repo.setSetting('max_retries', '1');
+    db.repo.setSetting('upstream_response_max_bytes', '1024');
+
+    const response = await gatewayFetch(CHAT, { method: 'POST', body: chatBody() });
+    expect(response.status).toBe(500);
+    const text = await response.text();
+    expect(text.length).toBeLessThan(2_000);
+    const body = JSON.parse(text) as { error?: { message?: string } };
+    expect(body.error?.message?.length).toBeLessThanOrEqual(500);
+
+    const deadline = Date.now() + 3_000;
+    while (!closed && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(closed).toBe(true);
+    expect(written).toBeLessThan(2 * 1024 * 1024);
+
+    const row = db.repo.listLogs({}).rows[0]!;
+    expect(row.errorMessage!.length).toBeLessThanOrEqual(500);
+  });
+});
+
+describe('A5 bounded error messages in the log row', () => {
+  it('A5: a huge unknown-endpoint query string lands clamped and without the query', async () => {
+    const marker = `SECRETMARKER${'q'.repeat(14_000)}`;
+    const response = await gatewayFetch(`/v1/nope?token=${marker}`, { method: 'POST', body: chatBody() });
+    expect(response.status).toBe(404);
+    const body = (await response.json()) as { error?: { code?: string; message?: string } };
+    expect(body.error?.code).toBe('unknown_endpoint');
+    expect(body.error?.message?.length).toBeLessThanOrEqual(500);
+    expect(body.error?.message).not.toContain('SECRETMARKER');
+
+    const logs = db.repo.listLogs({});
+    expect(logs.total).toBe(1);
+    expect(logs.rows[0]!.errorMessage!.length).toBeLessThanOrEqual(500);
+    expect(logs.rows[0]!.errorMessage).not.toContain('SECRETMARKER');
+  });
+
+  it('A5: clamps and control-strips a message that reaches recordRequestLog', async () => {
+    const upstream = await startUpstream((_req, res) => {
+      // A 200 kB body of control characters: `upstreamErrorFrom` clamps, but the
+      // choke point in `recordRequestLog` must hold even if a producer forgets.
+      jsonResponse(res, 500, { error: { message: `\u0001${'z'.repeat(200_000)}` } });
+    });
+    addProvider('p1', upstream.baseUrl, 1);
+    db.repo.setSetting('max_retries', '1');
+
+    const response = await gatewayFetch(CHAT, { method: 'POST', body: chatBody() });
+    expect(response.status).toBe(500);
+    await response.text();
+
+    const row = db.repo.listLogs({}).rows[0]!;
+    expect(row.errorMessage!.length).toBeLessThanOrEqual(500);
+    expect(row.errorMessage).not.toContain('\u0001');
+  });
+});
+
+describe('A6 bodyless streaming negotiation', () => {
+  it('A6: 204 + text/event-stream is a retryable 502 upstream_not_streaming', async () => {
+    const empty = await startUpstream((_req, res) => {
+      res.writeHead(204, { 'content-type': 'text/event-stream' });
+      res.end();
+    });
+    addProvider('empty', empty.baseUrl, 1);
+    db.repo.setSetting('max_retries', '1');
+
+    const response = await gatewayFetch(CHAT, { method: 'POST', body: chatBody({ stream: true }) });
+    expect(response.status).toBe(502);
+    const body = (await response.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe('upstream_not_streaming');
+
+    const row = db.repo.listLogs({}).rows[0]!;
+    expect(row.ok).toBe(false);
+    expect(row.status).toBe(502);
+    expect(row.errorCode).toBe('upstream_not_streaming');
+    expect(db.repo.getProvider('empty')!.successCount).toBe(0);
+    expect(db.repo.getProvider('empty')!.failureCount).toBe(1);
+  });
+
+  it('A6: fails over to a provider that streams properly', async () => {
+    const empty = await startUpstream((_req, res) => {
+      res.writeHead(204, { 'content-type': 'text/event-stream' });
+      res.end();
+    });
+    const good = await startUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"id":"ok"}\n\n');
+      res.end();
+    });
+    addProvider('empty', empty.baseUrl, 1);
+    addProvider('good', good.baseUrl, 2);
+
+    const response = await gatewayFetch(CHAT, { method: 'POST', body: chatBody({ stream: true }) });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('{"id":"ok"}');
+    expect(response.headers.get('x-opencode-router-provider')).toBe('good');
+  });
+});
+
+describe('A7 security headers on hijacked replies', () => {
+  const expected = {
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'same-origin',
+  };
+
+  it('A7: a buffered proxied response carries the static header policy', async () => {
+    const upstream = await startUpstream((_req, res) => jsonResponse(res, 200, { id: 'ok' }));
+    addProvider('p1', upstream.baseUrl, 1);
+
+    const response = await gatewayFetch(CHAT, { method: 'POST', body: chatBody() });
+    expect(response.status).toBe(200);
+    await response.text();
+    for (const [name, value] of Object.entries(expected)) expect(response.headers.get(name)).toBe(value);
+    expect(response.headers.get('content-security-policy')).toContain("default-src 'self'");
+  });
+
+  it('A7: a streamed proxied response carries the static header policy', async () => {
+    const upstream = await startUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"id":"ok"}\n\n');
+      res.end();
+    });
+    addProvider('p1', upstream.baseUrl, 1);
+
+    const response = await gatewayFetch(CHAT, { method: 'POST', body: chatBody({ stream: true }) });
+    expect(response.status).toBe(200);
+    await response.text();
+    for (const [name, value] of Object.entries(expected)) expect(response.headers.get(name)).toBe(value);
+    expect(response.headers.get('content-security-policy')).toContain("default-src 'self'");
+  });
+});

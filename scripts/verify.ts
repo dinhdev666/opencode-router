@@ -24,15 +24,18 @@
  * using the defaults.
  *
  * Every stage has a budget mirroring the CI `timeout-minutes`; a wedged stage is killed
- * with a clear message instead of hanging the gate. `SIGINT`/`SIGTERM` are forwarded to
- * the running child so Ctrl-C does not leave stray e2e servers on the fixed ports.
+ * with a clear message instead of hanging the gate. Each stage is spawned as the leader of
+ * its own process group and `SIGINT`/`SIGTERM` are sent to that whole group, so Ctrl-C
+ * cannot leave stray e2e servers/mocks on the fixed ports; a group that is still alive
+ * after the grace period is escalated to `SIGKILL`, and the gate waits until the group is
+ * gone before it reports (B2).
  *
  * Usage:
  *   pnpm verify
  *   pnpm verify --fast
  *   tsx scripts/verify.ts --list
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -49,6 +52,9 @@ export interface VerifyStage {
 
 /** Grace period between the `SIGTERM` sent on a stage timeout and a `SIGKILL`. */
 export const STAGE_KILL_GRACE_MS = 5_000;
+
+/** How long the gate waits for a terminated stage's process group to disappear (B2). */
+export const STAGE_TREE_GONE_TIMEOUT_MS = 5_000;
 
 export const VERIFY_STAGES: VerifyStage[] = [
   { script: 'typecheck', label: 'typecheck', slow: false, timeoutMs: 5 * 60_000 },
@@ -108,26 +114,169 @@ export function stageCommand(
   return { command: 'pnpm', args: ['run', script] };
 }
 
-/** Child of the running stage, so `SIGINT`/`SIGTERM` can be forwarded to it (T21). */
-let activeChild: ChildProcess | null = null;
+/**
+ * B2: the spawn options for one stage. On POSIX the stage becomes the leader of its own
+ * process group (`detached` → `setsid`), so a signal sent to `-pid` reaches the `pnpm`
+ * child *and* the `tsx`/`node` grandchildren that hold the fixed e2e ports. Windows has no
+ * process groups; `killStageTree` walks the tree with `taskkill /t` there instead.
+ */
+export function stageSpawnOptions(platform: string = process.platform): SpawnOptions {
+  return { stdio: 'inherit', env: process.env, detached: platform !== 'win32' };
+}
 
-function runStage(stage: VerifyStage): Promise<Omit<StageResult, 'stage'>> {
+/**
+ * B2: sends `signal` to the whole stage tree. POSIX targets the process group (`-pid`) so
+ * no e2e/mock grandchild survives the signal; Windows uses `taskkill /t /f`.
+ */
+export function killStageTree(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  platform: string = process.platform,
+): void {
+  if (child.pid === undefined) return;
+  if (platform === 'win32') {
+    // Windows cannot signal a POSIX-style group; `/t` walks the tree and `/f` is the only
+    // reliable way to stop console children that ignore a graceful request.
+    const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' });
+    killer.on('error', () => undefined);
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+    return;
+  } catch (error) {
+    // ESRCH means the group already exited; anything else (e.g. EPERM) falls back to the
+    // group leader so a signal is still delivered.
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+      try {
+        child.kill(signal);
+      } catch {
+        // The leader is gone too; nothing left to signal.
+      }
+    }
+  }
+}
+
+/** B2: true while any member of the stage's process group is still alive. */
+export function stageTreeAlive(pid: number, platform: string = process.platform): boolean {
+  // `taskkill /t /f` reports nothing synchronously, so Windows has no group probe.
+  if (platform === 'win32') return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** B2: polls until the stage's process group is gone; `false` means it survived. */
+export async function waitForStageTreeGone(
+  pid: number,
+  timeoutMs: number = STAGE_TREE_GONE_TIMEOUT_MS,
+  platform: string = process.platform,
+): Promise<boolean> {
+  if (platform === 'win32') return true;
+  const deadline = Date.now() + timeoutMs;
+  while (stageTreeAlive(pid, platform)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolvePoll) => setTimeout(resolvePoll, 25));
+  }
+  return true;
+}
+
+/** Terminator of the running stage; sends a signal to the group and arms the SIGKILL escalation. */
+let activeTerminate: ((signal: NodeJS.Signals) => void) | null = null;
+
+/**
+ * B2: signals the running stage's process group, exactly like the `SIGINT`/`SIGTERM`
+ * handler. Exported so the tests can drive the real forwarding path.
+ * Returns `false` when no stage is running.
+ */
+export function terminateActiveStage(signal: NodeJS.Signals): boolean {
+  if (activeTerminate === null) return false;
+  activeTerminate(signal);
+  return true;
+}
+
+/** Test seams for `runStage`; production callers pass none of them. */
+export interface StageRunOptions {
+  /** Overrides the `pnpm run <script>` command. */
+  command?: StageCommand;
+  /** Called with the spawned child before it is awaited. */
+  onSpawn?: (child: ChildProcess) => void;
+  /** Grace before the group `SIGKILL`; defaults to `STAGE_KILL_GRACE_MS`. */
+  graceMs?: number;
+  /** How long to wait for the group to disappear; defaults to `STAGE_TREE_GONE_TIMEOUT_MS`. */
+  treeGoneTimeoutMs?: number;
+}
+
+/** Runs one stage in its own process group and reports its result. */
+export function runStage(
+  stage: VerifyStage,
+  options: StageRunOptions = {},
+): Promise<Omit<StageResult, 'stage'>> {
   const started = Date.now();
+  const graceMs = options.graceMs ?? STAGE_KILL_GRACE_MS;
+  const treeGoneTimeoutMs = options.treeGoneTimeoutMs ?? STAGE_TREE_GONE_TIMEOUT_MS;
   return new Promise((resolvePromise) => {
-    const { command, args } = stageCommand(stage.script);
-    const child = spawn(command, args, { stdio: 'inherit', env: process.env });
-    activeChild = child;
+    const { command, args } = options.command ?? stageCommand(stage.script);
+    const child = spawn(command, args, stageSpawnOptions());
+    options.onSpawn?.(child);
     let settled = false;
     let timedOut = false;
+    let forwardedSignal: NodeJS.Signals | null = null;
     let forceTimer: NodeJS.Timeout | null = null;
+    // Last-resort timer: even a child that ignores SIGKILL must not hang the gate forever.
+    let giveUpTimer: NodeJS.Timeout | null = null;
+
+    /** B2: signal the group, then escalate to `SIGKILL` if it is still alive after the grace. */
+    const terminate = (signal: NodeJS.Signals): void => {
+      if (settled) return;
+      if (signal === 'SIGKILL') {
+        killStageTree(child, 'SIGKILL');
+        return;
+      }
+      forwardedSignal ??= signal;
+      killStageTree(child, signal);
+      if (forceTimer === null) {
+        forceTimer = setTimeout(() => {
+          if (settled) return;
+          console.error(
+            `\n${stage.label}: still alive ${Math.round(graceMs / 1000)}s after ${signal}; sending SIGKILL to its process group`,
+          );
+          killStageTree(child, 'SIGKILL');
+          giveUpTimer = setTimeout(() => {
+            if (settled) return;
+            console.error(`\n${stage.label}: did not exit after SIGKILL; giving up on its process group`);
+            settle('failed');
+          }, graceMs);
+        }, graceMs);
+      }
+    };
+    activeTerminate = terminate;
 
     const settle = (status: 'passed' | 'failed'): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
       if (forceTimer !== null) clearTimeout(forceTimer);
-      if (activeChild === child) activeChild = null;
-      resolvePromise({ status, durationMs: Date.now() - started });
+      if (giveUpTimer !== null) clearTimeout(giveUpTimer);
+      if (activeTerminate === terminate) activeTerminate = null;
+      const pid = child.pid;
+      // B2: after a forwarded/timeout kill the gate must not report while a grandchild
+      // still holds a fixed port, so wait for the whole process group to disappear.
+      if (pid === undefined || forwardedSignal === null) {
+        resolvePromise({ status, durationMs: Date.now() - started });
+        return;
+      }
+      void waitForStageTreeGone(pid, treeGoneTimeoutMs).then((gone) => {
+        if (!gone) {
+          console.error(
+            `\n${stage.label}: process group ${pid} survived SIGKILL; its children may still hold ports`,
+          );
+        }
+        resolvePromise({ status: gone ? status : 'failed', durationMs: Date.now() - started });
+      });
     };
 
     const timeoutTimer = setTimeout(() => {
@@ -135,11 +284,7 @@ function runStage(stage: VerifyStage): Promise<Omit<StageResult, 'stage'>> {
       console.error(
         `\n${stage.label}: exceeded its ${Math.round(stage.timeoutMs / 1000)}s budget; terminating \`pnpm run ${stage.script}\``,
       );
-      child.kill('SIGTERM');
-      forceTimer = setTimeout(() => {
-        child.kill('SIGKILL');
-        settle('failed');
-      }, STAGE_KILL_GRACE_MS);
+      terminate('SIGTERM');
     }, stage.timeoutMs);
 
     child.on('error', (error) => {
@@ -165,16 +310,20 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Forward Ctrl-C / a CI cancellation to the running child: killing `verify.ts` alone
-  // used to leave an e2e server holding the fixed ports, which then failed the next run.
+  // Forward Ctrl-C / a CI cancellation to the running stage's whole process group: killing
+  // `verify.ts` alone used to leave the e2e server and mocks holding the fixed ports.
   let cancelled = false;
   const forward = (signal: NodeJS.Signals): void => {
     cancelled = true;
     process.exitCode = 1;
-    if (activeChild !== null && activeChild.exitCode === null) activeChild.kill(signal);
+    // `runStage` awaits the group's disappearance before it resolves, so the gate only
+    // reports once no grandchild can still hold a port (B2).
+    terminateActiveStage(signal);
   };
-  process.once('SIGINT', () => forward('SIGINT'));
-  process.once('SIGTERM', () => forward('SIGTERM'));
+  // Not `once`: a second Ctrl-C must still reach the group instead of killing the gate and
+  // orphaning the stage tree.
+  process.on('SIGINT', () => forward('SIGINT'));
+  process.on('SIGTERM', () => forward('SIGTERM'));
 
   const stages = planStages(fast);
   const results: StageResult[] = [];

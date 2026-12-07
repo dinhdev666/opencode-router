@@ -8,6 +8,7 @@ import {
   AUTH_FAILURE_BUCKET_CAPACITY,
   AUTH_FAILURE_REFILL_MS,
   IpFailureThrottle,
+  MAX_TRACKED_IPS,
   resetAuthFailureThrottle,
 } from '../src/gateway/ip-throttle.js';
 import { createTestDb, testConfig, type TestDb } from './helpers.js';
@@ -50,6 +51,32 @@ describe('IpFailureThrottle (G4)', () => {
     expect(denied.allowed).toBe(false);
     expect(denied.allowed === false && denied.retryAfterSeconds).toBeGreaterThanOrEqual(1);
     expect(AUTH_FAILURE_REFILL_MS).toBe(1_000);
+  });
+
+  it('A4: bounds the tracked map when many distinct IPs fail once', () => {
+    let now = 0;
+    const throttle = new IpFailureThrottle(AUTH_FAILURE_BUCKET_CAPACITY, AUTH_FAILURE_REFILL_MS, () => now);
+    for (let index = 0; index < MAX_TRACKED_IPS + 100; index += 1) {
+      throttle.consume(`ip-${index}`);
+    }
+    // The old predicate (`tokens >= capacity`) could never match a bucket that had spent
+    // one token, so the map grew past the documented bound and never shrank.
+    expect(throttle.size()).toBeLessThanOrEqual(MAX_TRACKED_IPS);
+
+    // A returning IP is still throttled/refilled exactly as before: a full budget after
+    // the refill window, and a fresh bucket behaves like the evicted-refilled one.
+    for (let index = 0; index < AUTH_FAILURE_BUCKET_CAPACITY; index += 1) {
+      expect(throttle.consume('returning-ip').allowed).toBe(true);
+    }
+    expect(throttle.consume('returning-ip').allowed).toBe(false);
+    now += AUTH_FAILURE_REFILL_MS * AUTH_FAILURE_BUCKET_CAPACITY;
+    expect(throttle.consume('returning-ip').allowed).toBe(true);
+
+    // Refilled buckets are swept even while the map is under the cap, so a long-lived
+    // process does not retain an entry per IP that ever failed once.
+    now += AUTH_FAILURE_REFILL_MS * AUTH_FAILURE_BUCKET_CAPACITY;
+    for (let index = 0; index < MAX_TRACKED_IPS * 2; index += 1) throttle.consume(`sweep-${index}`);
+    expect(throttle.size()).toBeLessThanOrEqual(MAX_TRACKED_IPS);
   });
 });
 

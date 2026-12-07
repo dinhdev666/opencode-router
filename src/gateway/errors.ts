@@ -8,6 +8,7 @@ import { recordRequestLog } from './logging.js';
 export function surfaceForUrl(url: string): Surface {
   if (url.startsWith('/v1/messages')) return 'messages';
   if (url.startsWith('/v1/responses')) return 'responses';
+  if (url.startsWith('/v1/embeddings')) return 'embeddings';
   return 'chat';
 }
 

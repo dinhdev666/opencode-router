@@ -55,7 +55,7 @@ export function Donut({
   return (
     <div className={`flex items-center gap-5 ${className}`}>
       <div className="relative flex-none" style={{ width: size, height: size }}>
-        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} role="img" aria-label="Distribution">
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} role="group" aria-label="Distribution">
           <circle
             cx={center}
             cy={center}
@@ -77,6 +77,13 @@ export function Donut({
                 strokeDasharray={segment.dashArray}
                 strokeDashoffset={segment.dashOffset}
                 strokeLinecap="butt"
+                // A17: a slice value must not be hover-only; each slice is a focusable,
+                // labelled point and the legend below repeats label/value as text.
+                role="img"
+                tabIndex={0}
+                aria-label={`${segment.slice.label}: ${formatValue(segment.slice.value)} (${(segment.fraction * 100).toFixed(0)}%)`}
+                onFocus={() => setActive(segment.index)}
+                onBlur={() => setActive(null)}
                 style={{ transition: 'stroke-width 160ms ease, opacity 160ms ease', opacity: active === null || active === segment.index ? 1 : 0.45 }}
                 onMouseEnter={() => setActive(segment.index)}
                 onMouseLeave={() => setActive(null)}
