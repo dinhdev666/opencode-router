@@ -11,7 +11,7 @@
  * the database write lock: keeping the boot script lock-free when the file is already
  * initialized lets a second process apply it while another holds a transaction.
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const SCHEMA_SQL = `
 -- B-04: set before the WAL switch so lock contention during boot also waits.
@@ -112,6 +112,9 @@ CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs (provider_i
 CREATE INDEX IF NOT EXISTS idx_request_logs_latency ON request_logs (ts, latency_ms);
 -- OPT-02: indexes for real predicates (idempotent on existing databases).
 CREATE INDEX IF NOT EXISTS idx_request_logs_ts_ok ON request_logs (ts, ok);
+-- OPT-05: statsOverview groups by provider inside the trailing window, so the window
+-- filter is a range seek and the group key comes from the same index.
+CREATE INDEX IF NOT EXISTS idx_request_logs_ts_provider ON request_logs (ts, provider_id);
 
 CREATE INDEX IF NOT EXISTS idx_models_enabled ON models (enabled);
 CREATE INDEX IF NOT EXISTS idx_models_provider ON models (provider_id);
@@ -143,6 +146,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
+-- listSessions() orders by last_seen_at DESC LIMIT 50; without this index SQLite
+-- sorts every live session row (sessions are unbounded between purges).
+CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions (last_seen_at DESC);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
   id     TEXT PRIMARY KEY,

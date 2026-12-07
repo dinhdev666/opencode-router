@@ -23,6 +23,31 @@ export const E2E_REQUEST_TIMEOUT_MS = ((): number => {
   return Number.isFinite(override) && override > 0 ? override : DEFAULT_E2E_REQUEST_TIMEOUT_MS;
 })();
 
+/**
+ * Parses a TCP port from the environment. `Number('abc')` is `NaN`, which used to boot
+ * the server/mock with `PORT=NaN` and fail with a confusing readiness timeout instead of
+ * naming the bad override (T17). Exported so the validation is unit-testable.
+ */
+export function portFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim().length === 0) return fallback;
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65_535) {
+    throw new Error(`${name} must be a port number, got "${raw}"`);
+  }
+  return parsed;
+}
+
+/**
+ * `portFromEnv` for a knob that is optional: `null` when it is unset, so the caller can
+ * pick an ephemeral free port instead.
+ */
+export function optionalPortFromEnv(name: string): number | null {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim().length === 0) return null;
+  return portFromEnv(name, 0);
+}
+
 let currentPhase = 'setup';
 
 /** Names the check currently running, so a timeout says which phase stalled. */

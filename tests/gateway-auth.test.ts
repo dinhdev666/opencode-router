@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { extractApiKey } from '../src/gateway/auth.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { AppContext } from '../src/core/context.js';
+import { authenticate, extractApiKey, resetApiKeyTouchThrottle } from '../src/gateway/auth.js';
 import { forwardHeaders } from '../src/gateway/forward-headers.js';
+import { createTestDb, type TestDb } from './helpers.js';
 
 describe('extractApiKey (GW-13)', () => {
   it('accepts Bearer tokens', () => {
@@ -27,6 +29,34 @@ describe('extractApiKey (GW-13)', () => {
   it('returns null when nothing is present', () => {
     expect(extractApiKey({})).toBeNull();
     expect(extractApiKey({ authorization: '   ', 'x-api-key': '' })).toBeNull();
+  });
+});
+
+describe('api key touch throttle (G19)', () => {
+  let db: TestDb | null = null;
+
+  afterEach(() => {
+    resetApiKeyTouchThrottle();
+    db?.cleanup();
+    db = null;
+  });
+
+  it('G19: touches last_used_at/request_count at most once per 30 s per key', () => {
+    db = createTestDb('okr-g19-');
+    const created = db.repo.createApiKey('throttled');
+    const ctx = { repo: db.repo, logger: console } as unknown as AppContext;
+    // The throttle is process-wide, so start from a clean map even after earlier files.
+    resetApiKeyTouchThrottle();
+
+    authenticate(ctx, { authorization: `Bearer ${created.plaintext}` });
+    authenticate(ctx, { authorization: `Bearer ${created.plaintext}` });
+    expect(db.repo.getApiKey(created.row.id)?.requestCount).toBe(1);
+
+    // After the window elapses (simulated by resetting the throttle) the next request
+    // writes again.
+    resetApiKeyTouchThrottle();
+    authenticate(ctx, { authorization: `Bearer ${created.plaintext}` });
+    expect(db.repo.getApiKey(created.row.id)?.requestCount).toBe(2);
   });
 });
 

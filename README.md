@@ -41,15 +41,22 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
   leading BOM included).
 - **Provider rotation**: round-robin (default), `priority` or `random` ordering with automatic failover on
   retryable upstream errors (`408`/`409`/`425`/`429`/`5xx`, network errors and timeouts), per-provider
-  cooldowns, and per-attempt logging (timed-out attempts included).
+  cooldowns, and per-attempt logging (timed-out attempts included). A synced model keeps rotating across the
+  whole pool; when a provider that does not own the model answers `404`, the router retries the owner and
+  remembers it for a short TTL, so a mixed-vendor setup works without pinning a shared catalogue to one
+  account.
 - **Gateway API keys are mandatory** (`okr-…`, accepted as `Authorization: Bearer` or `x-api-key`; other
-  `Authorization` schemes are rejected). Rotate a key without changing its id or counters.
+  `Authorization` schemes are rejected). Rotate a key without changing its id or counters. Rejected
+  credentials are token-bucketed per client IP (`429` past the budget, without inflating the log), and the
+  upstream answer must match the negotiated shape — a JSON body on a streaming call (or an event stream on a
+  buffered call) fails over instead of leaving the SDK with an empty completion.
 - **Model registry**: synced from any single provider (all providers expose the same catalogue) or added manually.
   Empty until you configure a provider.
 - **Dashboard** (login required, default password `123456`): Overview with live traffic, API Keys (create,
   enable/disable, rotate, revoke), Providers (test, sync, cooldown state), Models (filters, bulk actions),
   Logs (filters, live tail, export), Settings (routing, retention, sessions, secret rotation, audit).
-  Dark/light, Inter, Lucide, glassmorphism.
+  Dark/light, Inter, Lucide, glassmorphism. Every response carries `nosniff`, frame-denial and CSP headers,
+  and the Logs page offers an absolute/relative time toggle plus drill-down links from Overview.
 - **Minimal logging by default**: request logs are metadata only (no request/response bodies), a
   `User-Agent` is truncated to 120 characters, a first-attempt success stores no extra attempt row, and
   history older than **3 days** is purged at boot and every local midnight. Both windows stay configurable
@@ -61,7 +68,7 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
 
 ## Requirements
 
-- Node.js **≥ 22.13** (flag-free `node:sqlite`; tested on Node 26)
+- Node.js **≥ 22.13** (flag-free `node:sqlite`; CI runs the suite on both the 22.13 floor and Node 24)
 - pnpm 10+ (the repo pins `pnpm@10.18.0` through `packageManager`)
 
 ## Quick start
@@ -76,7 +83,7 @@ pnpm dev              # API with watch mode (port 20125)
 pnpm dev:web          # dashboard dev server (proxies /admin and /v1)
 
 # before opening a pull request
-pnpm verify           # typecheck → unit tests → docs drift → checker self-tests → build → e2e
+pnpm verify           # typecheck → unit tests → docs drift → env-template parity → checker self-tests → commit lint → build → dist smoke → e2e
 ```
 
 Open <http://127.0.0.1:20125> → you are redirected to the dashboard login. Default password **`123456`**
@@ -196,8 +203,8 @@ scripts/e2e.ts      full end-to-end acceptance run
 ## Verification
 
 ```bash
-pnpm verify                 # one local gate mirroring CI (typecheck → test → check:docs → self-tests → build → test:e2e)
-pnpm verify --fast          # same gate without build + test:e2e (pre-commit loop)
+pnpm verify                 # one local gate mirroring CI (typecheck → test → check:docs → check:env-example → self-tests → lint:commits → build → smoke → test:e2e)
+pnpm verify --fast          # same gate without build + test:e2e (pre-commit loop; `smoke` prints SKIP without dist/)
 pnpm typecheck              # server + dashboard + tests/scripts type checks
 pnpm test                   # vitest unit suite (crypto, repos, stats, SSE, normalization, tooling)
 pnpm check:docs             # doc drift: env vars, routes, settings, .env.example and documented defaults
@@ -205,41 +212,53 @@ pnpm check:env-example      # .env.example ↔ src/config.ts parity only
 pnpm test:e2e               # boots a real server + mock providers; full acceptance suite
 pnpm test:live              # smoke-tests a real provider (skips when it answers 429)
 pnpm build                  # dist/ + web/dist/
+pnpm smoke                  # boots dist/src/index.js: /health 200, /dashboard 302 → /login, clean SIGTERM
 pnpm self-test:docs         # negative self-tests for the docs/env checkers
 pnpm self-test:commits      # negative self-tests for the commit-message linter
 pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check + PNG screenshots
 ```
 
-`pnpm verify` stops at the first failing stage, prints a per-stage timing line and exits non-zero; CI runs the
-same checks in separate jobs (`Commit messages`, `Lint & test`, `Build & e2e`) plus a `windows-latest` leg
-(`Windows checks`) that catches the pnpm-shim and line-ending failures a Linux-only CI cannot see.
+`pnpm verify` stops at the first failing stage, prints a per-stage timing line and exits non-zero. Every stage
+has a budget mirroring CI's `timeout-minutes`, and `SIGINT`/`SIGTERM` are forwarded to the running child, so
+Ctrl-C cannot leave an e2e server on the fixed ports. The `lint:commits` stage prints an explicit SKIP when the
+checkout has no `origin/main` ref.
+
+CI calls the same gate instead of repeating the command list in YAML: the required `Lint & test` job runs
+`pnpm verify --fast` on the documented Node 22.13 floor, an extra `Node 24 checks` job runs the same gate on
+Node 24, the `Build & e2e` job runs the full `pnpm verify`, and a `windows-latest` leg
+(`Windows checks`) runs the same fast gate plus `pnpm build` to catch the pnpm-shim and line-ending failures a
+Linux-only CI cannot see. The `dist/` smoke test is `scripts/smoke-dist.ts` (`pnpm smoke`), shared by the local
+gate and CI.
 
 The enforcement scripts ship negative self-tests: `--self-test` builds throw-away fixture trees/commits and
 requires every known bad input (undocumented env var/route/setting, missing route, bad `.env.example` entry,
 contradicting documented default, bad commit type, uppercase description, trailing period, missing
-`BREAKING CHANGE:` footer, empty range, unknown `--single` sha) to be rejected. CI runs them, so a silently
-disabled check cannot pass.
+`BREAKING CHANGE:` footer, empty range, unknown `--single` sha, tooling-prefixed PR title) to be rejected. CI
+runs them, so a silently disabled check cannot pass. `--self-test-invert <case>` flips one case on purpose and
+must exit non-zero — that proves the self-test can fail; a misspelled case name fails and lists the valid names.
 
 ### Scripts reference
 
 | Command | Purpose | Env knobs / flags |
 | --- | --- | --- |
 | `pnpm dev` / `pnpm start` | Run the server from source / from `dist/` | `HOST`, `PORT`, `DATA_DIR`, `LOG_LEVEL`, `WEB_DIST_DIR` |
+| `pnpm smoke` | Boot `dist/src/index.js` and assert health, the `/dashboard` gate and a clean `SIGTERM` | SKIPs (exit 0) when `dist/` is absent |
 | `pnpm mock` | Standalone mock upstream | `MOCK_PORT` (20196), `MOCK_NAME` (`mock`), `MOCK_KEY` (`sk-dummy-123`) |
 | `pnpm test:e2e` | Full acceptance run | `E2E_PORT` (20197), `E2E_MOCK_A_PORT` (20196), `E2E_MOCK_B_PORT` (20195), `E2E_ALT_PORT` (free port), `E2E_REQUEST_TIMEOUT_MS` (30000) |
-| `pnpm test:live` | Smoke test a real provider | `LIVE_PORT` (20194), `LIVE_UPSTREAM`/`E2E_UPSTREAM`, `LIVE_KEY`/`E2E_UPSTREAM_KEY`, `LIVE_MODEL`, `LIVE_VISION_MODEL` |
+| `pnpm test:live` | Smoke test a real provider | `LIVE_PORT` (20194), `LIVE_UPSTREAM`/`E2E_UPSTREAM`, `LIVE_KEY`/`E2E_UPSTREAM_KEY`, `LIVE_MODEL`, `LIVE_VISION_MODEL`, `LIVE_REQUEST_TIMEOUT_MS` (60000) |
 | `pnpm exec tsx scripts/screenshots.ts` | Chrome/CDP UI check + screenshots | `CHROME_PATH`; `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193), `--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` |
-| `pnpm check:docs` / `pnpm check:env-example` | Documentation and env-template drift | `--self-test` |
-| `pnpm lint:commits` | Conventional Commits check | `<base-sha> <head-sha> "<pr title>"`, `--single <sha>`, `--self-test` |
+| `pnpm check:docs` / `pnpm check:env-example` | Documentation and env-template drift | `--self-test`, `--self-test-invert <case>` |
+| `pnpm lint:commits` | Conventional Commits check | `<base-sha> <head-sha> "<pr title>"`, `--single <sha>`, `--self-test`, `--self-test-invert <case>` |
 
 `pnpm test:e2e` is self-contained: it starts two deterministic mock upstreams (OpenAI + Anthropic surfaces,
-streaming, tools, vision, reasoning, injectable 429/5xx/delays) and verifies routing, rotation, failover,
+streaming, tools, vision, reasoning, injectable 429/5xx/3xx/delays) and verifies routing, rotation, failover,
 timeouts, byte fidelity, logging (exactly one row per request), auth, cookie flags, the brute-force guard,
 admin APIs and the built dashboard shell. It fails fast when a fixed port is occupied or a child exits before
 `/health`. Its SSE lifecycle checks wait for the endpoint's deterministic initial frame instead of sleeping.
 
 `pnpm test:live` talks to a real provider; when the provider answers `429` the affected probe is reported as
-**SKIP** instead of failing (decided from the upstream status, never from error text).
+**SKIP** instead of failing (decided from the upstream status, never from error text). Every call carries a
+`LIVE_REQUEST_TIMEOUT_MS` deadline, so a hung provider fails instead of wedging the run.
 
 `scripts/screenshots.ts` seeds demo data, drives headless Chrome over CDP, asserts each dashboard page
 renders its expected content and writes screenshots to `tmp/screenshots/`. It needs a Chrome/Chromium binary
@@ -251,13 +270,15 @@ instead of skipping. **No CI job runs the UI check** — a browser job is explic
 
 Development setup, coding standards and the enforced Conventional Commits convention are
 documented in [CONTRIBUTING.md](CONTRIBUTING.md). `main` is protected: open a pull request and
-wait for the required checks (`Commit messages`, `Lint & test`, `Build & e2e`) before merging.
+wait for the required checks (`Commit messages`, `Lint & test`, `Build & e2e`) before merging; the
+`Node 24 checks` job is informational.
 
 ```bash
 pnpm verify                           # the full CI-mirroring gate
 pnpm lint:commits                     # validate your branch's commits locally
 pnpm check:docs                       # env vars / routes / settings / .env.example vs the docs
 pnpm self-test:docs                   # prove the documentation checkers still fail on bad input
+pnpm smoke                            # boot the built server (SKIPs without dist/)
 node scripts/check-commit-messages.mjs origin/main HEAD "feat(gateway): example"
 node scripts/check-commit-messages.mjs --single "$(git rev-parse HEAD)"
 ```
@@ -269,6 +290,8 @@ Agents and automated contributors should read [AGENTS.md](AGENTS.md) first.
 [MIT](LICENSE) © 2026 Phạm Văn Định
 
 ## Security notes
+
+Report vulnerabilities privately — see [SECURITY.md](SECURITY.md); do not open a public issue.
 
 - Change the dashboard password and rotate the signing secret after first login (*Settings → Security*).
 - Gateway keys are stored as SHA-256 hashes; the plaintext is shown exactly once at creation.

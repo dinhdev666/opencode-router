@@ -4,6 +4,12 @@ import { Button } from './ui/Button';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
+  /**
+   * `page` (default) fills the viewport — used by the last-resort boundary in main.tsx.
+   * `section` renders inside the shell so the per-route boundary (WEB-12) keeps the
+   * sidebar, topbar and live connection available while a single page is broken.
+   */
+  layout?: 'page' | 'section';
 }
 
 interface ErrorBoundaryState {
@@ -34,8 +40,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   render(): ReactNode {
     const { message } = this.state;
     if (message === null) return this.props.children;
+    const section = this.props.layout === 'section';
     return (
-      <div className="flex min-h-screen items-center justify-center px-4 py-10">
+      <div className={section ? 'flex justify-center py-6' : 'flex min-h-screen items-center justify-center px-4 py-10'}>
         <div
           className="panel-solid w-full max-w-[32rem] p-5"
           role="alert"

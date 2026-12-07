@@ -2,7 +2,7 @@ import { useEffect, useId, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { Button } from './Button';
 import { IconButton } from './Button';
-import { useDialogFocus } from '../../lib/useDialogFocus';
+import { useDialogFocus, type DialogInitialFocus } from '../../lib/useDialogFocus';
 import { acquireBodyScrollLock } from '../../lib/scroll-lock';
 
 export type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
@@ -24,6 +24,8 @@ export interface ModalProps {
   size?: ModalSize;
   /** Blocks Escape/backdrop dismissal while a mutation is in flight. */
   busy?: boolean;
+  /** Initial focus target; see `useDialogFocus` (WEB-8). Defaults to `content`. */
+  initialFocus?: DialogInitialFocus;
 }
 
 export function Modal({
@@ -35,11 +37,13 @@ export function Modal({
   footer,
   size = 'md',
   busy = false,
+  initialFocus = 'content',
 }: ModalProps): ReactNode {
   const cardRef = useDialogFocus<HTMLDivElement>({
     open,
     onClose,
     escapeEnabled: !busy,
+    initialFocus,
   });
   const descriptionId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
 
@@ -116,6 +120,8 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps): ReactNode {
+  // WEB-8: a destructive confirmation opens on Cancel, never on the header Close, so a
+  // blind Enter cannot dismiss the dialog and leave the operator's intent ambiguous.
   return (
     <Modal
       open={open}
@@ -123,9 +129,10 @@ export function ConfirmDialog({
       title={title}
       size="sm"
       busy={loading}
+      initialFocus="cancel"
       footer={
         <>
-          <Button variant="ghost" onClick={onCancel} disabled={loading}>
+          <Button variant="ghost" onClick={onCancel} disabled={loading} data-dialog-initial-focus="cancel">
             {cancelLabel}
           </Button>
           <Button variant={tone === 'danger' ? 'danger' : 'primary'} onClick={onConfirm} loading={loading}>

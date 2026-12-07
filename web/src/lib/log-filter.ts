@@ -10,13 +10,19 @@ export const LOG_SURFACES = ['all', 'chat', 'responses', 'messages'] as const;
 export const LOG_OK_FILTERS = ['all', 'ok', 'error'] as const;
 export const LOG_STREAM_FILTERS = ['all', 'stream', 'buffered'] as const;
 export const LOG_RANGE_FILTERS = ['any', '15m', '1h', '24h', '7d'] as const;
+/** Time column rendering: relative ("3m ago") or the absolute timestamp. */
+export const LOG_TIME_MODES = ['relative', 'absolute'] as const;
 
 export type LogSurfaceFilter = (typeof LOG_SURFACES)[number];
 export type LogOkFilter = (typeof LOG_OK_FILTERS)[number];
 export type LogStreamFilter = (typeof LOG_STREAM_FILTERS)[number];
 export type LogRangeFilter = (typeof LOG_RANGE_FILTERS)[number];
+export type LogTimeMode = (typeof LOG_TIME_MODES)[number];
 
 export const DEFAULT_LOG_PAGE_SIZE = 25;
+
+/** Route of the filtered Logs view; drill-down links share this base. */
+export const LOGS_ROUTE = '/dashboard/logs';
 
 export const LOG_RANGE_MS: Record<Exclude<LogRangeFilter, 'any'>, number> = {
   '15m': 15 * 60_000,
@@ -38,6 +44,8 @@ export interface LogFilters {
   page: number;
   pageSize: number;
   liveTail: boolean;
+  /** Display preference, but URL-owned so a copied Logs link restores the full view. */
+  timeMode: LogTimeMode;
 }
 
 export const DEFAULT_LOG_FILTERS: LogFilters = {
@@ -52,6 +60,7 @@ export const DEFAULT_LOG_FILTERS: LogFilters = {
   page: 1,
   pageSize: DEFAULT_LOG_PAGE_SIZE,
   liveTail: false,
+  timeMode: 'relative',
 };
 
 function pickOption<T extends string>(value: string | null, allowed: readonly T[], fallback: T): T {
@@ -74,6 +83,7 @@ export function parseLogFilters(params: URLSearchParams): LogFilters {
     page: Number.isInteger(page) && page > 0 ? page : 1,
     pageSize: Number.isInteger(size) && size > 0 ? size : DEFAULT_LOG_PAGE_SIZE,
     liveTail: params.get('tail') === '1',
+    timeMode: pickOption(params.get('time'), LOG_TIME_MODES, 'relative'),
   };
 }
 
@@ -91,7 +101,17 @@ export function serializeLogFilters(filters: LogFilters): URLSearchParams {
   if (filters.page > 1) params.set('page', String(filters.page));
   if (filters.pageSize !== DEFAULT_LOG_PAGE_SIZE) params.set('size', String(filters.pageSize));
   if (filters.liveTail) params.set('tail', '1');
+  if (filters.timeMode !== 'relative') params.set('time', filters.timeMode);
   return params;
+}
+
+/**
+ * Absolute path of the Logs view for a filter state; cross-page drill-down links
+ * (Overview cards, Logs cells) build on the same serialisation the URL itself uses.
+ */
+export function logsHref(filters: LogFilters): string {
+  const query = serializeLogFilters(filters).toString();
+  return query ? `${LOGS_ROUTE}?${query}` : LOGS_ROUTE;
 }
 
 /** Query record accepted by `api.logs.list`; structural so no type import is needed. */

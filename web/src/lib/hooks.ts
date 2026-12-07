@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { isResourceStale } from './resource-state';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
+// Explicit `.js` extension: the Node-side unit tests (tsconfig.test.json, NodeNext) import
+// this module directly, unlike the bundler-resolved dashboard build.
+import { isResourceLoading, isResourceStale } from './resource-state.js';
 
 /* --------------------------------------------------------------- resources */
 
@@ -45,30 +56,35 @@ export function useResource<T>(
   const [nonce, setNonce] = useState(0);
   /** Dependency list that produced `data`; `null` until the first load settles. */
   const [loadedDeps, setLoadedDeps] = useState<ReadonlyArray<unknown> | null>(null);
-  const loadedOnce = useRef(false);
   const wasHidden = useRef(false);
   const visible = useDocumentVisible();
 
   const refresh = useCallback(() => setNonce((value) => value + 1), []);
 
   const stale = isResourceStale(loadedDeps, deps, data !== null);
+  /** WEB-2: exposed to consumers instead of the raw `loading` state. */
+  const loadingExposed = isResourceLoading(loading, refreshing, data !== null);
 
   useEffect(() => {
     if (!enabled) {
+      // A disabled resource owns no request: clear both flags, otherwise an abort leaves
+      // `refreshing` stuck true and the exposed `loading` would never settle (WEB-2).
       setLoading(false);
+      setRefreshing(false);
       return;
     }
     const controller = new AbortController();
     const requestDeps = deps;
     let active = true;
-    const first = !loadedOnce.current;
-    if (first) setLoading(true);
+    // WEB-2: the skeleton belongs to "no payload to render", not to "first request ever".
+    // A resource re-enabled after being switched off fetches again with `data === null`,
+    // and consumers that key their state on `loading` must see the skeleton, not "not found".
+    if (data === null) setLoading(true);
     else setRefreshing(true);
 
     loaderRef.current(controller.signal)
       .then((result) => {
         if (!active) return;
-        loadedOnce.current = true;
         setData(result);
         setLoadedDeps(requestDeps);
         setError(null);
@@ -110,56 +126,166 @@ export function useResource<T>(
   // Stable identity: consumers that memoise on this object must not re-render on
   // every parent render that produced no new payload.
   return useMemo(
-    () => ({ data, error, loading, refreshing, stale, refresh, setData }),
-    [data, error, loading, refreshing, stale, refresh],
+    () => ({ data, error, loading: loadingExposed, refreshing, stale, refresh, setData }),
+    [data, error, loadingExposed, refreshing, stale, refresh],
   );
 }
 
 /* --------------------------------------------------------------- visibility */
 
+/**
+ * WEB-18: one module-level visibility store serves every consumer. A full Logs page
+ * mounts a relative-time cell per row, and a `visibilitychange` listener (plus a state
+ * update) per cell is avoidable overhead. `document` is only touched inside `subscribe`,
+ * so importing this module stays safe under SSR and in the node vitest environment.
+ */
+const visibilitySubscribers = new Set<() => void>();
+let visibilityBound = false;
+let visibilityValue = true;
+
+function readVisible(): boolean {
+  return typeof document === 'undefined' ? visibilityValue : !document.hidden;
+}
+
+function onVisibilityChange(): void {
+  const next = readVisible();
+  if (next === visibilityValue) return;
+  visibilityValue = next;
+  for (const listener of [...visibilitySubscribers]) listener();
+}
+
+function subscribeVisibility(listener: () => void): () => void {
+  if (!visibilityBound && typeof document !== 'undefined') {
+    visibilityValue = readVisible();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    visibilityBound = true;
+  }
+  visibilitySubscribers.add(listener);
+  return () => {
+    visibilitySubscribers.delete(listener);
+  };
+}
+
 /** Tracks `document.hidden` so polling can pause while the tab is in the background. */
 export function useDocumentVisible(): boolean {
-  const [visible, setVisible] = useState(() => (typeof document === 'undefined' ? true : !document.hidden));
-  useEffect(() => {
-    const onChange = (): void => setVisible(!document.hidden);
-    document.addEventListener('visibilitychange', onChange);
-    return () => document.removeEventListener('visibilitychange', onChange);
-  }, []);
-  return visible;
+  return useSyncExternalStore(subscribeVisibility, readVisible, () => true);
 }
 
 /* ------------------------------------------------------------------ timers */
 
+interface IntervalTicker {
+  listeners: Set<() => void>;
+  /** Shared clock value published to every `useNow` consumer of this interval. */
+  now: number;
+  timer: number | null;
+  /** Set while the tab is hidden so the first visible event can catch up exactly once. */
+  wasHidden: boolean;
+}
+
+/** WEB-18: one ticker per interval value, so 50 relative timestamps share one timer. */
+const tickers = new Map<number, IntervalTicker>();
+let tickersBound = false;
+let serverNow: number | null = null;
+
+function tickerFor(intervalMs: number): IntervalTicker {
+  const existing = tickers.get(intervalMs);
+  if (existing) return existing;
+  const created: IntervalTicker = { listeners: new Set(), now: Date.now(), timer: null, wasHidden: false };
+  tickers.set(intervalMs, created);
+  return created;
+}
+
+function emitTicker(ticker: IntervalTicker): void {
+  ticker.now = Date.now();
+  for (const listener of [...ticker.listeners]) listener();
+}
+
+function startTicker(intervalMs: number, ticker: IntervalTicker): void {
+  if (ticker.timer !== null || typeof window === 'undefined') return;
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
+  ticker.timer = window.setInterval(() => emitTicker(ticker), intervalMs);
+}
+
+function stopTicker(ticker: IntervalTicker): void {
+  if (ticker.timer === null) return;
+  window.clearInterval(ticker.timer);
+  ticker.timer = null;
+}
+
+/** Hidden tabs stop every shared ticker and catch up in a single update on return. */
+function onTickerVisibility(): void {
+  const visible = readVisible();
+  for (const [intervalMs, ticker] of tickers) {
+    if (!visible) {
+      if (ticker.timer !== null) {
+        ticker.wasHidden = true;
+        stopTicker(ticker);
+      }
+      continue;
+    }
+    if (!ticker.wasHidden) continue;
+    ticker.wasHidden = false;
+    emitTicker(ticker);
+    startTicker(intervalMs, ticker);
+  }
+}
+
+function bindTickers(): void {
+  if (tickersBound) return;
+  tickersBound = true;
+  // Kept for the lifetime of the page: the store already owns a single DOM listener.
+  subscribeVisibility(onTickerVisibility);
+}
+
+/** Subscribes a consumer to the shared ticker for `intervalMs`. */
+function subscribeTicker(intervalMs: number, listener: () => void): () => void {
+  bindTickers();
+  const ticker = tickerFor(intervalMs);
+  const first = ticker.listeners.size === 0;
+  ticker.listeners.add(listener);
+  if (first) {
+    // A fresh consumer must not inherit the timestamp captured by a previous, unmounted
+    // one, and a ticker that starts while the tab is hidden must catch up on return.
+    ticker.wasHidden = !readVisible();
+    ticker.now = Date.now();
+    if (!ticker.wasHidden) startTicker(intervalMs, ticker);
+  }
+  return () => {
+    ticker.listeners.delete(listener);
+    if (ticker.listeners.size === 0) stopTicker(ticker);
+  };
+}
+
+function getServerNow(): number {
+  // Stable for the lifetime of a server render so hydration sees one consistent value.
+  if (serverNow === null) serverNow = Date.now();
+  return serverNow;
+}
+
 /**
  * Repeating timer that pauses while the tab is hidden and fires once when it becomes
  * visible again, so countdowns and relative timestamps are correct on return without
- * rendering a background tab every second.
+ * rendering a background tab every second. Consumers with the same `ms` share one timer.
  */
 export function useInterval(callback: () => void, ms: number | null): void {
   const callbackRef = useRef(callback);
   callbackRef.current = callback;
-  const visible = useDocumentVisible();
-  const wasHidden = useRef(false);
   useEffect(() => {
-    if (ms === null || ms <= 0) return;
-    if (!visible) {
-      wasHidden.current = true;
-      return;
-    }
-    if (wasHidden.current) {
-      wasHidden.current = false;
-      callbackRef.current();
-    }
-    const id = window.setInterval(() => callbackRef.current(), ms);
-    return () => window.clearInterval(id);
-  }, [ms, visible]);
+    if (ms === null || !Number.isFinite(ms) || ms <= 0) return;
+    return subscribeTicker(ms, () => callbackRef.current());
+  }, [ms]);
 }
 
 /** Ticking clock used by relative timestamps and cooldown countdowns. */
 export function useNow(intervalMs = 1000): number {
-  const [now, setNow] = useState(() => Date.now());
-  useInterval(() => setNow(Date.now()), intervalMs);
-  return now;
+  const subscribe = useCallback((onChange: () => void) => subscribeTicker(intervalMs, onChange), [intervalMs]);
+  const getSnapshot = useCallback(() => tickerFor(intervalMs).now, [intervalMs]);
+  const shared = useSyncExternalStore(subscribe, getSnapshot, getServerNow);
+  // The shared clock outlives its consumers, so a consumer that mounts after the ticker
+  // went idle would read that older timestamp for the first commit. Never report a time
+  // earlier than this consumer's own mount; the next tick publishes the shared clock.
+  const [mountedAt] = useState(() => Date.now());
+  return Math.max(shared, mountedAt);
 }
 
 export function useDebounced<T>(value: T, delayMs = 300): T {

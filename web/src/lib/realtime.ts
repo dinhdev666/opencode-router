@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, eventStreamUrl } from './api';
-import { createPollFlightGuard, createPollOrderGuard, isLiveAt, nextRetryDelay } from './realtime-policy';
+import { createPollFlightGuard, createPollOrderGuard, createRetryBackoff, isLiveAt } from './realtime-policy';
 import type { LiveStats, ProviderUpdateEvent, RequestEndEvent, RequestLog, RequestStartEvent } from './types';
 
 export type RealtimeMode = 'off' | 'connecting' | 'sse' | 'poll';
@@ -62,7 +62,8 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
     let source: EventSource | null = null;
     let retryTimer: number | null = null;
     let pollTimer: number | null = null;
-    let retryAttempt = 0;
+    /** Reconnect schedule; reset by a successful stream **or** fallback poll (WEB-17). */
+    const retry = createRetryBackoff();
     /** Ownership of the fallback poll's in-flight flag (W8): a slow response must not stack. */
     const pollFlight = createPollFlightGuard();
     let pollController: AbortController | null = null;
@@ -112,6 +113,9 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
             ? data.errorsLast60s
             : data.series.filter((point) => now - point.t <= 60_000).reduce((sum, point) => sum + point.errors, 0);
         publish({ activeRequests: data.activeRequests, requestsLast60s, errorsLast60s, at: now });
+        // WEB-17: the router just answered, so the next SSE retry is the cheap one
+        // (15 s) again instead of the escalated delay a previous outage had built up.
+        retry.reset();
       } catch {
         /* the next tick retries; a hard 401 already redirects through the api layer */
       } finally {
@@ -149,8 +153,7 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
       if (disposed || retryTimer !== null) return;
       // Exponential backoff with jitter: a router that is down must not collect a
       // synchronised retry storm from every open dashboard tab.
-      const delay = nextRetryDelay(retryAttempt);
-      retryAttempt += 1;
+      const delay = retry.next();
       retryTimer = window.setTimeout(() => {
         retryTimer = null;
         connect();
@@ -172,7 +175,7 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
 
       stream.addEventListener('open', () => {
         if (disposed) return;
-        retryAttempt = 0;
+        retry.reset();
         pollingWanted = false;
         setMode('sse');
         stopPolling();

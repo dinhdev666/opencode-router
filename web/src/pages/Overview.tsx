@@ -29,6 +29,7 @@ import { useReadiness, useRealtimeState } from '../lib/readiness';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { api } from '../lib/api';
 import { isSuccessRatePlaceholder, successRateValue } from '../lib/stats-view';
+import { DEFAULT_LOG_FILTERS, logsHref, type LogFilters } from '../lib/log-filter';
 import {
   formatCompact,
   formatCountdown,
@@ -61,6 +62,14 @@ const WINDOW_BUCKET_MS: Record<StatsWindow, number> = {
 
 function activityLabel(item: ActivityItem): string {
   return item.title;
+}
+
+/**
+ * WEB-19: cross-page drill-down. The link uses the same filter serialiser the Logs URL
+ * owns, so "model X had 400 errors" becomes one click instead of a dead end.
+ */
+function logsLink(patch: Partial<LogFilters>): string {
+  return logsHref({ ...DEFAULT_LOG_FILTERS, ...patch, liveTail: false });
 }
 
 function feedBuckets(feed: RequestLog[], bucketMs: number): StatsSeriesPoint[] {
@@ -366,20 +375,26 @@ export function OverviewPage(): ReactNode {
             <ul className="space-y-2.5">
               {topModels.slice(0, 7).map((model) => (
                 <li key={model.model}>
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="mono min-w-0 truncate t-fg" title={model.model}>
-                      {model.model}
-                    </span>
-                    <span className="flex-none text-[11.5px] t-muted num">
-                      {formatNumber(model.requests)} · {formatCompact(model.tokens)} tok
-                    </span>
-                  </div>
-                  <div className="mt-1.5 h-1.5 overflow-hidden rounded-full" style={{ background: 'var(--accent-soft)' }}>
-                    <div
-                      className="h-full rounded-full"
-                      style={{ width: `${(model.requests / maxModelRequests) * 100}%`, background: 'var(--fg)', opacity: 0.75 }}
-                    />
-                  </div>
+                  <Link
+                    to={logsLink({ model: model.model })}
+                    className="block rounded-lg px-1.5 py-1 transition-colors hover:bg-[var(--accent-soft)]"
+                    title={`Filter logs by ${model.model}`}
+                  >
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="mono min-w-0 truncate t-fg">
+                        {model.model}
+                      </span>
+                      <span className="flex-none text-[11.5px] t-muted num">
+                        {formatNumber(model.requests)} · {formatCompact(model.tokens)} tok
+                      </span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 overflow-hidden rounded-full" style={{ background: 'var(--accent-soft)' }}>
+                      <div
+                        className="h-full rounded-full"
+                        style={{ width: `${(model.requests / maxModelRequests) * 100}%`, background: 'var(--fg)', opacity: 0.75 }}
+                      />
+                    </div>
+                  </Link>
                 </li>
               ))}
             </ul>
@@ -510,15 +525,21 @@ export function OverviewPage(): ReactNode {
           ) : (
             <ul className="space-y-1">
               {(stats?.recentErrors ?? []).map((error, index) => (
-                <li key={`${error.ts}-${index}`} className="rounded-lg px-2 py-2 transition-colors hover:bg-[var(--accent-soft)]">
-                  <div className="flex items-center gap-2">
-                    <HttpStatusPill status={error.status} ok={false} />
-                    <span className="mono min-w-0 flex-1 truncate t-fg">{error.errorCode ?? 'upstream_error'}</span>
-                    <span className="flex-none text-[11px] t-subtle num"><RelativeTime ts={error.ts} /></span>
-                  </div>
-                  <p className="hint mt-1 line-clamp-2">
-                    {error.providerName ?? 'unknown provider'} · {error.model ?? 'unknown model'} · {error.errorMessage ?? 'no message'}
-                  </p>
+                <li key={`${error.ts}-${index}`}>
+                  <Link
+                    to={logsLink({ ok: 'error', ...(error.model ? { model: error.model } : {}) })}
+                    className="block rounded-lg px-2 py-2 transition-colors hover:bg-[var(--accent-soft)]"
+                    title="Open these errors in Logs"
+                  >
+                    <div className="flex items-center gap-2">
+                      <HttpStatusPill status={error.status} ok={false} />
+                      <span className="mono min-w-0 flex-1 truncate t-fg">{error.errorCode ?? 'upstream_error'}</span>
+                      <span className="flex-none text-[11px] t-subtle num"><RelativeTime ts={error.ts} /></span>
+                    </div>
+                    <p className="hint mt-1 line-clamp-2">
+                      {error.providerName ?? 'unknown provider'} · {error.model ?? 'unknown model'} · {error.errorMessage ?? 'no message'}
+                    </p>
+                  </Link>
                 </li>
               ))}
             </ul>

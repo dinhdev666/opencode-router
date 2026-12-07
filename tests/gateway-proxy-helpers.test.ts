@@ -7,6 +7,7 @@ import {
   nextBoundary,
   parseRetryAfter,
   parseUpstreamResponseMaxBytes,
+  preBodyWriteFailureStatus,
   retryAfterMs,
   retryAfterSeconds,
   rewriteSseFrame,
@@ -218,6 +219,19 @@ describe('bodyReadFailureStatus (GW-03)', () => {
   it('keeps 504 for a timeout', () => {
     expect(bodyReadFailureStatus(200, true)).toBe(504);
     expect(bodyReadFailureStatus(500, true)).toBe(504);
+  });
+});
+
+describe('preBodyWriteFailureStatus (G17)', () => {
+  it('G17: maps a pre-body write failure on a 2xx upstream to 502', () => {
+    expect(preBodyWriteFailureStatus(200)).toBe(502);
+    expect(preBodyWriteFailureStatus(204)).toBe(502);
+    expect(preBodyWriteFailureStatus(301)).toBe(502);
+  });
+
+  it('G17: keeps an upstream status that is already an error', () => {
+    expect(preBodyWriteFailureStatus(400)).toBe(400);
+    expect(preBodyWriteFailureStatus(503)).toBe(503);
   });
 });
 

@@ -1,0 +1,54 @@
+name: Feature request
+description: Propose a new capability, API surface or workflow.
+title: 'feat: '
+labels: ['enhancement']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project protects a frozen contract: gateway payload pass-through fidelity,
+        one log row per client request, and secret handling are documented in
+        [AGENTS.md](../blob/main/AGENTS.md) and [docs/SPEC.md](../blob/main/docs/SPEC.md).
+        Requests that change them need a contract discussion first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you unable to do today, and why does it matter?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: The behaviour, API shape or UI you would like. Mention the affected surface (`/v1/*`, admin API, dashboard, scripts).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing settings, provider configuration or workarounds you tried.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Gateway (`/v1/*`)
+        - Admin API / dashboard
+        - Database or retention
+        - Scripts / CI / tooling
+        - Documentation
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I understand a contract change needs a docs/SPEC.md update in the same pull request.
+          required: false

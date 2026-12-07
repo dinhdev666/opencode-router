@@ -38,6 +38,7 @@ for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}
 | 401 | `missing_api_key` | no `Authorization: Bearer`/`x-api-key` header (non-Bearer schemes count as missing) |
 | 401 | `no_api_key_configured` | no gateway key exists yet → create one in the dashboard |
 | 401 | `invalid_api_key` | unknown, disabled or revoked key |
+| 429 | `too_many_requests` | authentication-failure throttle: this IP sent too many rejected requests (carries `Retry-After`; no Logs row is written) |
 | 400 | `model_required` | request body has no `model` |
 | 400 | `invalid_stream` | `stream` is present but not a boolean (`"true"`, `1`, …) |
 | 404 | `model_not_found` | model missing/disabled in the registry |
@@ -49,17 +50,29 @@ for chat/responses, Anthropic style `{"type":"error","error":{"type","message"}}
 | 429 | `all_providers_rate_limited` | every attempt hit a rate limit (carries `Retry-After`) |
 | 502 | `all_providers_failed` | every attempt failed (network/5xx) |
 | 502 | `upstream_body_failed` | a `2xx` upstream body could not be read (truncated/RST) |
+| 502 | `upstream_not_streaming` | a streaming request got a `2xx` upstream body that is not `text/event-stream` |
+| 502 | `upstream_unexpected_stream` | a buffered request got a `2xx` upstream body that is `text/event-stream` |
+| 502 | `response_write_failed` | the upstream response could not be written to the client before any byte was sent |
 | 502 | `upstream_frame_too_large` | an unterminated SSE frame exceeded the 1 MiB cap |
 | 502 | `upstream_response_too_large` | a buffered response exceeded `upstream_response_max_bytes` |
 | 502 | `invalid_provider_credentials` | the stored provider key cannot be encoded as an HTTP header value |
 | 504 | `upstream_timeout` | every candidate timed out (aggregated after exhaustion) |
 | 499 | `client_stalled` | logged only: the client stopped reading and the drain wait expired |
 
-The router retries the next provider for `408`, `409`, `425`, `429`, every `5xx` (incl. `529`) and
-network/timeout errors, up to the configured retry budget (Dashboard → Settings → Routing). A timed-out
+The router retries the next provider for `408`, `409`, `425`, `429`, every `5xx` (incl. `529`),
+network/timeout errors, an unreadable or shape-mismatched `2xx` body (`upstream_body_failed`,
+`upstream_not_streaming`, `upstream_unexpected_stream`) and a `404` for a synced model answered by a provider
+that does not own it — in that last case the owner is tried next and remembered for a short TTL without
+cooling the answering provider down. Retries run up to the configured retry budget
+(Dashboard → Settings → Routing). A timed-out
 attempt is logged, cools its provider down and fails over like any other retryable failure; the
 `504 upstream_timeout` is only returned after all candidates are exhausted. Client errors
-(`400/401/403/404/422`) are returned immediately without burning other providers.
+(`400/401/403/404/422`, other than the model-ownership `404` above) are returned immediately without burning
+other providers. When every attempt carried the same specific code, the aggregate keeps it (for example
+`invalid_provider_credentials`) instead of the generic `all_providers_failed`.
+
+Rejected credentials are throttled per client IP (20 failures, refilling 1/s): past that budget the router
+answers `429 too_many_requests` with `Retry-After` and deliberately writes **no** `request_logs` row.
 
 Unknown `/v1/*` paths (and bare `/v1`) require a valid gateway key, are logged as one `request_logs` row and
 answer `404` with code `unknown_endpoint` in the surface-appropriate error envelope. A known path called with
@@ -113,8 +126,13 @@ curl http://127.0.0.1:20125/v1/chat/completions \
 
 - `reasoning_effort`: `none | minimal | low | medium | high | xhigh | max`, normalized to the closest effort the
   selected model supports. Removed automatically for non-reasoning models.
-- Streaming: the gateway injects `stream_options.include_usage = true` when absent, so token usage is always
-  visible to clients and recorded in the Logs tab.
+- Streaming: the gateway injects `stream_options.include_usage = true` only when the client did not set
+  `stream_options`/`include_usage` at all, so token usage is always
+  visible to clients and recorded in the Logs tab. An explicit `include_usage: false` is forwarded unchanged
+  and the Logs row records `0` tokens.
+- A `2xx` upstream whose body is not the negotiated shape fails over: a streaming request needs
+  `text/event-stream` (`502 upstream_not_streaming` otherwise) and a buffered request must not receive an
+  event stream (`502 upstream_unexpected_stream`).
 
 ## `POST /v1/responses`
 
@@ -146,7 +164,9 @@ curl http://127.0.0.1:20125/v1/messages \
 
 ## `POST /v1/messages/count_tokens`
 
-Pass-through to the provider's token counter. Returns `{"input_tokens": <number>}`.
+Pass-through to the provider's token counter. Returns `{"input_tokens": <number>}`. A client-supplied
+`stream` field is removed before the request is forwarded, and the counted tokens are **not** recorded as
+generation usage on the log row (the row itself still exists, with `0` tokens).
 
 ## `GET /v1/models`
 
@@ -175,6 +195,11 @@ Lists the enabled models from the registry in OpenAI format, enriched with capab
 
 `GET /v1/models/:id` returns a single entry or `404 model_not_found`.
 
+When the request carries a non-empty `anthropic-version` header (as the Anthropic SDK does), both routes
+answer the Anthropic shape instead: the list becomes
+`{"data":[{"type":"model","id","display_name","created_at"}],"first_id","last_id","has_more":false,"has_next_page":false}`
+and `GET /v1/models/:id` returns the single model object.
+
 Like every other `/v1/*` request, `GET /v1/models` and `GET /v1/models/:id` write one `request_logs` row per
 request (successes and rejections alike).
 
@@ -194,7 +219,8 @@ arrive from the upstream provider (`Cache-Control: no-cache`, `X-Accel-Buffering
 only to extract token usage and to strip provider-internal `x_opencode` metadata, so invalid UTF-8 and a
 leading BOM reach the client unchanged. Every blank-line frame boundary is recognized (`\n\n`, `\r\n\r\n`,
 `\r\n\n`, `\n\r\n`, `\r\r`), and a frame with several `data:` lines is decoded as one payload so multi-line
-`x_opencode` objects are stripped too.
+`x_opencode` objects are stripped too. Usage extraction accepts the same line endings, so a bare-CR frame is
+parsed exactly like an LF frame.
 
 `request_timeout_ms` (Dashboard → Settings → Routing) is a total deadline that covers the streamed body, and
 `stream_idle_timeout_ms` (default 120000, min 1000) cuts off an upstream that goes silent between reads. The

@@ -81,7 +81,15 @@ const control: Control = {
   served: 0,
   total: 0,
 };
+/** Cap for the diagnostic list: `/__control` only ever returns the last 5 entries. */
+const AUTH_FAILURE_LIMIT = 20;
 const authFailures: string[] = [];
+
+/** Records one rejected credential, keeping the array bounded (T18). */
+function recordAuthFailure(message: string): void {
+  authFailures.push(message);
+  if (authFailures.length > AUTH_FAILURE_LIMIT) authFailures.shift();
+}
 
 function json(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
@@ -602,6 +610,8 @@ const server = createServer(async (req, res) => {
         control.omitUsage = false;
         control.chatStreamXOpencode = false;
         control.frameTerminator = '\n\n';
+        // T18: a reset is a clean slate, so the credential-failure view must not be stale.
+        authFailures.length = 0;
       }
       if (body.failAfter !== undefined) control.failAfter = body.failAfter;
       if (body.alwaysStatus !== undefined) control.alwaysStatus = body.alwaysStatus;
@@ -619,7 +629,7 @@ const server = createServer(async (req, res) => {
     const authorized =
       req.headers.authorization === `Bearer ${KEY}` || req.headers['x-api-key'] === KEY;
     if (!authorized) {
-      authFailures.push(`missing/invalid key on ${path}`);
+      recordAuthFailure(`missing/invalid key on ${path}`);
       json(res, 401, { error: { message: 'Invalid API key (mock)', type: 'authentication_error', code: 'invalid_api_key' } });
       return;
     }

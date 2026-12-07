@@ -21,6 +21,7 @@
  * Usage:
  *   pnpm check:docs
  *   tsx scripts/check-docs.ts --self-test
+ *   tsx scripts/check-docs.ts --self-test-invert <fixture name>   # must fail
  */
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,10 +41,19 @@ const ADMIN_PREFIX = '/admin/api';
 const AREA_PATHS = new Set(['/v1', '/v1/', '/admin/api', '/admin/api/']);
 /** Fastify HTTP methods accepted in a route registration. */
 const ROUTE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'ALL', 'HEAD', 'OPTIONS']);
-/** `.env.example` entries that are runtime variables, not `loadConfig()` inputs. */
-const ENV_EXAMPLE_RUNTIME_KEYS = new Set(['NODE_ENV']);
-/** `docs/SPEC.md` must document at least this many env defaults or the table parser broke. */
-const MIN_DOCUMENTED_DEFAULTS = 4;
+/**
+ * `.env.example` entries that are runtime variables, not `loadConfig()` inputs.
+ * Defined here (not in `check-env-example.ts`) so `pnpm check:docs` and
+ * `pnpm check:env-example` cannot disagree about the allow-list.
+ */
+export const RUNTIME_ONLY_ENV_KEYS = new Set(['NODE_ENV']);
+/**
+ * `docs/SPEC.md` must document at least this many env defaults or the table parser broke.
+ * Exported so both documented entry points (`check:docs`, `check:env-example`) share it.
+ */
+export const MIN_DOCUMENTED_DEFAULTS = 4;
+/** Name of the `src/config.ts` constant holding the `TRUST_PROXY` code default. */
+const TRUST_PROXY_DEFAULT_CONSTANT = 'TRUST_PROXY_DEFAULT';
 /**
  * `docs/SPEC.md` must document at least this many setting defaults or the
  * "Settings keys with defaults" list was renamed/reflowed and the comparison went blind.
@@ -213,9 +223,23 @@ export function collectConfigDefaults(root = ROOT): Map<string, string | boolean
     if (declared) defaults.set(declared[1]!, value);
   }
 
-  // `envTrustProxy()` derives a boolean from a hand-written allow/deny list, so the
-  // documented `false` default cannot be read off a `??` expression.
-  if (!defaults.has('TRUST_PROXY') && /return false;/.test(text)) defaults.set('TRUST_PROXY', false);
+  // `envTrustProxy()` derives `TRUST_PROXY` from an allow/deny list, so its default cannot
+  // be read off a `??` expression. Read the exported `TRUST_PROXY_DEFAULT` constant
+  // instead: the old `/return false;/` heuristic kept reporting `false` after a real
+  // change of the default, so documented drift could pass unnoticed.
+  if (!defaults.has('TRUST_PROXY')) {
+    const declared = new RegExp(
+      `(?:export\\s+)?const\\s+${TRUST_PROXY_DEFAULT_CONSTANT}(?:\\s*:[^=;\\n]+)?\\s*=\\s*([^;\\n]+)`,
+    ).exec(text);
+    const value = declared ? literal(declared[1]!.trim()) : undefined;
+    if (value !== undefined) defaults.set('TRUST_PROXY', value);
+    else if (/process\.env\.TRUST_PROXY/.test(text)) {
+      // A scanner that cannot read a documented default is broken, not a clean tree.
+      throw new Error(
+        `TRUST_PROXY is read by ${CONFIG_FILE} but the ${TRUST_PROXY_DEFAULT_CONSTANT} default could not be parsed`,
+      );
+    }
+  }
 
   return new Map([...defaults.entries()].sort(([left], [right]) => left.localeCompare(right)));
 }
@@ -492,11 +516,15 @@ export function runCheck(root = ROOT): CheckResult {
   }
 
   const envExample = loadEnvExample(root);
+  // Hoisted (T24): the parity comparison asks for a config default per documented row,
+  // so re-parsing `src/config.ts` per lookup re-read the file up to a dozen times.
+  const configDefaults = collectConfigDefaults(root);
+  const documentedDefaults = collectDocumentedDefaults(docText);
   const parity = checkEnvExampleParity(envExample, envUsage.keys(), {
-    configDefault: (name) => collectConfigDefaults(root).get(name),
-    documentedDefaults: collectDocumentedDefaults(docText),
+    configDefault: (name) => configDefaults.get(name),
+    documentedDefaults,
     requireDocumentedDefaults: MIN_DOCUMENTED_DEFAULTS,
-    allowExtraKeys: ENV_EXAMPLE_RUNTIME_KEYS,
+    allowExtraKeys: RUNTIME_ONLY_ENV_KEYS,
   });
   findings.push(...parity.findings);
 
@@ -531,12 +559,15 @@ const envInt = (name: string, fallback: number): number => fallback;
 const fixtureFlag = process.env.FIXTURE_FLAG;
 const fixturePort = process.env.FIXTURE_PORT;
 const fixtureRetries = process.env.FIXTURE_RETRIES;
+const trustProxy = (process.env.TRUST_PROXY ?? '').trim();
+export const TRUST_PROXY_DEFAULT = false;
 export const config = {
   flag: envBool(fixtureFlag, false),
   port: envInt(fixturePort, 1234),
   retries: envInt(fixtureRetries, 3),
   logLevel: process.env.FIXTURE_LOG_LEVEL ?? 'info',
   secret: process.env.FIXTURE_SECRET ?? '',
+  trustProxy: trustProxy.length > 0 ? true : TRUST_PROXY_DEFAULT,
 };
 `,
   'src/server.ts': `export const production = process.env.NODE_ENV === 'production';
@@ -554,6 +585,7 @@ FIXTURE_PORT=1234
 FIXTURE_RETRIES=3
 FIXTURE_LOG_LEVEL=info
 FIXTURE_SECRET=
+TRUST_PROXY=false
 NODE_ENV=production
 `,
   'docs/SPEC.md': `# Fixture contract
@@ -567,6 +599,7 @@ Environment variables (\`src/config.ts\`):
 | \`FIXTURE_RETRIES\` | \`3\` | Fixture retry budget |
 | \`FIXTURE_LOG_LEVEL\` | \`info\` | Fixture log level |
 | \`FIXTURE_SECRET\` | \`\` | Fixture secret |
+| \`TRUST_PROXY\` | \`false\` | Fixture trust-proxy default (read from \`TRUST_PROXY_DEFAULT\`) |
 | \`NODE_ENV\` | \`production\` | Runtime mode read by \`src/server.ts\` |
 
 Settings keys with defaults: \`fixture_setting\` (\`1\`).
@@ -696,6 +729,14 @@ export function createDocCheckFixtures(): DocCheckFixture[] {
       expectClean: false,
       mutate: (root) => replace(root, 'docs/SPEC.md', 'Settings keys with defaults: `fixture_setting` (`1`).\n', ''),
     },
+    {
+      // T15: the documented `TRUST_PROXY` default must come from the exported constant,
+      // so flipping the code default while the docs keep `false` is real drift.
+      name: 'TRUST_PROXY code default flipped',
+      expectClean: false,
+      mutate: (root) =>
+        replace(root, 'src/config.ts', 'export const TRUST_PROXY_DEFAULT = false;', 'export const TRUST_PROXY_DEFAULT = true;'),
+    },
   ];
 }
 
@@ -713,6 +754,18 @@ export function runSelfTest(
 ): { failures: string[]; cases: number } {
   const failures: string[] = [];
   const fixtures = createDocCheckFixtures();
+  // T5: an unknown case name used to invert nothing and still exit 0, so a typo in CI
+  // (or in these docs) silently disabled the proof that the checker can fail.
+  if (options.invertCase !== undefined && !fixtures.some((fixture) => fixture.name === options.invertCase)) {
+    return {
+      failures: [
+        `unknown --self-test-invert fixture "${options.invertCase}"; valid fixture(s): ${fixtures
+          .map((fixture) => fixture.name)
+          .join(', ')}`,
+      ],
+      cases: fixtures.length,
+    };
+  }
   for (const fixture of fixtures) {
     const root = mkdtempSync(join(tmpdir(), 'okr-doc-check-'));
     try {
@@ -740,7 +793,7 @@ export function runSelfTest(
 function main(): void {
   if (process.argv.includes('--self-test') || process.argv.includes('--self-test-invert')) {
     const invertIndex = process.argv.indexOf('--self-test-invert');
-    const invertCase = invertIndex >= 0 ? process.argv[invertIndex + 1] : undefined;
+    const invertCase = invertIndex >= 0 ? (process.argv[invertIndex + 1] ?? '') : undefined;
     const { failures, cases } = runSelfTest({ invertCase });
     for (const failure of failures) console.error(`FAIL  ${failure}`);
     if (failures.length === 0) {

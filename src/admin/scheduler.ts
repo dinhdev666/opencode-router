@@ -27,6 +27,13 @@ const INITIAL_SYNC_DELAY_MS = 5_000;
 const COOLDOWN_PROBES_PER_TICK = 3;
 /** A recovery probe only needs to prove the provider answers `GET /models`. */
 const COOLDOWN_PROBE_TIMEOUT_MS = 5_000;
+/**
+ * A2: a *failed* recovery probe must not be retried on the next 30 s tick. Passing
+ * `cooldownMs: 0` pinned `cooldown_until` to "now", so a permanently dead provider was
+ * network-probed forever. `recordProviderFailure` keeps the longer of the two deadlines,
+ * so a five-minute floor here can only extend, never shorten, an existing cooldown.
+ */
+const COOLDOWN_PROBE_RETRY_MS = 5 * 60 * 1000;
 
 export interface SchedulerStatus {
   running: boolean;
@@ -131,22 +138,21 @@ export function startScheduler(ctx: AppContext): () => void {
   };
 
   /**
-   * FEAT-02: a provider sitting in `cooldown` with an expired `cooldown_until` is
-   * unreachable from the gateway. Probe it directly and clear the cooldown on
-   * success so traffic returns without waiting for a model sync.
+   * FEAT-02: a provider whose cooldown has expired is unreachable from the gateway.
+   * Probe it directly and clear the cooldown on success so traffic returns without
+   * waiting for a model sync.
    */
   const maybeRecoverCooldowns = async (): Promise<void> => {
     if (stopped || recovering) return;
     try {
       const now = Date.now();
+      // A3: the gate is the deadline, not the status string. `recordProviderFailure`
+      // stores `status='error'` for network/timeout/408/409/425/3xx failures even though
+      // they carry a live cooldown, so a status filter never probed those back.
       const cooled = ctx.repo
         .listProviders()
         .filter(
-          (provider) =>
-            provider.enabled &&
-            provider.status === 'cooldown' &&
-            provider.cooldownUntil !== null &&
-            provider.cooldownUntil <= now,
+          (provider) => provider.enabled && provider.cooldownUntil !== null && provider.cooldownUntil <= now,
         );
       if (cooled.length === 0) {
         probedThisRound.clear();
@@ -164,8 +170,15 @@ export function startScheduler(ctx: AppContext): () => void {
       for (const provider of batch) {
         if (stopped) return;
         try {
+          // A2: keep the monotonic cooldown meaningful on failure — at least five
+          // minutes, or the operator's longer `provider_cooldown_ms`.
+          const configured = ctx.repo.getInt('provider_cooldown_ms', 60_000);
+          const cooldownMs = Math.max(
+            COOLDOWN_PROBE_RETRY_MS,
+            Number.isFinite(configured) ? configured : 60_000,
+          );
           const probe = await probeAndRecord(ctx, provider, {
-            cooldownMs: 0,
+            cooldownMs,
             timeoutMs: COOLDOWN_PROBE_TIMEOUT_MS,
             log: (detail) => log('warn', 'cooldown recovery probe failed', { providerId: provider.id, detail }),
           });

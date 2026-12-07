@@ -4,6 +4,13 @@ import { loadEnvFile } from 'node:process';
 
 export type TrustProxySetting = boolean | string | string[];
 
+/**
+ * Code default of `TRUST_PROXY`, exported so the doc-drift checker can compare the
+ * documented default with the real value instead of guessing it from the source text
+ * (a changed literal used to pass `pnpm check:docs` unnoticed).
+ */
+export const TRUST_PROXY_DEFAULT: TrustProxySetting = false;
+
 export interface AppConfig {
   host: string;
   port: number;
@@ -30,7 +37,7 @@ export interface AppConfig {
 
 function envTrustProxy(): TrustProxySetting {
   const raw = (process.env.TRUST_PROXY ?? '').trim();
-  if (raw.length === 0) return false;
+  if (raw.length === 0) return TRUST_PROXY_DEFAULT;
   const lower = raw.toLowerCase();
   if (['false', '0', 'no', 'off'].includes(lower)) return false;
   if (['true', '1', 'yes', 'on'].includes(lower)) return true;
@@ -39,7 +46,7 @@ function envTrustProxy(): TrustProxySetting {
     .split(',')
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
-  return list.length > 0 ? list : false;
+  return list.length > 0 ? list : TRUST_PROXY_DEFAULT;
 }
 
 function envBool(name: string, fallback: boolean): boolean {

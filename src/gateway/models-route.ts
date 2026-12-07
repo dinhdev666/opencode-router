@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { IncomingHttpHeaders } from 'node:http';
 import type { AppContext } from '../core/context.js';
 import type { ModelRow, Surface } from '../types.js';
 import { ApiError } from '../util/errors.js';
@@ -10,6 +11,39 @@ const ROUTER_REQUEST_ID_HEADER = 'x-opencode-router-request-id';
 
 /** `/v1/models*` never proxies, so rows use the OpenAI error shape's surface. */
 const MODELS_SURFACE: Surface = 'chat';
+
+/**
+ * G22: an Anthropic SDK sends `anthropic-version` on every call, including
+ * `models.list()`, and expects the Anthropic model object plus pagination envelope.
+ * The OpenAI shape stays the default when the header is absent.
+ */
+export function isAnthropicModelsRequest(headers: IncomingHttpHeaders): boolean {
+  const version = headers['anthropic-version'];
+  if (typeof version === 'string') return version.trim().length > 0;
+  if (Array.isArray(version)) return version.some((value) => typeof value === 'string' && value.trim().length > 0);
+  return false;
+}
+
+export function toAnthropicModelObject(model: ModelRow): Record<string, unknown> {
+  return {
+    type: 'model',
+    id: model.id,
+    display_name: model.name,
+    created_at: new Date(model.createdAt).toISOString(),
+  };
+}
+
+/**
+ * Anthropic pagination envelope. `has_more`/`last_id` are what the official SDK reads;
+ * `has_next_page` is kept because the gateway contract documents it, and the four ids
+ * are always consistent for a single, unpaginated page.
+ */
+function anthropicModelsEnvelope(models: ModelRow[]): Record<string, unknown> {
+  const data = models.map((model) => toAnthropicModelObject(model));
+  const firstId = data[0]?.id ?? null;
+  const lastId = data[data.length - 1]?.id ?? null;
+  return { data, first_id: firstId, last_id: lastId, has_more: false, has_next_page: false };
+}
 
 export function toModelObject(model: ModelRow): Record<string, unknown> {
   return {
@@ -80,12 +114,13 @@ export function finishModelsRequest(
 
 export function registerModelsRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.get('/v1/models', async (request: FastifyRequest, reply: FastifyReply) => {
-    const data = ctx.repo
-      .listModels()
-      .filter((model) => model.enabled)
-      .map((model) => toModelObject(model));
+    const enabled = ctx.repo.listModels().filter((model) => model.enabled);
     finishModelsRequest(ctx, request, reply, { status: 200, ok: true, model: null });
-    await reply.send({ object: 'list', data });
+    if (isAnthropicModelsRequest(request.headers)) {
+      await reply.send(anthropicModelsEnvelope(enabled));
+      return;
+    }
+    await reply.send({ object: 'list', data: enabled.map((model) => toModelObject(model)) });
   });
 
   // Model ids contain slashes (`opencode/flint-40b-free`), so a wildcard is required.
@@ -103,6 +138,8 @@ export function registerModelsRoutes(app: FastifyInstance, ctx: AppContext): voi
       return;
     }
     finishModelsRequest(ctx, request, reply, { status: 200, ok: true, model: model.id });
-    await reply.send(toModelObject(model));
+    await reply.send(
+      isAnthropicModelsRequest(request.headers) ? toAnthropicModelObject(model) : toModelObject(model),
+    );
   });
 }

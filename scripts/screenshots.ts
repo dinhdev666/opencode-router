@@ -32,7 +32,7 @@ const CDP_PORT = Number(arg('cdpPort', '9333'));
 const CHROME =
   process.env.CHROME_PATH ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const BASE = `http://127.0.0.1:${PORT}`;
-const SHOTS: Array<{ path: string; name: string; theme: 'dark' | 'light' }> = [
+export const SHOTS: Array<{ path: string; name: string; theme: 'dark' | 'light' }> = [
   { path: '/dashboard/overview', name: 'overview', theme: 'dark' },
   { path: '/dashboard/keys', name: 'keys', theme: 'dark' },
   { path: '/dashboard/providers', name: 'providers', theme: 'dark' },
@@ -42,6 +42,22 @@ const SHOTS: Array<{ path: string; name: string; theme: 'dark' | 'light' }> = [
   { path: '/dashboard/overview', name: 'overview-light', theme: 'light' },
   { path: '/dashboard/logs', name: 'logs-light', theme: 'light' },
 ];
+
+/**
+ * Content every shot must render. Exported so `tests/tooling.test.ts` can prove that each
+ * captured shot asserts something: `overview-light` used to be captured with no entry
+ * here, so a broken light-mode render was reported as fine (T22).
+ */
+export const EXPECTED: Record<string, string[]> = {
+  overview: ['Overview', 'Requests', 'Local Demo Provider'],
+  keys: ['production-app', 'staging-app'],
+  providers: ['Local Demo Provider', 'Backup Provider'],
+  models: ['opencode/flint-40b-free', 'opencode/hy4-flash-free'],
+  logs: ['chat', 'responses', 'messages'],
+  settings: ['Settings', 'Rotation'],
+  'overview-light': ['Overview', 'Requests'],
+  'logs-light': ['chat', 'responses', 'messages'],
+};
 
 /* --------------------------------------------------------------------- helpers */
 
@@ -372,15 +388,6 @@ async function main(): Promise<void> {
     });
     await navigate('/dashboard/overview');
 
-    const EXPECTED: Record<string, string[]> = {
-      overview: ['Overview', 'Requests', 'Local Demo Provider'],
-      keys: ['production-app', 'staging-app'],
-      providers: ['Local Demo Provider', 'Backup Provider'],
-      models: ['opencode/flint-40b-free', 'opencode/hy4-flash-free'],
-      logs: ['chat', 'responses', 'messages'],
-      settings: ['Settings', 'Rotation'],
-      'logs-light': ['chat'],
-    };
     const uiFindings: Array<{ page: string; theme: string; missing: string[] }> = [];
 
     for (const shot of SHOTS) {

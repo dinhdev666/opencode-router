@@ -498,7 +498,7 @@ describe('SSE stream guards (AD-10)', () => {
     } as unknown as FastifyInstance;
     const noop = (): void => {};
     const ctx = {
-      repo: { listLogs: () => ({ total: 0, rows: [] }) },
+      repo: { recentCounts: () => ({ requests: 0, errors: 0 }) },
       events: { onRequestStart: () => noop, onRequestEnd: () => noop, onProvider: () => noop },
     } as unknown as AppContext;
     registerStatsRoutes(scope, ctx);
@@ -572,9 +572,9 @@ describe('SSE stream guards (AD-10)', () => {
     const ctx = {
       repo: {
         getSession: (id: string) => (id === 's1' ? session : null),
-        listLogs: () => {
+        recentCounts: () => {
           if (failHeartbeat) throw new Error('database is locked');
-          return { total: 0, rows: [] };
+          return { requests: 0, errors: 0 };
         },
       },
       events: { onRequestStart: () => noop, onRequestEnd: () => noop, onProvider: () => noop },

@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy } from 'lucide-react';
 import { useCopy } from '../../lib/hooks';
 import { formatNumber } from '../../lib/format';
+import { pageSizeOptions } from '../../lib/pagination';
 import { IconButton } from './Button';
 
 export function CopyButton({
@@ -82,6 +83,9 @@ export function Pagination({
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const from = total === 0 ? 0 : (page - 1) * pageSize + 1;
   const to = Math.min(total, page * pageSize);
+  // WEB-5: a size that is not a preset (e.g. `?size=20` from the Logs URL) must still
+  // appear, otherwise the select renders with no selection and shows an empty field.
+  const sizes = pageSizeOptions(pageSizes, pageSize);
   return (
     <div className={`flex flex-wrap items-center justify-between gap-3 ${className}`}>
       <p className="text-[11.5px] t-subtle num">
@@ -97,7 +101,7 @@ export function Pagination({
               onChange={(event) => onPageSizeChange(Number(event.target.value))}
               aria-label="Rows per page"
             >
-              {pageSizes.map((size) => (
+              {sizes.map((size) => (
                 <option key={size} value={size}>
                   {size}
                 </option>
