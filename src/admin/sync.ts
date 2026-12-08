@@ -4,9 +4,15 @@
  */
 import type { AppContext } from '../core/context.js';
 import type { ProviderRow } from '../types.js';
+import { SETTING_MODELS_SYNCED_AT, SETTING_MODELS_SYNC_PROVIDER_ID } from '../db/repos.js';
 import { upstreamErrorFrom } from '../util/errors.js';
 import { extractModels, type NormalizedModel } from '../util/models.js';
-import { readJsonBody, upstreamFetch } from '../util/upstream.js';
+import {
+  ERROR_BODY_MAX_BYTES,
+  readJsonBody,
+  readTruncatedText,
+  upstreamFetch,
+} from '../util/upstream.js';
 import { HttpError, assertPublicProviderUrl } from './util.js';
 
 export const SYNC_TIMEOUT_MS = 20_000;
@@ -18,8 +24,9 @@ export const SYNC_TIMEOUT_MS = 20_000;
  */
 export const DEFAULT_PROBE_MAX_BYTES = 8 * 1024 * 1024;
 
-export const SETTING_MODELS_SYNCED_AT = 'models_synced_at';
-export const SETTING_MODELS_SYNC_PROVIDER_ID = 'models_sync_provider_id';
+// The two bookkeeping keys are owned by `src/db/repos.ts` (the boot cleanup in
+// `src/core/seed.ts` shares the same names); re-exported here for the existing admin imports.
+export { SETTING_MODELS_SYNCED_AT, SETTING_MODELS_SYNC_PROVIDER_ID };
 
 /** Effective probe body cap: the configured upstream cap when set, else 8 MiB. */
 export function probeBodyMaxBytes(configured: number | null | undefined): number {
@@ -120,9 +127,16 @@ export async function probeProvider(
     try {
       const latencyMs = Date.now() - started;
       if (!response.ok) {
+        // P06: the failure body is only a server-side log excerpt, so it goes through the
+        // same capped read as the success path: `upstream_response_max_bytes` when the
+        // operator set one, never above the 256 KiB error-body ceiling. An unbounded
+        // `response.text()` let a misbehaving provider exhaust memory from the scheduler.
         let body = '';
         try {
-          body = await response.response.text();
+          body = await readTruncatedText(
+            response.response,
+            Math.min(probeBodyMaxBytes(maxBytes), ERROR_BODY_MAX_BYTES),
+          );
         } catch {
           body = '';
         }
@@ -199,8 +213,12 @@ function recordProbeFailure(ctx: AppContext, providerId: string, probe: Provider
   });
 }
 
-/** A11: the configured upstream body cap, or the probe default when it is "unlimited". */
-function probeMaxBytes(ctx: AppContext): number {
+/**
+ * A11: the configured upstream body cap, or the probe default when it is "unlimited".
+ * Exported so `POST /admin/api/providers/test` honors `upstream_response_max_bytes` for a
+ * draft probe exactly like the stored-provider test/sync path (P06).
+ */
+export function probeMaxBytes(ctx: AppContext): number {
   return probeBodyMaxBytes(ctx.repo.getInt('upstream_response_max_bytes', 0));
 }
 

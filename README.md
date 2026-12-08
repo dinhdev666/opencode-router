@@ -187,8 +187,9 @@ Docker Hub actually boots.
   already on `main` (and therefore has never passed the required `Lint & test` / `Build & e2e` gate), fails
   the run instead of publishing. Both architectures (`linux/amd64`, `linux/arm64`) are always built — there
   is no per-run override, so re-publishing an existing tag can never quietly drop an architecture.
-- **Re-publishing.** *Actions → Publish image → Run workflow* takes an existing tag, the target platforms
-  and an `allow_unmerged` escape hatch for the `main` check.
+- **Re-publishing.** *Actions → Publish image → Run workflow* takes an existing tag and an
+  `allow_unmerged` escape hatch for the `main` check. Target platforms are **not** a run input — the
+  workflow fixes `linux/amd64,linux/arm64` in its `env`, so a re-publish can never drop an architecture.
 
 Then run the published image instead of building locally:
 
@@ -333,8 +334,10 @@ CI calls the same gate instead of repeating the command list in YAML: the requir
 `pnpm verify --fast` on the documented Node 22.13 floor, an extra `Node 24 checks` job runs the same gate on
 Node 24, the `Build & e2e` job runs the full `pnpm verify`, and a `windows-latest` leg
 (`Windows checks`) runs the same fast gate plus `pnpm build` to catch the pnpm-shim and line-ending failures a
-Linux-only CI cannot see. The `dist/` smoke test is `scripts/smoke-dist.ts` (`pnpm smoke`), shared by the local
-gate and CI.
+Linux-only CI cannot see. That Windows leg allows one bounded unit-test retry (`vitest.config.ts`, Windows CI
+only) to absorb the known slow-runner `[vitest-worker] Timeout calling "onTaskUpdate"` IPC flake; the suite
+size and every assertion are unchanged, so a real failure still fails. The `dist/` smoke test is
+`scripts/smoke-dist.ts` (`pnpm smoke`), shared by the local gate and CI.
 
 The enforcement scripts ship negative self-tests: `--self-test` builds throw-away fixture trees/commits and
 requires every known bad input (undocumented env var/route/setting, missing route, bad `.env.example` entry,

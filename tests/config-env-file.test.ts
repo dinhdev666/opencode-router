@@ -109,3 +109,48 @@ describe('TRUST_PROXY default (T15)', () => {
     expect(loadConfig().trustProxy).toEqual(['10.0.0.0/8', '127.0.0.1']);
   });
 });
+
+describe('strict integer env parsing (P12(3))', () => {
+  it('rejects partial numeric strings instead of silently truncating them', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+    setEnv('BODY_LIMIT', '128MB');
+    expect(() => loadConfig()).toThrow(/BODY_LIMIT must be a plain integer/);
+
+    setEnv('BODY_LIMIT', '134217728');
+    setEnv('SESSION_TTL_MS', '7d');
+    expect(() => loadConfig()).toThrow(/SESSION_TTL_MS must be a plain integer/);
+
+    setEnv('SESSION_TTL_MS', '604800000');
+    setEnv('PORT', '20125abc');
+    expect(() => loadConfig()).toThrow(/PORT must be a plain integer/);
+  });
+
+  it('accepts plain integers (trimmed) and keeps the code fallbacks', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+    setEnv('BODY_LIMIT', ' 2048 ');
+    setEnv('SESSION_TTL_MS', '60000');
+    setEnv('PORT', '0');
+    const config = loadConfig();
+    expect(config.bodyLimit).toBe(2048);
+    expect(config.sessionTtlMs).toBe(60_000);
+    expect(config.port).toBe(0);
+
+    // Unset and empty values are the documented fallbacks, not a parse error.
+    setEnv('BODY_LIMIT', undefined);
+    setEnv('SESSION_TTL_MS', '');
+    setEnv('PORT', '');
+    const defaults = loadConfig();
+    expect(defaults.bodyLimit).toBe(128 * 1024 * 1024);
+    expect(defaults.sessionTtlMs).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(defaults.port).toBe(20125);
+  });
+
+  it('rejects a value outside the safe integer range', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+    setEnv('BODY_LIMIT', '99999999999999999999');
+    expect(() => loadConfig()).toThrow(/outside the safe integer range/);
+  });
+});

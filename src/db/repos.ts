@@ -66,6 +66,26 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   upstream_response_max_bytes: '0',
 };
 
+/**
+ * Bookkeeping keys the admin model-sync path writes outside `DEFAULT_SETTINGS`. They are
+ * declared here (and re-exported by `src/admin/sync.ts`) so the boot-time settings cleanup
+ * in `src/core/seed.ts` can share the exact names without importing the admin layer.
+ */
+export const SETTING_MODELS_SYNCED_AT = 'models_synced_at';
+export const SETTING_MODELS_SYNC_PROVIDER_ID = 'models_sync_provider_id';
+
+/**
+ * P05: every settings key this build understands — the defaults plus the two internal sync
+ * keys. A stored row outside this set is a leftover from a dropped feature (the first
+ * release seeded `log_store_bodies`): it is deleted at boot and never exported, so a
+ * database upgraded from that release can always re-import its own snapshot.
+ */
+export const KNOWN_SETTING_KEYS: ReadonlySet<string> = new Set([
+  ...Object.keys(DEFAULT_SETTINGS),
+  SETTING_MODELS_SYNCED_AT,
+  SETTING_MODELS_SYNC_PROVIDER_ID,
+]);
+
 /** Longest `search` term accepted by `listLogs` (the clause stays a LIKE scan). */
 const MAX_LOG_SEARCH_CHARS = 200;
 
@@ -242,6 +262,22 @@ export class Repo {
       out[String(row.key)] = String(row.value);
     }
     return out;
+  }
+
+  /**
+   * P05: drops settings rows this build no longer knows (a database upgraded from the first
+   * release still holds `log_store_bodies`). Returns the number of removed rows so the boot
+   * path can audit the cleanup; a known key is never touched.
+   */
+  deleteUnknownSettings(known: ReadonlySet<string> = KNOWN_SETTING_KEYS): number {
+    const remove = this.stmt('DELETE FROM settings WHERE key = ?');
+    let removed = 0;
+    for (const row of this.stmt('SELECT key FROM settings').all() as Row[]) {
+      const key = String(row.key);
+      if (known.has(key)) continue;
+      removed += Number(remove.run(key).changes);
+    }
+    return removed;
   }
 
   /**
@@ -478,7 +514,9 @@ export class Repo {
 
   /**
    * AD-02: `PRAGMA foreign_keys=ON` has no FK constraints, so deleting a provider
-   * used to leave its synced models with a dangling `provider_id` forever.
+   * used to leave its synced models with a dangling `provider_id` forever. P04: only the
+   * synced rows go; a manual row that referenced the provider survives with a cleared
+   * `provider_id`, and `modelsRemoved` counts the synced rows.
    */
   deleteProviderWithModels(id: string): { deleted: boolean; modelsRemoved: number } {
     return this.transaction(() => {
@@ -800,9 +838,17 @@ export class Repo {
     return num(row.c);
   }
 
-  /** Removes a provider's synced models when the provider itself is deleted. */
+  /**
+   * Removes a provider's **synced** models when the provider itself is deleted. Manual rows
+   * are never deleted (SPEC: "Manual rows are never deleted"), but a manual row that points
+   * at the removed provider keeps a `provider_id` no provider owns, so its reference is
+   * cleared in the same transaction. `deleteProviderWithModels` reports the returned count
+   * as `modelsRemoved`, i.e. only the synced rows that actually went away.
+   */
   deleteModelsByProvider(providerId: string): number {
-    const res = this.stmt('DELETE FROM models WHERE provider_id = ?').run(providerId);
+    const res = this.stmt("DELETE FROM models WHERE provider_id = ? AND source = 'sync'").run(providerId);
+    this.stmt("UPDATE models SET provider_id = NULL, updated_at = ? WHERE provider_id = ? AND source = 'manual'")
+      .run(Date.now(), providerId);
     return Number(res.changes);
   }
 

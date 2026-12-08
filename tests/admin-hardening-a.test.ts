@@ -19,6 +19,8 @@ const upstream = vi.hoisted(() => ({
   calls: [] as string[],
   /** `maxBytes` argument of every `readJsonBody` call. */
   maxBytes: [] as number[],
+  /** P06: `maxBytes` + returned length of every `readTruncatedText` (error body) call. */
+  truncated: [] as Array<{ maxBytes: number; length: number }>,
   /** Per-base-URL response factory. */
   handler: (_baseUrl: string) => ({ status: 200, body: '{"data":[]}', delayMs: 0 }),
 }));
@@ -30,6 +32,11 @@ vi.mock('../src/util/upstream.js', async (importOriginal) => {
     readJsonBody: async (response: Response, maxBytes?: number) => {
       upstream.maxBytes.push(maxBytes ?? 0);
       return actual.readJsonBody(response, maxBytes);
+    },
+    readTruncatedText: async (response: Response, maxBytes: number) => {
+      const text = await actual.readTruncatedText(response, maxBytes);
+      upstream.truncated.push({ maxBytes, length: text.length });
+      return text;
     },
     upstreamFetch: async (request: { baseUrl: string }) => {
       upstream.calls.push(request.baseUrl);
@@ -81,6 +88,8 @@ import { openDatabase, type DbHandle } from '../src/db/index.js';
 import { Repo } from '../src/db/repos.js';
 import { orderProviders, resetRotationCursor } from '../src/gateway/rotation.js';
 import type { RequestLogRow } from '../src/types.js';
+import { hashPassword } from '../src/util/crypto.js';
+import { ERROR_BODY_MAX_BYTES } from '../src/util/upstream.js';
 import { buildServer } from '../src/server.js';
 import { testConfig } from './helpers.js';
 
@@ -208,6 +217,7 @@ beforeEach(() => {
   clearHeartbeatMemo();
   upstream.calls = [];
   upstream.maxBytes = [];
+  upstream.truncated = [];
   upstream.handler = () => ({ status: 200, body: '{"data":[]}', delayMs: 0 });
 });
 
@@ -362,9 +372,9 @@ describe('A1 import reuses the PATCH settings validator', () => {
     const cookie = app.cookie();
     expect(app.repo.getSetting('dashboard_password_hash')).toBe('');
 
-    // The hash is not a range-checked setting, so an opaque value must round-trip as-is
-    // instead of being sent through `validateSetting`.
-    const hash = 'scrypt$16384$8$1$c2FsdA$aGFzaA';
+    // The hash is not a range-checked setting, so a valid hash must round-trip as-is instead
+    // of being sent through `validateSetting` (P03: its own format validator runs instead).
+    const hash = hashPassword('imported-password');
     const response = await app.request(
       'POST',
       '/admin/api/settings/import',
@@ -385,6 +395,48 @@ describe('A1 import reuses the PATCH settings validator', () => {
     expect(app.repo.getSetting('dashboard_password_hash')).toBe(hash);
     expect(app.repo.getSetting('models_synced_at')).toBe('1234567890');
     expect(app.repo.getSetting('models_sync_provider_id')).toBe('p1');
+  });
+
+  it('rejects a malformed dashboard_password_hash without changing the stored credential (P03)', async () => {
+    const app = await buildAdminApp();
+    // The current credential is the test password, so the import can be confirmed.
+    app.repo.setSetting('dashboard_password_hash', hashPassword(PASSWORD));
+    const stored = app.repo.getSetting('dashboard_password_hash');
+    const cookie = app.cookie();
+
+    const malformed = [
+      'scrypt$16384$8$1$c2FsdA$', // empty derived key: any password used to pass
+      'scrypt$16384$8$1$$aGFzaA', // empty salt
+      'scrypt$0$8$1$c2FsdA$aGFzaA', // zero N
+      'scrypt$1048576$8$1$c2FsdA$aGFzaA', // N above the scan band
+      'scrypt$16385$8$1$c2FsdA$aGFzaA', // N not a power of two
+      'scrypt$16384$8$0$c2FsdA$aGFzaA', // zero p
+      'scrypt$16384$8$1$c2FsdA$!!!', // malformed base64url
+      'argon2$16384$8$1$c2FsdA$aGFzaA', // wrong algorithm
+      'nonsense', // not a hash at all
+    ];
+
+    for (const hash of malformed) {
+      const response = await app.request(
+        'POST',
+        '/admin/api/settings/import',
+        { password: PASSWORD, data: snapshot({ settings: { dashboard_password_hash: hash } }) },
+        cookie,
+      );
+      expect(response.statusCode, hash).toBe(400);
+      expect(JSON.parse(response.body).error.code, hash).toBe('invalid_request');
+      expect(app.repo.getSetting('dashboard_password_hash'), hash).toBe(stored);
+    }
+
+    // An empty value still means "keep the current password" instead of being refused.
+    const keep = await app.request(
+      'POST',
+      '/admin/api/settings/import',
+      { password: PASSWORD, data: snapshot({ settings: { dashboard_password_hash: '' } }) },
+      cookie,
+    );
+    expect(keep.statusCode).toBe(200);
+    expect(app.repo.getSetting('dashboard_password_hash')).toBe(stored);
   });
 });
 
@@ -870,4 +922,91 @@ describe('A18 activity pushes the audit prefix into SQL', () => {
   });
 });
 
-/* ---------------------------------------------------------------- imports */
+/* -------------------------------------------------------------------- P06 */
+
+describe('P06 capped admin probe error bodies', () => {
+  it('reads a non-2xx probe body through readTruncatedText with the probe cap', async () => {
+    upstream.handler = () => ({ status: 500, body: 'z'.repeat(2048), delayMs: 0 });
+
+    const probe = await probeProvider({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk' }, 1_000, 64);
+
+    expect(probe.ok).toBe(false);
+    // The unbounded `response.text()` path is gone: the body is read with the cap and the
+    // returned excerpt is exactly that prefix.
+    expect(upstream.truncated.at(-1)).toEqual({ maxBytes: 64, length: 64 });
+    // Generic client message; the server-side detail stays bounded too.
+    expect(probe.error).toBe('Upstream request failed (HTTP 500)');
+    expect(probe.detail?.length ?? 0).toBeLessThanOrEqual(500);
+  });
+
+  it('never buffers more than ERROR_BODY_MAX_BYTES on the default cap', async () => {
+    upstream.handler = () => ({ status: 503, body: 'z'.repeat(4096), delayMs: 0 });
+
+    const probe = await probeProvider({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk' });
+
+    expect(probe.ok).toBe(false);
+    expect(upstream.truncated.at(-1)?.maxBytes).toBe(ERROR_BODY_MAX_BYTES);
+  });
+
+  it('honors upstream_response_max_bytes for a draft provider test', async () => {
+    const app = await buildAdminApp();
+    const cookie = app.cookie();
+    app.repo.setSetting('upstream_response_max_bytes', '1024');
+    upstream.handler = () => ({ status: 500, body: 'z'.repeat(4096), delayMs: 0 });
+
+    const response = await app.request(
+      'POST',
+      '/admin/api/providers/test',
+      { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-provider-secret' },
+      cookie,
+    );
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body).ok).toBe(false);
+    expect(upstream.truncated.at(-1)).toEqual({ maxBytes: 1024, length: 1024 });
+  });
+});
+
+/* ----------------------------------------------------------------- P12(4) */
+
+describe('P12(4) POST /admin/api/logs/prune', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  it('removes logs older than the window, audits the prune and invalidates the stats cache', async () => {
+    const app = await buildAdminApp();
+    const cookie = app.cookie();
+    const now = Date.now();
+    app.repo.insertLog({ ...logRow('old-log'), ts: now - 10 * DAY_MS });
+    app.repo.insertLog({ ...logRow('recent-log'), ts: now - DAY_MS });
+
+    // Warm the ~2 s stats TTL cache so the invalidation is observable.
+    const statsSpy = vi.spyOn(app.repo, 'statsOverview');
+    await app.request('GET', '/admin/api/stats', undefined, cookie);
+    expect(statsSpy).toHaveBeenCalledTimes(1);
+
+    const response = await app.request('POST', '/admin/api/logs/prune', { days: 5 }, cookie);
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body).removed).toBe(1);
+    expect(app.repo.getLog('old-log')).toBeNull();
+    expect(app.repo.getLog('recent-log')).not.toBeNull();
+    const auditRow = app.repo.listAudit(30).find((row) => row.action === 'log.prune');
+    expect(auditRow?.detail).toContain('days=5 removed=1');
+
+    await app.request('GET', '/admin/api/stats', undefined, cookie);
+    expect(statsSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects a days value outside 1..3650 without deleting anything', async () => {
+    const app = await buildAdminApp();
+    const cookie = app.cookie();
+    app.repo.insertLog({ ...logRow('old-log'), ts: Date.now() - 10 * DAY_MS });
+
+    for (const days of [0, 3651, -1, 'abc']) {
+      const response = await app.request('POST', '/admin/api/logs/prune', { days }, cookie);
+      expect(response.statusCode, String(days)).toBe(400);
+      expect(JSON.parse(response.body).error.code, String(days)).toBe('invalid_request');
+      expect(app.repo.getLog('old-log'), String(days)).not.toBeNull();
+    }
+  });
+});

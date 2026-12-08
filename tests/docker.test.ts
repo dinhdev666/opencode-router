@@ -133,8 +133,11 @@ describe('docker-compose.yml', () => {
     expect(compose).toMatch(/^    build:\n      context: \.\n      dockerfile: Dockerfile$/m);
   });
 
-  it('publishes the gateway port and persists /data in a named volume', () => {
-    expect(compose).toMatch(/^      - "20125:20125"$/m);
+  it('publishes the gateway port on loopback only and persists /data in a named volume', () => {
+    // P10: a bare "20125:20125" binds every interface, contradicting the README's
+    // "publish the port on 127.0.0.1" guidance.
+    expect(compose).toMatch(/^      - "127\.0\.0\.1:20125:20125"$/m);
+    expect(compose).not.toMatch(/^      - "20125:20125"$/m);
     expect(compose).toMatch(/^      - router-data:\/data$/m);
     expect(compose).toMatch(/^volumes:\n  router-data:$/m);
   });
@@ -182,10 +185,29 @@ describe('CI workflow', () => {
     expect(job).toContain('/dashboard');
     expect(job).toContain("test \"$status\" = '302'");
     expect(job).toContain("test \"$location\" = '/login'");
+    // A host-side /health probe stays green even when the image HEALTHCHECK is broken, so
+    // the job must also poll Docker's own health status and fail on unhealthy/timeout.
+    expect(job).toContain('docker inspect --format');
+    expect(job).toContain('{{.State.Health.Status}}');
+    expect(job).toContain('healthy)');
+    expect(job).toContain('unhealthy)');
+    expect(job).toContain('never reported healthy');
     // The container and its volume are always torn down, even when the smoke test fails.
     expect(job).toMatch(/if: always\(\)/);
     expect(job).toContain('docker rm -f');
     expect(job).toContain('docker volume rm');
+  });
+});
+
+describe('vitest flake mitigation', () => {
+  it('retries at most once, and only on the Windows CI leg', () => {
+    const config = readRepoFile('vitest.config.ts');
+    // P10: the flake was `[vitest-worker] Timeout calling "onTaskUpdate"` on a slow Windows
+    // runner. A bounded retry there must not become a global retry that masks real failures
+    // (or grow past one attempt).
+    expect(config).toContain("process.platform === 'win32'");
+    expect(config).toContain('retry: CI_RETRY');
+    expect(config).not.toMatch(/retry:\s*[2-9]/);
   });
 });
 
@@ -208,9 +230,11 @@ describe('Publish workflow', () => {
     expect(publishWorkflow).toMatch(/^  workflow_dispatch:$/m);
     expect(publishWorkflow).toMatch(/^        type: string$/m);
     // A publish must never be cancelled mid-push: half a tag list is worse than a queue.
-    // The requested tag is part of the key because a dispatch's ref is the dispatch branch.
+    // The requested tag is part of the key because a dispatch's ref is the dispatch branch,
+    // and `ref_name` normalizes a tag push (`refs/tags/v1.0.0`) with a dispatch (`v1.0.0`)
+    // so the same version cannot run twice concurrently.
     expect(publishWorkflow).toMatch(
-      /^concurrency:\n  group: publish-\$\{\{ inputs\.tag \|\| github\.ref \}\}\n  cancel-in-progress: false$/m,
+      /^concurrency:\n  group: publish-\$\{\{ inputs\.tag \|\| github\.ref_name \}\}\n  cancel-in-progress: false$/m,
     );
     expect(publishWorkflow).toMatch(/^permissions:\n  contents: read$/m);
     // Every action runs on the Node 24 runtime: Node 20 was removed from the runners.

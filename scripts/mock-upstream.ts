@@ -67,6 +67,8 @@ interface Control {
   frameTerminator: string;
   /** A6: answer a streaming chat request with `204` + `text/event-stream` and no body. */
   streamNoBody: boolean;
+  /** P01: answer a streaming chat request with `200` + `text/event-stream` and send no frame. */
+  streamEmpty200: boolean;
   served: number;
   total: number;
 }
@@ -82,6 +84,7 @@ const control: Control = {
   chatStreamXOpencode: false,
   frameTerminator: '\n\n',
   streamNoBody: false,
+  streamEmpty200: false,
   served: 0,
   total: 0,
 };
@@ -263,6 +266,13 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
   // A6: a provider that negotiates streaming but answers `204` with an SSE content type.
   if (stream && control.streamNoBody) {
     res.writeHead(204, { 'content-type': 'text/event-stream' });
+    res.end();
+    return;
+  }
+  // P01: a provider that negotiates streaming, flushes the SSE head and then closes
+  // without a single frame — the gateway must treat it as retryable, not as success.
+  if (stream && control.streamEmpty200) {
+    sseStart(res);
     res.end();
     return;
   }
@@ -665,6 +675,7 @@ const server = createServer(async (req, res) => {
         control.chatStreamXOpencode = false;
         control.frameTerminator = '\n\n';
         control.streamNoBody = false;
+        control.streamEmpty200 = false;
         lastAnthropicVersion = null;
         // T18: a reset is a clean slate, so the credential-failure view must not be stale.
         authFailures.length = 0;
@@ -679,6 +690,7 @@ const server = createServer(async (req, res) => {
       if (body.chatStreamXOpencode !== undefined) control.chatStreamXOpencode = body.chatStreamXOpencode;
       if (body.frameTerminator !== undefined) control.frameTerminator = String(body.frameTerminator);
       if (body.streamNoBody !== undefined) control.streamNoBody = body.streamNoBody === true;
+      if (body.streamEmpty200 !== undefined) control.streamEmpty200 = body.streamEmpty200 === true;
       json(res, 200, { ...control, authFailures: authFailures.slice(-5) });
       return;
     }

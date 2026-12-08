@@ -129,11 +129,29 @@ function envBool(name: string, fallback: boolean): boolean {
   return ['true', '1', 'yes', 'on'].includes(raw.trim().toLowerCase());
 }
 
+/**
+ * P12(3): strict integer env parse. `Number.parseInt('128MB')` silently yields `128`, so a
+ * unit suffix used to configure a value thousands of times smaller than the operator
+ * intended (`BODY_LIMIT=128MB` → 128 bytes, `SESSION_TTL_MS=7d` → 7 ms). Only the documented
+ * `/^-?\d+$/` shape is accepted; anything else aborts the boot (same fail-fast policy as
+ * `GATEWAY_CORS_ORIGINS`) instead of being silently truncated. These variables are plain
+ * byte/millisecond integers, so there is no unit suffix to document.
+ */
 function envInt(name: string, fallback: number): number {
   const raw = process.env[name];
-  if (!raw) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) ? parsed : fallback;
+  if (raw === undefined || raw.trim().length === 0) return fallback;
+  const text = raw.trim();
+  if (!/^-?\d+$/.test(text)) {
+    throw new Error(
+      `${name} must be a plain integer (bytes or milliseconds, no unit suffix), got "${text}". ` +
+        'For example BODY_LIMIT=134217728 for 128 MiB and SESSION_TTL_MS=604800000 for 7 days.',
+    );
+  }
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`${name} is outside the safe integer range: "${text}"`);
+  }
+  return parsed;
 }
 
 export interface DotEnvResult {

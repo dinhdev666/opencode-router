@@ -4,16 +4,27 @@
  */
 
 /**
+ * P07: the admin API parses a log query's `limit` as an integer in 1..500
+ * (`src/admin/util.ts#parseLogQuery`), so a bigger option is a request the server answers
+ * with 400. Any option above this ceiling — for example the 1000 row-size preset the Logs
+ * selector once considered — is dropped here as well as rejected by `parseLogFilters`, so
+ * the control can never offer a page size the server refuses.
+ */
+export const MAX_PAGE_SIZE = 500;
+
+/**
  * WEB-5: the option list must always contain the active size. Logs reads `size` from the
- * URL and accepts any positive integer, so a value outside the presets rendered a
- * selection-less `<select>` — the operator could not tell which page size was in effect
- * and the visible row count contradicted the control. The extra value is inserted in
- * ascending order so the control still reads like a size ladder.
+ * URL, so a value outside the presets rendered a selection-less `<select>` — the operator
+ * could not tell which page size was in effect and the visible row count contradicted the
+ * control. The extra value is inserted in ascending order so the control still reads like
+ * a size ladder.
  *
- * A malformed size never reaches the markup: the presets are returned untouched.
+ * A malformed, non-positive or out-of-range size never reaches the markup: the usable
+ * presets are returned untouched.
  */
 export function pageSizeOptions(presets: ReadonlyArray<number>, pageSize: number): number[] {
-  if (!Number.isInteger(pageSize) || pageSize <= 0) return [...presets];
-  if (presets.includes(pageSize)) return [...presets];
-  return [...presets, pageSize].sort((a, b) => a - b);
+  const usable = presets.filter((size) => Number.isInteger(size) && size >= 1 && size <= MAX_PAGE_SIZE);
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE) return usable;
+  if (usable.includes(pageSize)) return usable;
+  return [...usable, pageSize].sort((a, b) => a - b);
 }

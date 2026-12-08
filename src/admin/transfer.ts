@@ -7,7 +7,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { verifyDashboardPassword } from '../core/seed.js';
-import { DEFAULT_SETTINGS, type SnapshotCounts, type SnapshotData } from '../db/repos.js';
+import { DEFAULT_SETTINGS, KNOWN_SETTING_KEYS, type SnapshotCounts, type SnapshotData } from '../db/repos.js';
 import type {
   ApiKeyRow,
   ModelCapabilities,
@@ -17,6 +17,7 @@ import type {
   ProviderStatus,
 } from '../types.js';
 import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from './sync.js';
+import { isValidScryptHash } from '../util/crypto.js';
 import { resetRotationCursor } from '../gateway/rotation.js';
 import { clearHeartbeatMemo, clearStatsCache } from './stats.js';
 import {
@@ -73,8 +74,8 @@ export const INTERNAL_SETTING_KEYS: ReadonlySet<string> = new Set([
 
 /**
  * A1: snapshot keys that bypass the PATCH range table on purpose. The dashboard
- * password hash is not a range-checked value, and the two internal bookkeeping
- * keys are written by the sync path itself.
+ * password hash is not a range-checked value (it has its own format validator), and the
+ * two internal bookkeeping keys are written by the sync path itself.
  */
 const RAW_SETTING_KEYS: ReadonlySet<string> = new Set(['dashboard_password_hash', ...INTERNAL_SETTING_KEYS]);
 
@@ -183,6 +184,17 @@ function parseSettings(value: unknown, currentHash: string): Record<string, stri
     }
     if (typeof raw !== 'string') fail(400, 'invalid_request', `data.settings.${key} must be a string`);
     if (raw.length > 500) fail(400, 'invalid_request', `data.settings.${key} is too long`);
+    if (key === 'dashboard_password_hash') {
+      // P03: a hash outside the verifiable scrypt band would either accept every password
+      // (empty derived key) or throw on every login (absurd N/r/p). Refuse the snapshot
+      // instead of persisting a dashboard that can no longer authenticate anyone. An empty
+      // value keeps the current hash (the fallback below), as documented for old snapshots.
+      if (raw.length > 0 && !isValidScryptHash(raw)) {
+        fail(400, 'invalid_request', 'data.settings.dashboard_password_hash is not a valid scrypt hash');
+      }
+      settings[key] = raw;
+      continue;
+    }
     if (RAW_SETTING_KEYS.has(key)) {
       settings[key] = raw;
       continue;
@@ -341,12 +353,22 @@ export function parseSnapshot(ctx: AppContext, raw: unknown): SnapshotData {
 }
 
 export function buildSnapshot(ctx: AppContext): SettingsSnapshot {
+  const stored = ctx.repo.allSettings();
+  const settings: Record<string, string> = {};
+  // P05: export only keys this build knows (`DEFAULT_SETTINGS` + the internal sync keys). A
+  // DB upgraded from the first release can still hold a dropped row (`log_store_bodies`);
+  // `allSettings()` would merge it verbatim and `parseSettings` would then reject the file
+  // produced by this very instance.
+  for (const key of KNOWN_SETTING_KEYS) {
+    const value = stored[key];
+    if (typeof value === 'string') settings[key] = value;
+  }
   return {
     kind: SNAPSHOT_KIND,
     version: SNAPSHOT_VERSION,
     exportedAt: Date.now(),
     app: { name: 'OpenCode Router', version: ADMIN_VERSION },
-    settings: ctx.repo.allSettings(),
+    settings,
     providers: ctx.repo.listProviders(),
     models: ctx.repo.listModels(),
     apiKeys: ctx.repo.listApiKeys(),

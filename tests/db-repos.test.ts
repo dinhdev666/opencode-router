@@ -490,6 +490,55 @@ describe('repo: provider delete cascade (AD-02)', () => {
     expect(db.repo.listModels().map((model) => model.id).sort()).toEqual(['manual', 'other']);
     expect(db.repo.deleteModelsByProvider('p1')).toBe(0);
   });
+
+  it('keeps manual models that reference the provider and clears their provider_id (P04)', () => {
+    db.repo.createProvider({ id: 'p1', name: 'P1', baseUrl: 'http://x/v1', apiKey: 'k' });
+    db.repo.upsertModel({ id: 'synced', providerId: 'p1', source: 'sync' });
+    db.repo.upsertModel({ id: 'manual-owned', providerId: 'p1', source: 'manual' });
+    db.repo.upsertModel({ id: 'manual-unowned' });
+
+    // Only the synced row counts as removed; the manual row is never deleted.
+    expect(db.repo.deleteProviderWithModels('p1')).toEqual({ deleted: true, modelsRemoved: 1 });
+    expect(db.repo.getModel('synced')).toBeNull();
+    expect(db.repo.getModel('manual-owned')).not.toBeNull();
+    expect(db.repo.getModel('manual-owned')?.providerId).toBeNull();
+    expect(db.repo.getModel('manual-unowned')?.providerId).toBeNull();
+  });
+
+  it('clears a manual model provider_id even when only deleteModelsByProvider runs', () => {
+    db.repo.upsertModel({ id: 'manual-owned', providerId: 'p1', source: 'manual' });
+
+    expect(db.repo.deleteModelsByProvider('p1')).toBe(0);
+    expect(db.repo.getModel('manual-owned')?.providerId).toBeNull();
+  });
+});
+
+describe('repo: unknown settings cleanup (P05)', () => {
+  it('deletes rows outside the known key set and keeps every known value', () => {
+    db.repo.setSetting('log_store_bodies', 'true'); // dropped after the first release
+    db.repo.setSetting('max_retries', '5');
+    db.repo.setSetting('models_synced_at', '1234');
+    db.repo.setSetting('models_sync_provider_id', 'p1');
+
+    expect(db.repo.deleteUnknownSettings()).toBe(1);
+
+    expect(db.repo.getSetting('log_store_bodies')).toBeNull();
+    expect(db.repo.allSettings().log_store_bodies).toBeUndefined();
+    expect(db.repo.getSetting('max_retries')).toBe('5');
+    expect(db.repo.getSetting('models_synced_at')).toBe('1234');
+    expect(db.repo.getSetting('models_sync_provider_id')).toBe('p1');
+    // A second boot has nothing left to do.
+    expect(db.repo.deleteUnknownSettings()).toBe(0);
+  });
+
+  it('honours a caller-supplied known set', () => {
+    db.repo.setSetting('keep_me', '1');
+    db.repo.setSetting('drop_me', '2');
+
+    expect(db.repo.deleteUnknownSettings(new Set(['keep_me']))).toBe(1);
+    expect(db.repo.getSetting('keep_me')).toBe('1');
+    expect(db.repo.getSetting('drop_me')).toBeNull();
+  });
 });
 
 describe('repo: provider failure cooldown (GW-15)', () => {

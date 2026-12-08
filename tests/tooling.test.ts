@@ -568,8 +568,32 @@ describe('D-01/D-14: commit-linter self-test', () => {
     expect(errors.join('\n')).toContain('bad type via --single');
   });
 
+  it('B1: the floor is independent of the case-name array', () => {
+    const errors: string[] = [];
+    const error = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      // Simulates deleting a case *and* its name: every registered name is unknown, so only
+      // the literal floor can reject the list (the old floor was the array length).
+      const short = Array.from({ length: MIN_COMMIT_SELF_TEST_CASES - 1 }, (_, index) => ({
+        name: `renamed-case-${index}`,
+        expectFailure: false,
+      }));
+      expect(runCommitSelfTest({ createCases: () => short })).toBe(1);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    expect(errors.join('\n')).toContain(`at least ${MIN_COMMIT_SELF_TEST_CASES}`);
+    expect(errors.join('\n')).toContain('passes vacuously');
+  });
+
   it('B1: the declared required case names are all registered', () => {
-    expect(MIN_COMMIT_SELF_TEST_CASES).toBeGreaterThan(0);
+    // Pinned literal (not `COMMIT_SELF_TEST_CASE_NAMES.length`): a floor derived from the
+    // list it guards drops with it, so deleting a case and its name used to pass vacuously.
+    expect(MIN_COMMIT_SELF_TEST_CASES).toBe(11);
     const repo = buildFixtureRepo();
     try {
       const names = createSelfTestCases(repo).map((testCase) => testCase.name);
@@ -878,9 +902,43 @@ describe('T5: DEFAULT_SETTINGS values are compared with the docs', () => {
 
   it('trips the minimum-count guard when the settings sentence is removed', () => {
     const root = makeRepoFixture();
-    patchFixtureFile(root, 'docs/SPEC.md', 'Settings keys with defaults: `fixture_setting` (`1`).\n', '');
+    // The list spans wrapped lines; removing the whole block is the "renamed/reflowed" case.
+    patchFixtureFile(
+      root,
+      'docs/SPEC.md',
+      'Settings keys with defaults: `fixture_hash`, `fixture_setting` (`1`)',
+      'Settings keys removed: `fixture_hash`, `fixture_setting` (`1`)',
+    );
     const findings = runCheck(root).findings.filter((finding) => finding.group === 'settings');
     expect(findings.some((finding) => finding.message.includes('setting default(s) could be parsed'))).toBe(true);
+  });
+
+  it('requires a documented default for every setting with a literal code default', () => {
+    const root = makeRepoFixture();
+    // The key name is still documented elsewhere, but its `(value)` pair is gone: the old
+    // per-key loop only compared pairs that still existed, so this used to pass.
+    patchFixtureFile(root, 'docs/SPEC.md', '`fixture_setting` (`1`)', '`fixture_setting`');
+    const findings = runCheck(root).findings.filter((finding) => finding.group === 'settings');
+    expect(findings.some((finding) => finding.message.includes('fixture_setting has code default "1"'))).toBe(true);
+  });
+
+  it('fails when a whole documented setting default is deleted', () => {
+    const root = makeRepoFixture();
+    patchFixtureFile(root, 'docs/SPEC.md', '`fixture_setting_12` (`12`).', '.');
+    const findings = runCheck(root).findings.filter((finding) => finding.group === 'settings');
+    expect(findings.some((finding) => finding.message.includes('setting default(s) could be parsed'))).toBe(true);
+    expect(findings.some((finding) => finding.message.includes('fixture_setting_12 has code default "12"'))).toBe(true);
+  });
+
+  it('keeps an empty literal default out of the per-key rule', () => {
+    const clean = makeRepoFixture();
+    // `fixture_hash: ''` mirrors `dashboard_password_hash`: documented by name, no comparable
+    // default, so the per-key rule must stay quiet.
+    expect(runCheck(clean).findings.filter((finding) => finding.group === 'settings')).toEqual([]);
+    const changed = makeRepoFixture();
+    patchFixtureFile(changed, 'src/db/repos.ts', "fixture_hash: ''", "fixture_hash: 'abc'");
+    const findings = runCheck(changed).findings.filter((finding) => finding.group === 'settings');
+    expect(findings.some((finding) => finding.message.includes('fixture_hash has code default "abc"'))).toBe(true);
   });
 
   it('flags a documented setting that is not a DEFAULT_SETTINGS key', () => {
@@ -982,8 +1040,23 @@ describe('D-14: check-docs self-test', () => {
     expect(failures.join('\n')).toContain('TRUST_PROXY code default flipped');
   });
 
+  it('B1: the floor is independent of the case-name array', () => {
+    // Simulates deleting a fixture *and* its name: every remaining name is unknown, so only
+    // the literal floor can fail the list. The old `names.length` floor dropped with the
+    // deleted name and reported success.
+    const short = Array.from({ length: MIN_DOC_SELF_TEST_CASES - 1 }, (_, index) => ({
+      name: `renamed-fixture-${index}`,
+      expectClean: true,
+    }));
+    const { failures } = runDocsSelfTest({ createFixtures: () => short });
+    expect(failures.join('\n')).toContain(`at least ${MIN_DOC_SELF_TEST_CASES}`);
+    expect(failures.join('\n')).toContain('passes vacuously');
+  });
+
   it('B1: the declared required fixture names are all registered', () => {
-    expect(MIN_DOC_SELF_TEST_CASES).toBeGreaterThan(0);
+    // Pinned literal (not `DOC_SELF_TEST_CASE_NAMES.length`): a floor derived from the list
+    // it guards drops with it, so deleting a fixture and its name used to pass vacuously.
+    expect(MIN_DOC_SELF_TEST_CASES).toBe(19);
     const names = createDocCheckFixtures().map((fixture) => fixture.name);
     expect(names.length).toBeGreaterThanOrEqual(MIN_DOC_SELF_TEST_CASES);
     for (const name of DOC_SELF_TEST_CASE_NAMES) expect(names).toContain(name);
@@ -1124,8 +1197,23 @@ describe('D-05: .env.example parity', () => {
     expect(failures.join('\n')).toContain('stale key no code reads');
   });
 
+  it('B1: the floor is independent of the case-name array', () => {
+    // Deleting a fixture and its name used to lower the `names.length` floor with it; only a
+    // pinned literal rejects a list where every registered name is unknown.
+    const short = Array.from({ length: MIN_ENV_SELF_TEST_CASES - 1 }, (_, index) => ({
+      name: `renamed-fixture-${index}`,
+      expectClean: true,
+      mutate: () => undefined,
+    }));
+    const { failures } = runEnvSelfTest({ createFixtures: () => short });
+    expect(failures.join('\n')).toContain(`at least ${MIN_ENV_SELF_TEST_CASES}`);
+    expect(failures.join('\n')).toContain('passes vacuously');
+  });
+
   it('B1: the declared required fixture names are all registered', () => {
-    expect(MIN_ENV_SELF_TEST_CASES).toBeGreaterThan(0);
+    // Pinned literal (not `ENV_SELF_TEST_CASE_NAMES.length`), for the same reason as the
+    // check-docs and commit-linter floors.
+    expect(MIN_ENV_SELF_TEST_CASES).toBe(7);
     const names = createEnvExampleFixtures().map((fixture) => fixture.name);
     expect(names.length).toBeGreaterThanOrEqual(MIN_ENV_SELF_TEST_CASES);
     for (const name of ENV_SELF_TEST_CASE_NAMES) expect(names).toContain(name);
