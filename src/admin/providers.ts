@@ -23,6 +23,7 @@ import {
 import {
   SETTING_MODELS_SYNC_PROVIDER_ID,
   probeAndRecord,
+  probeMaxBytes,
   probeProvider,
   recordProbeSuccess,
   syncFailureMessage,
@@ -217,7 +218,9 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
       apiKey = asString(stored.apiKey);
       if (!apiKey) fail(400, 'invalid_request', 'apiKey is required');
     }
-    const probe = await probeProvider({ baseUrl, apiKey });
+    // P06: a draft probe honors `upstream_response_max_bytes` (8 MiB default) like the
+    // stored-provider test/sync path, instead of always buffering the full probe default.
+    const probe = await probeProvider({ baseUrl, apiKey }, undefined, probeMaxBytes(ctx));
     if (probe.detail !== null) ctx.logger?.warn?.({ baseUrl, detail: probe.detail }, 'provider draft test failed');
     return {
       ok: probe.ok,

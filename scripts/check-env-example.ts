@@ -242,8 +242,12 @@ export const ENV_SELF_TEST_CASE_NAMES: readonly string[] = [
   'stale key no code reads',
 ];
 
-/** B1: hard floor for the fixture count; below it the self-test cannot prove anything. */
-export const MIN_ENV_SELF_TEST_CASES = ENV_SELF_TEST_CASE_NAMES.length;
+/**
+ * B1: hard floor for the fixture count. Deliberately a literal pinned by the docs, not
+ * `ENV_SELF_TEST_CASE_NAMES.length`: a floor derived from the list it guards drops with it,
+ * so deleting a fixture *and* its name used to leave the self-test passing vacuously.
+ */
+export const MIN_ENV_SELF_TEST_CASES = 7;
 
 /** B1: why a fixture list is unable to fail the checker (empty, too small, missing names). */
 export function envSelfTestRegistrationFailures(fixtures: readonly { name: string }[]): string[] {

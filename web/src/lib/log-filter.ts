@@ -6,6 +6,8 @@
  * or DOM dependency (vitest runs in the node environment).
  */
 
+import { MAX_PAGE_SIZE } from './pagination.js';
+
 export const LOG_SURFACES = ['all', 'chat', 'responses', 'messages', 'embeddings'] as const;
 export const LOG_OK_FILTERS = ['all', 'ok', 'error'] as const;
 export const LOG_STREAM_FILTERS = ['all', 'stream', 'buffered'] as const;
@@ -20,6 +22,15 @@ export type LogRangeFilter = (typeof LOG_RANGE_FILTERS)[number];
 export type LogTimeMode = (typeof LOG_TIME_MODES)[number];
 
 export const DEFAULT_LOG_PAGE_SIZE = 25;
+
+/**
+ * Server bounds mirrored from `src/admin/util.ts#parseLogQuery`: `limit` is an integer in
+ * 1..500 and `offset` is an integer in 0..1_000_000. A query outside them is answered with
+ * a 400, which used to dead-end the Logs view in an error + "no logs" state.
+ */
+export const LOG_PAGE_SIZE_MIN = 1;
+export const LOG_PAGE_SIZE_MAX = MAX_PAGE_SIZE;
+export const LOG_OFFSET_MAX = 1_000_000;
 
 /** Route of the filtered Logs view; drill-down links share this base. */
 export const LOGS_ROUTE = '/dashboard/logs';
@@ -67,9 +78,35 @@ function pickOption<T extends string>(value: string | null, allowed: readonly T[
   return value !== null && (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
 }
 
+/**
+ * P07: `size` comes from an editable URL, so a hand-edited `?size=1000` must not reach the
+ * admin API. A value outside the server bounds falls back to the default rather than the
+ * nearest bound: a bogus link renders the standard page size instead of an arbitrary one,
+ * and the value always matches a `pageSizeOptions` entry.
+ */
+export function normalizeLogPageSize(value: number): number {
+  if (!Number.isInteger(value) || value < LOG_PAGE_SIZE_MIN || value > LOG_PAGE_SIZE_MAX) {
+    return DEFAULT_LOG_PAGE_SIZE;
+  }
+  return value;
+}
+
+/** Largest 1-based page whose offset `(page - 1) * pageSize` still fits `LOG_OFFSET_MAX`. */
+export function maxLogPage(pageSize: number): number {
+  return Math.floor(LOG_OFFSET_MAX / normalizeLogPageSize(pageSize)) + 1;
+}
+
+/**
+ * P07: a page whose offset would exceed the server's `offset` ceiling falls back to the
+ * first page, so the API can never answer `400 offset must be between 0 and 1000000`.
+ */
+export function normalizeLogPage(value: number, pageSize: number): number {
+  if (!Number.isInteger(value) || value < 1 || value > maxLogPage(pageSize)) return 1;
+  return value;
+}
+
 export function parseLogFilters(params: URLSearchParams): LogFilters {
-  const page = Number(params.get('page'));
-  const size = Number(params.get('size'));
+  const pageSize = normalizeLogPageSize(Number(params.get('size')));
   return {
     surface: pickOption(params.get('surface'), LOG_SURFACES, 'all'),
     ok: pickOption(params.get('ok'), LOG_OK_FILTERS, 'all'),
@@ -80,8 +117,8 @@ export function parseLogFilters(params: URLSearchParams): LogFilters {
     providerId: params.get('provider') ?? '',
     keyId: params.get('key') ?? '',
     search: params.get('q') ?? '',
-    page: Number.isInteger(page) && page > 0 ? page : 1,
-    pageSize: Number.isInteger(size) && size > 0 ? size : DEFAULT_LOG_PAGE_SIZE,
+    page: normalizeLogPage(Number(params.get('page')), pageSize),
+    pageSize,
     liveTail: params.get('tail') === '1',
     timeMode: pickOption(params.get('time'), LOG_TIME_MODES, 'relative'),
   };
@@ -134,9 +171,13 @@ export interface LogQueryRecord {
  * clock at runtime.
  */
 export function logFiltersToQuery(filters: LogFilters, now: number = Date.now()): LogQueryRecord {
+  // P07: last line of defence before the admin API. A filter state assembled outside the
+  // URL parser (a programmatic patch, a saved view, a deep link) must still map to a
+  // `limit`/`offset` pair the server accepts.
+  const limit = normalizeLogPageSize(filters.pageSize);
   const query: LogQueryRecord = {
-    limit: filters.pageSize,
-    offset: (filters.page - 1) * filters.pageSize,
+    limit,
+    offset: (normalizeLogPage(filters.page, limit) - 1) * limit,
   };
   if (filters.surface !== 'all') query.surface = filters.surface;
   if (filters.ok === 'ok') query.ok = true;

@@ -37,23 +37,32 @@ export function installGatewayErrorHandler(scope: FastifyInstance, ctx: AppConte
     // A-11: the body-limit failure must not expose the Fastify internal code
     // (`FST_ERR_CTP_BODY_TOO_LARGE`) or claim a generic invalid request.
     const payloadTooLarge = status === 413 || fastifyCode === 'FST_ERR_CTP_BODY_TOO_LARGE';
-    const apiError =
-      error instanceof ApiError
-        ? error
-        : payloadTooLarge
-          ? new ApiError(
-              'invalid_request_error',
-              `Request body is too large; the configured body limit (BODY_LIMIT) is ${ctx.config.bodyLimit} bytes.`,
-              { status: 413, code: 'payload_too_large' },
-            )
-          : new ApiError(
-              status >= 500 ? 'api_error' : 'invalid_request_error',
-              status >= 500 ? 'Internal server error.' : error.message,
-              {
-                status,
-                code: status >= 500 ? 'internal_error' : (fastifyCode ?? 'invalid_request'),
-              },
-            );
+    // P12(1): any other Fastify internal code (`FST_ERR_*`, e.g. the 415 media type
+    // rejection) is framework text written for developers; mirror the admin handler and
+    // answer the documented `invalid_request` shape instead of leaking the internal code
+    // or the parser message.
+    const internalFrameworkCode = fastifyCode !== undefined && fastifyCode.startsWith('FST_ERR_');
+    let apiError: ApiError;
+    if (error instanceof ApiError) {
+      apiError = error;
+    } else if (payloadTooLarge) {
+      apiError = new ApiError(
+        'invalid_request_error',
+        `Request body is too large; the configured body limit (BODY_LIMIT) is ${ctx.config.bodyLimit} bytes.`,
+        { status: 413, code: 'payload_too_large' },
+      );
+    } else if (status >= 500) {
+      apiError = new ApiError('api_error', 'Internal server error.', { status, code: 'internal_error' });
+    } else {
+      apiError = new ApiError(
+        'invalid_request_error',
+        internalFrameworkCode ? 'Invalid request' : error.message,
+        {
+          status,
+          code: internalFrameworkCode ? 'invalid_request' : (fastifyCode ?? 'invalid_request'),
+        },
+      );
+    }
     if (status >= 500) scope.log.error({ err: error, url: request.url }, 'gateway request failed');
     if (reply.raw.headersSent || reply.raw.writableEnded) return;
     const state = request.gateway;

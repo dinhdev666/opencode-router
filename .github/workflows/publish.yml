@@ -39,8 +39,10 @@ on:
 # Never cancel a publish that is already pushing: a half-updated tag list is worse than a
 # queued run. The requested tag is part of the key because a dispatch's `github.ref` is the
 # dispatch branch, so two different tags dispatched from main must not cancel each other.
+# `github.ref_name` (not `github.ref`) keeps a tag push (`refs/tags/v1.0.0`) and a dispatch
+# (`v1.0.0`) on one normalized key, so the same version cannot run twice concurrently.
 concurrency:
-  group: publish-${{ inputs.tag || github.ref }}
+  group: publish-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 permissions:

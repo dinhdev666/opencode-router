@@ -35,6 +35,9 @@ import {
   LOG_RANGE_MS,
   logFiltersToQuery,
   logsHref,
+  maxLogPage,
+  normalizeLogPage,
+  normalizeLogPageSize,
   parseLogFilters,
   serializeLogFilters,
   type LogFilters,
@@ -173,6 +176,10 @@ export function LogsPage(): ReactNode {
       setSearchParams(
         (current) => {
           const next: LogFilters = { ...parseLogFilters(current), ...patch };
+          // P07: never write a page/size the admin API rejects back into the URL, so the
+          // address bar stays replayable even if a caller passes out-of-range values.
+          next.pageSize = normalizeLogPageSize(next.pageSize);
+          next.page = normalizeLogPage(next.page, next.pageSize);
           if (options.resetPage) next.page = 1;
           return serializeLogFilters(next);
         },
@@ -229,8 +236,18 @@ export function LogsPage(): ReactNode {
   // response for the current query arrives.
   const logs = resource.stale ? [] : resource.data?.logs ?? [];
   const total = resource.stale ? 0 : resource.data?.total ?? 0;
-  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  // P07: `pageCount` must come from the last *settled* payload. Reading the (zeroed) display
+  // total collapsed it to 1 while the next page was in flight, so the clamp effect below
+  // rewrote the URL back to page 1 and aborted the request the operator had just started.
+  // The page count is also bounded by the server's offset ceiling, so "Last page" can never
+  // request an offset the admin API rejects.
+  const settledTotal = resource.data?.total ?? 0;
+  const pageCount = Math.max(1, Math.min(Math.ceil(settledTotal / pageSize), maxLogPage(pageSize)));
   const safePage = Math.min(page, pageCount);
+  // P07: the shared `Pagination` derives its own count from `total`, which can exceed the
+  // server's offset window on a very large table. Clamp the requested page here so Next at
+  // the last reachable page is a no-op instead of normalizing back to page 1.
+  const changePage = (value: number): void => setPage(Math.min(Math.max(1, value), pageCount));
   const refreshList = resource.refresh;
   const providerOptions = providersResource.data?.providers ?? [];
   const keyOptions = keysResource.data?.keys ?? [];
@@ -258,11 +275,14 @@ export function LogsPage(): ReactNode {
   const pruneValid = /^\d+$/.test(pruneDays.trim()) && pruneDaysValue >= 1 && pruneDaysValue <= 3650;
   const pruneError = pruneValid ? null : 'Enter a whole number of days between 1 and 3650.';
 
-  // Never strand the operator on a page that no longer has rows.
+  // Never strand the operator on a page that no longer has rows. P07: only a settled
+  // payload can prove the page is gone — while the request for the current page is in
+  // flight (`loading`/`stale`) `pageCount` still describes the previous query, and clamping
+  // against it snapped the operator back to page 1 and aborted every Next/Last request.
   useEffect(() => {
-    if (!resource.data) return;
+    if (resource.loading || resource.stale || !resource.data) return;
     if (page > pageCount) setPage(pageCount);
-  }, [page, pageCount, resource.data]);
+  }, [page, pageCount, resource.data, resource.loading, resource.stale]);
 
   // Poll fallback: no SSE feed exists, so the tail refreshes on the poll interval.
   // WEB-20: only page 1 auto-refreshes; on a deeper page new rows would shift the window
@@ -919,7 +939,7 @@ export function LogsPage(): ReactNode {
                 page={safePage}
                 pageSize={pageSize}
                 total={total}
-                onPageChange={setPage}
+                onPageChange={changePage}
                 onPageSizeChange={setPageSize}
               />
             </div>

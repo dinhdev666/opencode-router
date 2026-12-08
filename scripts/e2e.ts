@@ -1269,7 +1269,26 @@ async function main(): Promise<void> {
         assert(servedAfter === servedBefore, `an upstream was called: ${servedBefore} → ${servedAfter}`);
         const after = await waitForLogTotalStable(before + 1);
         assert(after === before + 1, `expected exactly one new log row, delta=${after - before}`);
-        return '403 model_not_allowed, no upstream call, log delta 1';
+
+        // P11: the metadata surface obeys the same allowlist instead of advertising a model
+        // the key will reject with 403.
+        const models = await e2eFetch(`${BASE}/v1/models`, {
+          headers: { authorization: `Bearer ${created.plaintext}` },
+        });
+        assert(models.ok, `GET /v1/models status ${models.status}`);
+        const listed = (await models.json()) as { data?: Array<{ id?: string }> };
+        const ids = (listed.data ?? []).map((model) => model.id);
+        assert(ids.length === 1 && ids[0] === MODEL, `allowlisted list = ${JSON.stringify(ids)}`);
+        const forbidden = await e2eFetch(`${BASE}/v1/models/opencode%2Fbig-pickle`, {
+          headers: { authorization: `Bearer ${created.plaintext}` },
+        });
+        const forbiddenBody = (await forbidden.json()) as { error?: { code?: string } };
+        assert(forbidden.status === 404, `forbidden model id status ${forbidden.status}`);
+        assert(
+          forbiddenBody.error?.code === 'model_not_found',
+          `forbidden model id code ${forbiddenBody.error?.code}`,
+        );
+        return '403 model_not_allowed, no upstream call, log delta 1, models list filtered';
       } finally {
         await adminJson(`/keys/${created.key.id}`, { method: 'DELETE' });
       }
@@ -3650,6 +3669,33 @@ async function main(): Promise<void> {
           assert(row, 'the bodyless stream was never logged');
           assert(row.ok === false && row.status === 502, `log row ok=${row.ok} status=${row.status}`);
           detail = `502 ${body.error?.code}`;
+        });
+        return detail;
+      } finally {
+        await mockControl(MOCK_A_PORT, { reset: true });
+      }
+    });
+
+    await check('P01: a 200 + text/event-stream that sends no frame is a retryable 502', async () => {
+      await mockControl(MOCK_A_PORT, { reset: true });
+      await mockControl(MOCK_A_PORT, { streamEmpty200: true });
+      try {
+        let detail = '';
+        await withOnlyProviders(['primary'], async () => {
+          const before = await logTotal();
+          const response = await gateway('/v1/chat/completions', {
+            body: { model: MODEL, messages: [{ role: 'user', content: 'ping' }], stream: true, max_tokens: 8 },
+            userAgent: 'e2e-p01-empty-stream',
+          });
+          const body = (await response.json()) as { error?: { code?: string } };
+          assert(response.status === 502, `expected 502, got ${response.status}: ${JSON.stringify(body).slice(0, 200)}`);
+          assert(body.error?.code === 'upstream_not_streaming', `unexpected code ${body.error?.code}`);
+          const row = await findLogByUserAgent('e2e-p01-empty-stream');
+          assert(row, 'the empty stream was never logged');
+          assert(row.ok === false && row.status === 502, `log row ok=${row.ok} status=${row.status}`);
+          const after = await waitForLogTotalStable(before + 1);
+          assert(after === before + 1, `expected exactly one log row, delta=${after - before}`);
+          detail = `502 ${body.error?.code}, one log row`;
         });
         return detail;
       } finally {

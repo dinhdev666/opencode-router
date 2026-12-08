@@ -55,11 +55,12 @@ export const MIN_DOCUMENTED_DEFAULTS = 4;
 /** Name of the `src/config.ts` constant holding the `TRUST_PROXY` code default. */
 const TRUST_PROXY_DEFAULT_CONSTANT = 'TRUST_PROXY_DEFAULT';
 /**
- * `docs/SPEC.md` must document at least this many setting defaults or the
- * "Settings keys with defaults" list was renamed/reflowed and the comparison went blind.
- * The fixture tree documents exactly one key, the real tree twelve.
+ * `docs/SPEC.md` must document at least this many setting defaults or the "Settings keys
+ * with defaults" list was renamed/reflowed and the comparison went blind. The real tree
+ * documents twelve comparable defaults (plus `dashboard_password_hash` by name only), and
+ * the self-test fixture tree mirrors that shape, so both trees satisfy the floor.
  */
-const MIN_DOCUMENTED_SETTINGS = 1;
+export const MIN_DOCUMENTED_SETTINGS = 12;
 /**
  * Receivers that register a Fastify route. A `.get('/x')` on anything else (`cache`,
  * `map`, …) is a method call, not an endpoint — treating it as one would invent routes.
@@ -495,6 +496,20 @@ export function runCheck(root = ROOT): CheckResult {
       });
     }
   }
+  // Mirror of the env checker's per-var rule: the comparison above only covers pairs that
+  // still exist, so a deleted `(value)` pair used to pass as long as the key name was still
+  // mentioned somewhere. Every setting with a comparable literal default needs its own pair.
+  // An empty literal (`dashboard_password_hash: ''`) has no comparable default and is
+  // covered by the name check instead.
+  for (const [name, codeValue] of settingDefaults) {
+    if (codeValue.length === 0) continue;
+    if (!documentedSettings.has(name)) {
+      findings.push({
+        group: 'settings',
+        message: `${name} has code default "${codeValue}" but docs/SPEC.md documents no default for it`,
+      });
+    }
+  }
 
   const routes = collectRoutes(root);
   const documented = collectDocumentedEndpoints(docs);
@@ -577,7 +592,19 @@ export const config = {
 }
 `,
   'src/db/repos.ts': `export const DEFAULT_SETTINGS: Record<string, string> = {
+  fixture_hash: '',
   fixture_setting: '1',
+  fixture_setting_02: '2',
+  fixture_setting_03: '3',
+  fixture_setting_04: '4',
+  fixture_setting_05: '5',
+  fixture_setting_06: '6',
+  fixture_setting_07: '7',
+  fixture_setting_08: '8',
+  fixture_setting_09: '9',
+  fixture_setting_10: '10',
+  fixture_setting_11: '11',
+  fixture_setting_12: '12',
 };
 `,
   '.env.example': `FIXTURE_FLAG=false
@@ -602,7 +629,11 @@ Environment variables (\`src/config.ts\`):
 | \`TRUST_PROXY\` | \`false\` | Fixture trust-proxy default (read from \`TRUST_PROXY_DEFAULT\`) |
 | \`NODE_ENV\` | \`production\` | Runtime mode read by \`src/server.ts\` |
 
-Settings keys with defaults: \`fixture_setting\` (\`1\`).
+Settings keys with defaults: \`fixture_hash\`, \`fixture_setting\` (\`1\`), \`fixture_setting_02\` (\`2\`),
+\`fixture_setting_03\` (\`3\`), \`fixture_setting_04\` (\`4\`), \`fixture_setting_05\` (\`5\`),
+\`fixture_setting_06\` (\`6\`), \`fixture_setting_07\` (\`7\`), \`fixture_setting_08\` (\`8\`),
+\`fixture_setting_09\` (\`9\`), \`fixture_setting_10\` (\`10\`), \`fixture_setting_11\` (\`11\`),
+\`fixture_setting_12\` (\`12\`).
 
 Routes: \`GET /fixture/get\`.
 `,
@@ -727,7 +758,16 @@ export function createDocCheckFixtures(): DocCheckFixture[] {
     {
       name: 'settings defaults list removed',
       expectClean: false,
-      mutate: (root) => replace(root, 'docs/SPEC.md', 'Settings keys with defaults: `fixture_setting` (`1`).\n', ''),
+      mutate: (root) => {
+        const file = join(root, 'docs/SPEC.md');
+        // The list spans several wrapped lines, so it is removed as a block rather than by
+        // matching one exact rendering: a re-wrapped fixture must still exercise this case.
+        writeFileSync(
+          file,
+          readFileSync(file, 'utf8').replace(/Settings keys with defaults:[\s\S]*?\n\n/, '\n'),
+          'utf8',
+        );
+      },
     },
     {
       // T15: the documented `TRUST_PROXY` default must come from the exported constant,
@@ -767,8 +807,12 @@ export const DOC_SELF_TEST_CASE_NAMES: readonly string[] = [
   'TRUST_PROXY code default flipped',
 ];
 
-/** B1: hard floor for the fixture count; below it the self-test cannot prove anything. */
-export const MIN_DOC_SELF_TEST_CASES = DOC_SELF_TEST_CASE_NAMES.length;
+/**
+ * B1: hard floor for the fixture count. Deliberately a literal pinned by the docs, not
+ * `DOC_SELF_TEST_CASE_NAMES.length`: a floor derived from the list it guards drops with it,
+ * so deleting a fixture *and* its name used to leave the self-test passing vacuously.
+ */
+export const MIN_DOC_SELF_TEST_CASES = 19;
 
 /** B1: why a fixture list is unable to fail the checker (empty, too small, missing names). */
 export function docSelfTestRegistrationFailures(fixtures: readonly { name: string }[]): string[] {
