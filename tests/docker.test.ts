@@ -28,6 +28,7 @@ const dockerfile = readRepoFile('Dockerfile');
 const dockerignore = readRepoFile('.dockerignore');
 const compose = readRepoFile('docker-compose.yml');
 const workflow = readRepoFile('.github/workflows/ci.yml');
+const publishWorkflow = readRepoFile('.github/workflows/publish.yml');
 
 /** Dockerfile instructions with comments and blank lines removed, one per entry. */
 const dockerfileInstructions: string[] = dockerfile
@@ -185,5 +186,153 @@ describe('CI workflow', () => {
     expect(job).toMatch(/if: always\(\)/);
     expect(job).toContain('docker rm -f');
     expect(job).toContain('docker volume rm');
+  });
+});
+
+/* ------------------------------------------------- Docker Hub publish workflow (tag) */
+
+describe('Publish workflow', () => {
+  /** The text of one top-level job: a job body is indented four spaces. */
+  function jobBlock(job: string): string {
+    const marker = `\n  ${job}:\n`;
+    const start = publishWorkflow.indexOf(marker);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const rest = publishWorkflow.slice(start + marker.length);
+    const next = /\n  [a-z][a-z0-9-]*:\n/.exec(rest);
+    return next === null ? rest : rest.slice(0, next.index);
+  }
+
+  it('is triggered by a version tag push and by a manual dispatch', () => {
+    expect(publishWorkflow).toMatch(/^name: Publish image$/m);
+    expect(publishWorkflow).toMatch(/^  push:\n(?:.*\n)*?    tags: \['v\*\.\*\.\*'\]$/m);
+    expect(publishWorkflow).toMatch(/^  workflow_dispatch:$/m);
+    expect(publishWorkflow).toMatch(/^        type: string$/m);
+    // A publish must never be cancelled mid-push: half a tag list is worse than a queue.
+    // The requested tag is part of the key because a dispatch's ref is the dispatch branch.
+    expect(publishWorkflow).toMatch(
+      /^concurrency:\n  group: publish-\$\{\{ inputs\.tag \|\| github\.ref \}\}\n  cancel-in-progress: false$/m,
+    );
+    expect(publishWorkflow).toMatch(/^permissions:\n  contents: read$/m);
+    // Every action runs on the Node 24 runtime: Node 20 was removed from the runners.
+    expect(publishWorkflow).toContain('uses: actions/checkout@v7');
+    expect(publishWorkflow).not.toMatch(/uses: actions\/[a-z-]+@v[1-4]\b/);
+  });
+
+  it('never hardcodes Docker Hub credentials', () => {
+    expect(publishWorkflow).toContain('${{ secrets.DOCKERHUB_USERNAME }}');
+    expect(publishWorkflow).toContain('${{ secrets.DOCKERHUB_TOKEN }}');
+    // Every `password:` value must be the secret expression, never a literal token.
+    const passwordLines = publishWorkflow
+      .split('\n')
+      .filter((line) => line.trim().startsWith('password:'));
+    expect(passwordLines.length).toBeGreaterThan(0);
+    for (const line of passwordLines) {
+      expect(line.trim()).toBe('password: ${{ secrets.DOCKERHUB_TOKEN }}');
+    }
+  });
+
+  it('validates the git tag before deriving the Docker tag from it', () => {
+    const resolve = jobBlock('version');
+    // A missing `v` would otherwise be silently stripped and pass every later check.
+    expect(resolve).toMatch(/case "\$TAG" in\n\s+v\*\)/);
+    expect(resolve).toContain("must start with 'v'");
+    expect(resolve).toContain('VERSION="${TAG#v}"');
+    // Strict semver: `v1.0` and `v01.0.0` must fail instead of publishing a surprising tag.
+    expect(resolve).toContain('grep -Eq');
+    expect(resolve).toContain('is not v<major>.<minor>.<patch>');
+    // A tag off main has never passed the required main-branch gate.
+    expect(resolve).toContain('git merge-base --is-ancestor');
+    expect(resolve).toContain('origin/main');
+    expect(resolve).toContain('MERGED=false');
+    // The guards read refs, so they are fetched explicitly instead of trusting checkout.
+    expect(publishWorkflow).toContain("'+refs/heads/main:refs/remotes/origin/main'");
+    // The tag and its commit are resolved once and reused, never re-derived per job.
+    expect(resolve).toContain('echo "tag=${TAG}"');
+    expect(resolve).toContain('echo "sha=$(git rev-parse "${TAG}^{commit}")"');
+  });
+
+  it('keeps latest for the highest stable release merged into main only', () => {
+    const resolve = jobBlock('version');
+    // Version sort, not lexicographic: v1.10.0 must outrank v1.9.0.
+    expect(resolve).toContain('sort -V');
+    expect(resolve).toContain('NEWEST');
+    // Only tags merged into main count, so an unmerged tag cannot freeze latest...
+    expect(resolve).toContain("git tag --list --merged origin/main 'v*'");
+    // ...and an empty match must not abort the run through `set -o pipefail`.
+    expect(resolve).toContain('|| true; } | sort -V');
+    // A pre-release never becomes latest.
+    expect(resolve).toMatch(/case "\$VERSION" in\n\s+\*-\*\)/);
+    // The version tag is the only tag pushed by the build job; latest is moved later.
+    expect(resolve).toContain('TAGS="${IMAGE}:${VERSION}"');
+    expect(resolve).toContain('UPDATE_LATEST=true');
+    expect(resolve).toContain('echo "update_latest=${UPDATE_LATEST}"');
+    // An unmerged tag forced through with allow_unmerged may never claim latest.
+    expect(resolve).toContain("if [ \"$MERGED\" != 'true' ]; then");
+    // Both architectures are always built: a per-run override could replace a published
+    // multi-arch tag with a single-arch index, so the list lives in the workflow env.
+    expect(publishWorkflow).toMatch(/^env:\n(?:.*\n)*?  PLATFORMS: linux\/amd64,linux\/arm64$/m);
+    expect(publishWorkflow).not.toContain('default: linux/amd64');
+    expect(resolve).not.toContain('INPUT_PLATFORMS');
+    // The smoke job runs on amd64, so a list without it is rejected up front regardless.
+    expect(resolve).toContain('TARGET_PLATFORMS="${PLATFORMS:-linux/amd64,linux/arm64}"');
+    expect(resolve).toContain('case ",${TARGET_PLATFORMS}," in');
+    expect(resolve).toContain('*,linux/amd64,*)');
+  });
+
+  it('builds and pushes a multi-arch image through buildx', () => {
+    const publish = jobBlock('publish');
+    // A dispatch defaults to the dispatch branch, so the build is pinned to the tag...
+    expect(publish).toContain('ref: refs/tags/${{ needs.version.outputs.tag }}');
+    // ...and the checkout is checked against the resolver's commit before anything is pushed.
+    expect(publish).toContain('run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"');
+    expect(publish).toContain('docker/setup-qemu-action@v4');
+    expect(publish).toContain('docker/setup-buildx-action@v4');
+    expect(publish).toContain('docker/login-action@v4');
+    expect(publish).toContain('docker/build-push-action@v7');
+    expect(publish).toMatch(/^          push: true$/m);
+    expect(publish).toContain('needs.version.outputs.tags');
+    expect(publish).toContain('needs.version.outputs.platforms');
+    // Attestation/SBOM manifests break older Docker and Portainer clients.
+    expect(publish).toMatch(/^          provenance: false$/m);
+    // The OCI revision is the tagged commit, not the dispatch branch head.
+    expect(publish).toContain('org.opencontainers.image.revision=${{ needs.version.outputs.sha }}');
+    // An image that has not been smoked yet must never be the default pull tag.
+    expect(publish).not.toContain(':latest');
+  });
+
+  it('smoke-tests the image it just pushed and always cleans up', () => {
+    const smoke = jobBlock('smoke');
+    expect(smoke).toContain('needs: [version, publish]');
+    expect(smoke).toContain('docker pull');
+    // The published tag is pulled back, so the registry artifact is what gets booted.
+    expect(smoke).toContain('needs.version.outputs.version');
+    // Booting is not enough: the image must carry the revision of the tag it claims.
+    expect(smoke).toContain('org.opencontainers.image.revision');
+    expect(smoke).toContain('EXPECTED_SHA');
+    expect(smoke).toContain('/health');
+    expect(smoke).toContain('"status":"ok"');
+    expect(smoke).toContain("test \"$status\" = '302'");
+    expect(smoke).toContain("test \"$location\" = '/login'");
+    expect(smoke).toMatch(/if: always\(\)/);
+    expect(smoke).toContain('docker rm -f');
+    expect(smoke).toContain('docker volume rm');
+  });
+
+  it('moves latest only after the smoke job passed', () => {
+    const latest = jobBlock('latest');
+    expect(latest).toContain('needs: [version, smoke]');
+    expect(latest).toContain("if: needs.version.outputs.update_latest == 'true'");
+    // Retagging the pushed manifest list needs no second build.
+    expect(latest).toContain('docker/setup-buildx-action@v4');
+    expect(latest).toContain('docker/login-action@v4');
+    expect(latest).toContain('docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}:${VERSION}"');
+    expect(publishWorkflow.indexOf('\n  smoke:\n')).toBeLessThan(publishWorkflow.indexOf('\n  latest:\n'));
+  });
+
+  it('never interpolates dispatch input straight into a run script', () => {
+    // `platforms` is free-text input; interpolating it into shell source would execute it.
+    expect(publishWorkflow).toContain('TAGS: ${{ steps.resolve.outputs.tags }}');
+    expect(publishWorkflow).toContain('PLATFORMS: ${{ steps.resolve.outputs.platforms }}');
+    expect(publishWorkflow).not.toContain('echo "${{');
   });
 });

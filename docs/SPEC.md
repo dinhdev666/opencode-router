@@ -1002,6 +1002,26 @@ and is unaffected.
 - CI also runs a non-required `Docker image` job: it builds the shipped `Dockerfile` and boots a container
   against a throw-away volume, asserting `/health` returns `"status":"ok"` and `/dashboard` answers `302` to
   `/login`, then removes the container, volume and image.
+- Publishes on a version tag: `.github/workflows/publish.yml` runs on `v*.*.*` tag pushes (plus a manual
+  `workflow_dispatch` that takes an existing tag, the platforms and an `allow_unmerged` override). The
+  resolver fails a tag without the `v` prefix, one that is not strict `v<major>.<minor>.<patch>[-prerelease]`
+  (build metadata is rejected too: `+` is not a legal Docker tag character) and one whose commit is not an
+  ancestor of `origin/main` (untested by the main-branch gate). The target platforms are fixed at workflow
+  level to `linux/amd64,linux/arm64` — there is no dispatch override, which would let a re-publish replace an
+  already-published multi-arch tag with a single-arch index — and the resolver still rejects a list without
+  `linux/amd64`, the smoke runner's architecture, before anything is pushed. It derives the Docker tag from
+  the git tag and decides `latest` from the highest stable tag merged into `origin/main` (`sort -V`), so a
+  pre-release, a re-run of an older release, a tag kept on an unmerged branch or an `allow_unmerged` publish
+  never claims `latest`. The push logs in with the `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` secrets (namespace
+  overridable through the `DOCKERHUB_NAMESPACE` repository variable) and builds both architectures with
+  buildx/QEMU and no attestation manifests. The build checks out `refs/tags/<tag>` and asserts its `HEAD`
+  equals the commit the resolver read from that tag — a dispatch would otherwise build the dispatch branch —
+  and the smoke job pulls the published tag back to assert the image's
+  `org.opencontainers.image.revision` label equals that same commit, `/health` → `"status":"ok"` and
+  `/dashboard` → `302` `/login`; only then does a final job retag that manifest list as `latest`
+  (`docker buildx imagetools`), so the default pull tag never points at an untested build. Deleting a
+  published tag upstream is the only way `latest` can move back. `tests/docker.test.ts` asserts this wiring;
+  the Docker Hub secrets are operator-supplied.
 
 ## 6. Container image (`Dockerfile`, `docker-compose.yml`)
 
@@ -1023,3 +1043,6 @@ and is unaffected.
 - `.dockerignore` keeps the build context minimal and secret-free: `node_modules`, `dist`, `web/dist`, `data`,
   `tmp`, `.git`, `.env*` (except `.env.example`), database files, logs, coverage and docs are never sent to the
   daemon.
+- Published images reuse the same `Dockerfile` and carry the OCI source/revision/version/license labels; the
+  released tags are `<namespace>/opencode-router:<version>` and, for the highest stable release,
+  `<namespace>/opencode-router:latest`.

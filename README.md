@@ -1,6 +1,7 @@
 # OpenCode Router
 
 [![CI](https://github.com/dinhdev666/opencode-router/actions/workflows/ci.yml/badge.svg)](https://github.com/dinhdev666/opencode-router/actions/workflows/ci.yml)
+[![Publish image](https://github.com/dinhdev666/opencode-router/actions/workflows/publish.yml/badge.svg)](https://github.com/dinhdev666/opencode-router/actions/workflows/publish.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
 
 Multi-provider **LLM gateway** with a premium glassmorphism dashboard.
@@ -155,6 +156,48 @@ Or use the bundled stack: `docker compose up -d --build` (`docker-compose.yml` p
 `/data` in the `router-data` volume, sets `restart: unless-stopped` and declares the health check). See
 `docker compose config` for the optional `DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY` and `PUBLIC_URL`
 knobs; `docker compose down` keeps the volume, `docker compose down -v` deletes it.
+
+### Release images (Docker Hub)
+
+A version tag publishes the image built from that commit — no manual `docker build`/`docker push`:
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+# → <namespace>/opencode-router:1.0.0  (+ :latest when this is the newest stable release on main)
+```
+
+`.github/workflows/publish.yml` then pushes `<namespace>/opencode-router:1.0.0`, builds `linux/amd64` and
+`linux/arm64`, and **pulls the published tag back** to smoke-test it (`/health` → `"status":"ok"`,
+`/dashboard` → `302 /login`). Only after that smoke test passes does it move
+`<namespace>/opencode-router:latest` onto the same digest (`docker buildx imagetools`, no second build), so
+the default pull tag never points at an unverified image. So a release is only green when the artifact on
+Docker Hub actually boots.
+
+- **One-time setup.** Add the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub
+  access token with **Read & Write** scope; never your account password) under *Settings → Secrets and
+  variables → Actions*. The optional repository **variable** `DOCKERHUB_NAMESPACE` publishes into an
+  organisation; without it the namespace is `DOCKERHUB_USERNAME` itself.
+- **`latest` follows the newest stable release.** It only moves for a stable tag (`v1.0.0`, not
+  `v1.0.0-rc.1`) that is the highest stable tag on `main`, compared with `sort -V` (`v1.10.0` > `v1.9.0`);
+  tags kept on unmerged branches and `allow_unmerged` publishes never touch it. Re-running an older tag
+  republishes that version alone, the build always comes from the tagged commit (checked out as
+  `refs/tags/<tag>`) and the smoke job compares the image's `org.opencontainers.image.revision` label with
+  the tag's commit. Deleting a published tag upstream is the only way `latest` can move back.
+- **Guards.** A tag that is not `v<major>.<minor>.<patch>[-prerelease]`, or that does not point to a commit
+  already on `main` (and therefore has never passed the required `Lint & test` / `Build & e2e` gate), fails
+  the run instead of publishing. Both architectures (`linux/amd64`, `linux/arm64`) are always built — there
+  is no per-run override, so re-publishing an existing tag can never quietly drop an architecture.
+- **Re-publishing.** *Actions → Publish image → Run workflow* takes an existing tag, the target platforms
+  and an `allow_unmerged` escape hatch for the `main` check.
+
+Then run the published image instead of building locally:
+
+```bash
+docker run -d --name opencode-router -p 20125:20125 \
+  -v opencode-router-data:/data \
+  -e DASHBOARD_PASSWORD='change-me' \
+  <namespace>/opencode-router:latest
+```
 
 - **Volumes and permissions.** The image creates `/data` owned by uid/gid `1000` before declaring
   `VOLUME /data`, so a fresh named volume inherits that ownership and the non-root process can bootstrap

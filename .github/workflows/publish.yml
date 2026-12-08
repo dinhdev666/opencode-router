@@ -1,0 +1,393 @@
+# Publishes the production image to Docker Hub whenever a version tag is pushed.
+#
+#   git tag v1.0.0 && git push origin v1.0.0
+#
+# → <namespace>/opencode-router:1.0.0 is pushed, and only after that exact image has passed
+#   a boot smoke test is <namespace>/opencode-router:latest moved onto it. `latest` therefore
+#   never points at an untested build, and only at a stable release that is also the highest
+#   stable tag on `main` (a pre-release, an unmerged tag or a re-run of an older release
+#   leaves it where it is).
+#
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   DOCKERHUB_USERNAME   Docker Hub account that owns the namespace
+#   DOCKERHUB_TOKEN      Docker Hub access token with Read & Write scope
+# Optional repository variable:
+#   DOCKERHUB_NAMESPACE  publish into an organisation namespace instead of the account
+#                        (defaults to DOCKERHUB_USERNAME)
+#
+# `docs/SPEC.md` §5/§6 document this pipeline and `tests/docker.test.ts` asserts its wiring.
+name: Publish image
+
+on:
+  push:
+    # Glob-level pre-filter only: tags that are not strict semver (`v1.0.0.1`, `v1.0.0-rc.1`)
+    # also arrive here and are sorted out by the resolver, so a malformed tag fails with an
+    # explicit error instead of publishing a surprising Docker tag.
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to publish (for example v1.0.0)
+        required: true
+        type: string
+      allow_unmerged:
+        description: Publish a tag that is not reachable from main (never updates latest)
+        required: false
+        default: false
+        type: boolean
+
+# Never cancel a publish that is already pushing: a half-updated tag list is worse than a
+# queued run. The requested tag is part of the key because a dispatch's `github.ref` is the
+# dispatch branch, so two different tags dispatched from main must not cancel each other.
+concurrency:
+  group: publish-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Docker Hub repository name. The namespace is resolved per run (secret/variable), the
+  # image name is fixed here so every job agrees on `<namespace>/opencode-router`.
+  IMAGE_NAME: opencode-router
+  # Both architectures are always built; there is deliberately no per-run override, because a
+  # narrower list would silently replace an already-published multi-arch tag with a
+  # single-arch index when an existing release is re-published.
+  PLATFORMS: linux/amd64,linux/arm64
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      image: ${{ steps.resolve.outputs.image }}
+      tags: ${{ steps.resolve.outputs.tags }}
+      platforms: ${{ steps.resolve.outputs.platforms }}
+      update_latest: ${{ steps.resolve.outputs.update_latest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # Full history and tags: the main-ancestry guard and the "highest stable tag"
+          # check both read git refs that the shallow default would not provide.
+          fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Fetch the refs the guards read
+        # `--prune` makes the tag list match upstream, so a tag deleted on the remote cannot
+        # keep deciding where `latest` points. Together with `sort -V` this keeps the
+        # decision deterministic instead of depending on checkout's fetch heuristic.
+        run: git fetch --quiet --prune origin '+refs/tags/*:refs/tags/*' '+refs/heads/main:refs/remotes/origin/main'
+
+      - name: Resolve the tag, the version and the image tags
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_ALLOW_UNMERGED: ${{ inputs.allow_unmerged }}
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          # `VERSION="${TAG#v}"` strips a `v` that may not be there, so a stray `1.0.0` tag
+          # would otherwise pass every later check and only fail inside a pipeline.
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "::error::tag '${TAG}' must start with 'v' (v<major>.<minor>.<patch>)"
+              exit 1
+              ;;
+          esac
+          if ! git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::'${TAG}' is not a tag in this repository"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          # Strict semver: the Docker tag is derived from this string, so `v1.0`,
+          # `v1.0.0.1` and `v01.0.0` must fail instead of publishing a surprising tag.
+          # Build metadata (`v1.0.0+build.1`) is rejected too: `+` is not a legal Docker
+          # tag character, so it could only ever fail later at the registry.
+          if ! printf '%s' "$VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::tag '${TAG}' is not v<major>.<minor>.<patch>[-prerelease]"
+            exit 1
+          fi
+
+          # A tag on an unmerged branch has never passed the required `Lint & test` /
+          # `Build & e2e` gate that runs on main, so it is not publishable by default — and
+          # even when it is forced through it may never become the `latest` tag.
+          MERGED=false
+          if git merge-base --is-ancestor "${TAG}^{commit}" origin/main; then
+            MERGED=true
+          elif [ "${INPUT_ALLOW_UNMERGED:-false}" != 'true' ]; then
+            echo "::error::'${TAG}' does not point to a commit on main (dispatch with allow_unmerged=true to override)"
+            exit 1
+          fi
+
+          NAMESPACE="${DOCKERHUB_NAMESPACE:-${DOCKERHUB_USERNAME}}"
+          if [ -z "$NAMESPACE" ]; then
+            echo "::error::set the DOCKERHUB_USERNAME secret (or the DOCKERHUB_NAMESPACE variable)"
+            exit 1
+          fi
+          IMAGE="${NAMESPACE}/${IMAGE_NAME:-opencode-router}"
+
+          # Invariant, not operator input: the list is fixed in the workflow `env`, so a
+          # dispatch cannot narrow a release to one architecture. The smoke job also runs on
+          # the amd64 runner and needs that leg to exist.
+          TARGET_PLATFORMS="${PLATFORMS:-linux/amd64,linux/arm64}"
+          case ",${TARGET_PLATFORMS}," in
+            *,linux/amd64,*) ;;
+            *)
+              echo "::error::linux/amd64 must stay in the platforms list for the smoke test (got '${TARGET_PLATFORMS}')"
+              exit 1
+              ;;
+          esac
+
+          TAGS="${IMAGE}:${VERSION}"
+          UPDATE_LATEST=false
+          case "$VERSION" in
+            *-*)
+              echo "pre-release ${VERSION}: the latest tag is left untouched"
+              ;;
+            *)
+              if [ "$MERGED" != 'true' ]; then
+                echo "::warning::${TAG} is not on main: the latest tag is left untouched"
+              else
+                # `latest` follows the highest stable tag (version sort, not lexicographic:
+                # v1.10.0 > v1.9.0), so re-publishing an older release is a no-op for it.
+                # Only tags merged into main count: a tag kept on an unmerged branch must
+                # not be able to freeze `latest` on an older release forever.
+                NEWEST="$( { git tag --list --merged origin/main 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true; } | sort -V | tail -n 1)"
+                if [ "${NEWEST#v}" = "$VERSION" ]; then
+                  UPDATE_LATEST=true
+                else
+                  echo "::warning::${TAG} is not the highest stable tag on main (${NEWEST:-none}); latest stays where it is"
+                fi
+              fi
+              ;;
+          esac
+
+          {
+            echo "tag=${TAG}"
+            echo "sha=$(git rev-parse "${TAG}^{commit}")"
+            echo "version=${VERSION}"
+            echo "image=${IMAGE}"
+            echo "platforms=${TARGET_PLATFORMS}"
+            echo "update_latest=${UPDATE_LATEST}"
+            echo 'tags<<EOF'
+            echo "$TAGS"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        env:
+          # Passed through the environment, never interpolated into the script: `platforms`
+          # is free-text dispatch input and must not become shell source.
+          TAGS: ${{ steps.resolve.outputs.tags }}
+          PLATFORMS: ${{ steps.resolve.outputs.platforms }}
+          UPDATE_LATEST: ${{ steps.resolve.outputs.update_latest }}
+        run: |
+          {
+            echo "### Publishing \`${IMAGE_NAME}\`"
+            echo
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+            echo "Platforms: \`${PLATFORMS}\`"
+            if [ "$UPDATE_LATEST" = 'true' ]; then
+              echo "The \`latest\` tag moves onto this version once the smoke test passes."
+            else
+              echo "The \`latest\` tag is not touched by this run."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Build & push
+    needs: version
+    runs-on: ubuntu-latest
+    # The arm64 leg is emulated through QEMU (a full pnpm + Vite build under emulation),
+    # so this job is far slower than the amd64-only CI `Docker image` job.
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        # The build must come from the tagged commit. On a `workflow_dispatch` the default
+        # checkout is the *dispatch branch* (main), which would publish main's source under
+        # the requested version, so the ref is pinned to the tag the resolver validated.
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+
+      - name: Assert the checkout is the tagged commit
+        # The `ref:` above is what keeps the build on the tag; this turns a future regression
+        # into a failure before anything is pushed instead of publishing the wrong tree under
+        # a release version.
+        env:
+          EXPECTED_SHA: ${{ needs.version.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Set up QEMU
+        # Required for the cross-platform build; without it buildx can only emit the
+        # runner's own architecture and the arm64 manifest would be wrong.
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push the version tag
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          # Only the version tag: `latest` is moved by the `latest` job after this image has
+          # been booted, so an unverified build is never the default pull tag.
+          tags: ${{ needs.version.outputs.tags }}
+          platforms: ${{ needs.version.outputs.platforms }}
+          push: true
+          # Attestation/SBOM manifests confuse older Docker and Portainer clients while
+          # adding nothing an operator can consume from Docker Hub, so they stay off.
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.title=OpenCode Router
+            org.opencontainers.image.description=Multi-provider LLM gateway with OpenAI- and Anthropic-compatible APIs, provider rotation and a dashboard
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.version.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha,scope=publish
+          cache-to: type=gha,mode=max,scope=publish
+
+      - name: Job summary
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          SHA: ${{ needs.version.outputs.sha }}
+        run: |
+          {
+            echo
+            echo "Digest: \`${DIGEST}\`"
+            echo "Revision: \`${SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  smoke:
+    name: Smoke-test published image
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # The exact version tag that was just pushed, pulled back from the registry so the
+      # published artifact (not the local build context) is what gets booted.
+      IMAGE: ${{ needs.version.outputs.image }}:${{ needs.version.outputs.version }}
+      CONTAINER: opencode-router-publish
+      VOLUME: opencode-router-publish-data
+      PORT: '20125'
+    steps:
+      - name: Log in to Docker Hub
+        # Anonymous pulls are enough for a public repository; the login also covers a
+        # private one and proves the pushed tag is readable with the same credentials.
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Pull the published image
+        run: docker pull --platform linux/amd64 "$IMAGE"
+
+      - name: Assert the image is the artifact this run produced
+        # The publish job proved its checkout was the tagged commit; this proves the tag in
+        # the registry really is the image built from it (not a stale or unrelated push), via
+        # the OCI revision label.
+        env:
+          EXPECTED_SHA: ${{ needs.version.outputs.sha }}
+        run: |
+          actual="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE")"
+          echo "image revision: ${actual}"
+          test "$actual" = "$EXPECTED_SHA"
+
+      - name: Boot the published image
+        run: |
+          set -euo pipefail
+          docker volume create "$VOLUME" >/dev/null
+          docker run -d --name "$CONTAINER" \
+            --platform linux/amd64 \
+            -p "127.0.0.1:${PORT}:20125" \
+            -v "${VOLUME}:/data" \
+            "$IMAGE" >/dev/null
+
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/health" > /tmp/okr-publish-health.json; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != "1" ]; then
+            echo "::error::the published image never answered /health"
+            docker logs "$CONTAINER" || true
+            exit 1
+          fi
+
+          echo "health: $(cat /tmp/okr-publish-health.json)"
+          grep -q '"status":"ok"' /tmp/okr-publish-health.json
+
+          # /dashboard is gated server-side: an anonymous request must be redirected to
+          # the login page instead of receiving the dashboard shell.
+          status=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/dashboard")
+          location=$(curl -s -D - -o /dev/null "http://127.0.0.1:${PORT}/dashboard" | tr -d '\r' | awk 'tolower($1) == "location:" { print $2 }')
+          echo "/dashboard -> ${status} ${location}"
+          test "$status" = '302'
+          test "$location" = '/login'
+
+      - name: Container logs
+        if: always()
+        run: docker logs "$CONTAINER" || true
+
+      - name: Clean up
+        # Always: a leftover container, volume or image would break the next run on a
+        # reused self-hosted runner, and the runner is ephemeral anyway.
+        if: always()
+        run: |
+          docker rm -f "$CONTAINER" || true
+          docker volume rm "$VOLUME" || true
+          docker rmi "$IMAGE" || true
+
+  latest:
+    name: Move latest
+    needs: [version, smoke]
+    # Only a release that is stable, the highest stable tag on main and already proven to
+    # boot gets the default pull tag; everything else is skipped, not failed.
+    if: needs.version.outputs.update_latest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IMAGE: ${{ needs.version.outputs.image }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Set up Buildx
+        # `docker buildx imagetools` retags the already-pushed multi-arch manifest list, so
+        # both tags resolve to the exact same digest without a second build or a local pull.
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Point latest at the smoked version
+        run: docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}:${VERSION}"
+
+      - name: Job summary
+        run: echo "Moved \`${IMAGE}:latest\` onto \`${VERSION}\`." >> "$GITHUB_STEP_SUMMARY"
