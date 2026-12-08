@@ -16,6 +16,7 @@ import { TRANSFER_MAX_ATTEMPTS, resetTransferAttempts } from '../src/admin/trans
 import type { AppConfig } from '../src/config.js';
 import type { AppContext } from '../src/core/context.js';
 import { EventBus } from '../src/core/events.js';
+import { seedDefaults } from '../src/core/seed.js';
 import { openDatabase, type DbHandle } from '../src/db/index.js';
 import { Repo } from '../src/db/repos.js';
 import type { RequestLogRow } from '../src/types.js';
@@ -256,6 +257,40 @@ describe('POST /admin/api/settings/import', () => {
     expect(app.repo.getSession('other-session')).toBeNull();
     const after = await app.request('GET', '/admin/api/settings', undefined, cookie);
     expect(after.statusCode).toBe(200);
+  });
+
+  it('re-exports only known settings so a legacy database re-imports its own file (P05)', async () => {
+    const app = await buildApp();
+    const cookie = app.cookie();
+    app.repo.setSetting('max_retries', '5');
+    // A database upgraded from the first release still holds the dropped row; without the
+    // export filter it would ride along and `parseSettings` would reject the file.
+    app.repo.setSetting('log_store_bodies', 'true');
+
+    const { response: exported, snapshot } = await exportSnapshot(app, cookie);
+    expect(exported.statusCode).toBe(200);
+    expect(snapshot.settings.log_store_bodies).toBeUndefined();
+    expect(snapshot.settings.max_retries).toBe('5');
+    expect(typeof snapshot.settings.dashboard_password_hash).toBe('string');
+    // Exporting is read-only: the leftover row survives until the boot cleanup runs.
+    expect(app.repo.getSetting('log_store_bodies')).toBe('true');
+
+    // Boot cleanup drops the unknown row and audits it.
+    seedDefaults(app.ctx);
+    expect(app.repo.getSetting('log_store_bodies')).toBeNull();
+    const auditRow = app.repo.listAudit(30).find((row) => row.action === 'settings.unknown.removed');
+    expect(auditRow?.detail).toBe('removed=1');
+
+    // The instance's own export now re-imports cleanly.
+    const response = await app.request(
+      'POST',
+      '/admin/api/settings/import',
+      { password: PASSWORD, data: snapshot },
+      cookie,
+    );
+    expect(response.statusCode).toBe(200);
+    expect(app.repo.getSetting('max_retries')).toBe('5');
+    expect(app.repo.getSetting('log_store_bodies')).toBeNull();
   });
 
   it('rejects a wrong password without touching the configuration', async () => {

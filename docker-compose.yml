@@ -16,8 +16,12 @@ services:
     container_name: opencode-router
     restart: unless-stopped
     ports:
+      # Loopback only: the dashboard/gateway is not authenticated for public exposure, so the
+      # published port follows the README (bind 127.0.0.1, or terminate TLS in a reverse proxy).
+      # To expose it deliberately on another interface, replace 127.0.0.1 with that address
+      # (for example "0.0.0.0:20125:20125") and put auth/TLS in front of it.
       # host:container — the container always listens on 20125 (HOST=0.0.0.0/PORT=20125).
-      - "20125:20125"
+      - "127.0.0.1:20125:20125"
     environment:
       # All optional. Leave DASHBOARD_PASSWORD unset to keep the built-in password; it is
       # only read while no password hash exists yet (first boot).

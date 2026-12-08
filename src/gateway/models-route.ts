@@ -71,6 +71,19 @@ export function toModelObject(model: ModelRow): Record<string, unknown> {
 }
 
 /**
+ * P11: the authenticated key's model allowlist (C3), read from the request state the
+ * pre-auth hook populated. An empty list means "every enabled model".
+ */
+function allowedModelsFor(request: FastifyRequest): string[] {
+  return gatewayState(request).key?.allowedModels ?? [];
+}
+
+/** P11: true when the key may see/call `modelId` (empty allowlist = all models). */
+function isAllowedModel(modelId: string, allowedModels: string[]): boolean {
+  return allowedModels.length === 0 || allowedModels.includes(modelId);
+}
+
+/**
  * Writes the single `request_logs` row (golden rule 3) plus the paired
  * `request:end` event for a metadata read, then replies. Authentication already
  * happened in the gateway pre-auth hook, including its own rejection row.
@@ -114,7 +127,12 @@ export function finishModelsRequest(
 
 export function registerModelsRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.get('/v1/models', async (request: FastifyRequest, reply: FastifyReply) => {
-    const enabled = ctx.repo.listModels().filter((model) => model.enabled);
+    // P11: a key allowlist narrows the advertised catalog, so a client that discovers
+    // models here never picks one the same key would be rejected with 403 for.
+    const allowedModels = allowedModelsFor(request);
+    const enabled = ctx.repo
+      .listModels()
+      .filter((model) => model.enabled && isAllowedModel(model.id, allowedModels));
     finishModelsRequest(ctx, request, reply, { status: 200, ok: true, model: null });
     if (isAnthropicModelsRequest(request.headers)) {
       await reply.send(anthropicModelsEnvelope(enabled));
@@ -128,7 +146,10 @@ export function registerModelsRoutes(app: FastifyInstance, ctx: AppContext): voi
     const params = request.params as { '*': string };
     const requestedId = (params['*'] ?? '').trim();
     const model = requestedId.length > 0 ? ctx.repo.getModel(requestedId) : null;
-    if (!model || !model.enabled) {
+    // P11: a model outside the key's allowlist answers the same 404 as a missing or
+    // disabled one, so the response never reveals that the model exists but is forbidden.
+    const allowed = isAllowedModel(requestedId, allowedModelsFor(request));
+    if (!model || !model.enabled || !allowed) {
       const error = new ApiError(
         'not_found_error',
         `The model "${requestedId}" does not exist or is not enabled. Add or enable it in the dashboard (Models tab).`,

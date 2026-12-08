@@ -59,16 +59,17 @@ for chat/responses/embeddings, Anthropic style `{"type":"error","error":{"type",
 | 403 | `model_not_allowed` | the API key's model allowlist does not include the requested model (no provider attempt) |
 | 400 | `model_required` | request body has no `model` |
 | 400 | `invalid_stream` | `stream` is present but not a boolean (`"true"`, `1`, …) |
-| 404 | `model_not_found` | model missing/disabled in the registry |
+| 404 | `model_not_found` | model missing/disabled in the registry, or outside the API key's `allowed_models` allowlist (identical shape; the gateway does not reveal that the model exists) |
 | 404 | `unknown_endpoint` | authenticated request to an unknown `/v1/*` path |
 | 405 | `method_not_allowed` | known `/v1/*` path called with an unsupported method (carries `Allow`) |
 | 413 | `payload_too_large` | request body exceeds `BODY_LIMIT` |
+| 415 | `invalid_request` | unsupported request `content-type`; the internal `FST_ERR_*` code is never exposed |
 | 503 | `no_provider_configured` | no enabled provider |
 | 503 | `no_models_configured` | model registry empty |
 | 429 | `all_providers_rate_limited` | every attempt hit a rate limit (carries `Retry-After`) |
 | 502 | `all_providers_failed` | every attempt failed (network/5xx) |
 | 502 | `upstream_body_failed` | a `2xx` upstream body could not be read (truncated/RST) |
-| 502 | `upstream_not_streaming` | a streaming request got a `2xx` upstream body that is not `text/event-stream`, or a bodyless `2xx` (e.g. `204`) |
+| 502 | `upstream_not_streaming` | a streaming request got a `2xx` upstream body that is not `text/event-stream`, a bodyless `2xx` (e.g. `204`), or an event stream that closed before forwarding a single frame |
 | 502 | `upstream_unexpected_stream` | a buffered request got a `2xx` upstream body that is `text/event-stream` |
 | 502 | `response_write_failed` | the upstream response could not be written to the client before any byte was sent |
 | 502 | `upstream_frame_too_large` | an unterminated SSE frame exceeded the 1 MiB cap |
@@ -77,6 +78,7 @@ for chat/responses/embeddings, Anthropic style `{"type":"error","error":{"type",
 | 504 | `upstream_timeout` | every candidate timed out (aggregated after exhaustion) |
 | 499 | `client_stalled` | logged only: the client stopped reading and the drain wait expired |
 | 499 | `client_aborted` | logged only: the client disconnected (streaming or while a buffered body was read); no provider failure, cooldown or failover |
+| 200 (upstream) | `stream_error` | logged only: the upstream event stream failed after the first frame was forwarded; the client already holds a partial stream, so there is no retry, no failover and no error envelope (the row keeps the upstream status, normally `200`) |
 
 The router retries the next provider for `408`, `409`, `425`, `429`, every `5xx` (incl. `529`),
 network/timeout errors, an unreadable or shape-mismatched `2xx` body (`upstream_body_failed`,
@@ -271,6 +273,11 @@ Lists the enabled models from the registry in OpenAI format, enriched with capab
 
 `GET /v1/models/:id` returns a single entry or `404 model_not_found`.
 
+The list is also filtered by the authenticated key's `allowed_models` allowlist: models outside it are omitted
+(an empty allowlist means every enabled model), and `GET /v1/models/:id` answers the same `404 model_not_found`
+for a forbidden id as for a missing/disabled one — never `403 model_not_allowed`. A client that discovers models
+here therefore never sees an id its own key cannot call.
+
 When the request carries a non-empty `anthropic-version` header (as the Anthropic SDK does), both routes
 answer the Anthropic shape instead: the list becomes
 `{"data":[{"type":"model","id","display_name","created_at"}],"first_id","last_id","has_more":false,"has_next_page":false}`
@@ -327,6 +334,11 @@ An unterminated SSE frame is capped at 1 MiB: the upstream is aborted and the re
 `502 upstream_frame_too_large`. Client aborts terminate the upstream request and are logged with
 `client_aborted` (status 499) — the same classification applies when the client disconnects while a buffered
 JSON body is being read, so a disconnect never cools a healthy provider down or burns another provider.
+A read failure after at least one frame reached the client is logged with `stream_error` and the upstream
+status (normally `200`, because the response head is already flushed): the partial stream is ended without a
+retry or failover, while the provider is still recorded as a failed attempt and cooled down. A failure before
+the first frame is the retryable `upstream_body_failed` instead, and a `200 text/event-stream` body that drains
+without a single frame is the retryable `502 upstream_not_streaming` (so it can still fail over).
 A retryable upstream `retry-after` (delta seconds or HTTP-date) is honoured,
 capped at one hour, and the provider cooldown becomes `max(provider_cooldown_ms, retryAfter)`; an existing
 longer cooldown is never shortened by a later failure.

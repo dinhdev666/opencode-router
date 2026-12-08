@@ -260,6 +260,32 @@ jobs:
           test "$status" = '302'
           test "$location" = '/login'
 
+      - name: Assert the image HEALTHCHECK turns healthy
+        # The smoke step above proves the *host* can reach /health, which stays green even if
+        # the image's own HEALTHCHECK directive is broken. Poll Docker's view instead and fail
+        # on `unhealthy` or a timeout, so the shipped health rule is actually exercised.
+        run: |
+          set -euo pipefail
+          status=unknown
+          for _ in $(seq 1 60); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null || echo unknown)
+            case "$status" in
+              healthy)
+                echo "HEALTHCHECK reported: healthy"
+                exit 0
+                ;;
+              unhealthy)
+                echo "::error::the image HEALTHCHECK reported unhealthy"
+                docker inspect --format '{{json .State.Health}}' "$CONTAINER" || true
+                exit 1
+                ;;
+            esac
+            sleep 2
+          done
+          echo "::error::the image HEALTHCHECK never reported healthy (last status: $status)"
+          docker inspect --format '{{json .State.Health}}' "$CONTAINER" || true
+          exit 1
+
       - name: Container logs
         if: always()
         run: docker logs "$CONTAINER" || true

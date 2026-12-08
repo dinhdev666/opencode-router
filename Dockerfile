@@ -21,6 +21,9 @@ RUN corepack enable
 
 # Lockfile + workspace manifest first: dependency layers stay cached until they change.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+# `pnpm-workspace.yaml` declares a patched vitest (worker RPC timeout fix), so the patch
+# file must be in the build context or `--frozen-lockfile` cannot apply it.
+COPY patches ./patches
 # `--frozen-lockfile` fails the build when the lockfile and package.json disagree.
 RUN pnpm install --frozen-lockfile
 
@@ -35,6 +38,7 @@ FROM node:22-bookworm-slim AS prod-deps
 WORKDIR /app
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY patches ./patches
 # Production tree only: the dashboard is already a static build in web/dist, so the
 # React/Vite/Tailwind/vitest/tsx toolchain is build-only and never needed at runtime.
 # `--ignore-scripts` is safe here: no runtime dependency needs a build step (the only

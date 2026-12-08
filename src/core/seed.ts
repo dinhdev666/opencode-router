@@ -37,6 +37,14 @@ export function migrateLegacyDefaults(ctx: AppContext): string[] {
  */
 export function seedDefaults(ctx: AppContext): void {
   const { repo } = ctx;
+  // P05: a database upgraded from the first release can still hold settings rows this build
+  // dropped (`log_store_bodies`). `Repo.allSettings()` would merge such a row into an export
+  // and the import parser rejects unknown keys, so the instance's own snapshot would fail to
+  // restore. Boot removes the leftover rows once; the audit row keeps the cleanup visible.
+  const unknownSettings = repo.deleteUnknownSettings();
+  if (unknownSettings > 0) {
+    repo.audit('system', 'settings.unknown.removed', null, `removed=${unknownSettings}`);
+  }
   const existingHash = repo.getSetting('dashboard_password_hash') ?? '';
   if (!existingHash) {
     const password = ctx.config.defaultDashboardPassword;

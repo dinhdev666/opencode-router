@@ -442,13 +442,12 @@ export function unsupportedParameterName(status: number, body: string): string |
  * A3: reads an upstream error body through a byte cap. Only ~500 characters are ever
  * surfaced, so a broken/hostile provider cannot make the router buffer megabytes per
  * failed attempt; the prefix is enough for `upstreamErrorFrom` to map the envelope.
+ * P02: the read deliberately propagates its error so a client abort or the request
+ * deadline stays visible to `runAttempt`; the caller falls back to an empty prefix for
+ * a body that merely broke.
  */
 async function readResponseText(response: Response, maxBytes: number): Promise<string> {
-  try {
-    return await readTruncatedText(response, maxBytes);
-  } catch {
-    return '';
-  }
+  return readTruncatedText(response, maxBytes);
 }
 
 interface AttemptOptions {
@@ -508,7 +507,21 @@ async function runAttempt(
     // The error body is fully read here, so the upstream timeout/abort wiring is
     // released before the failover decision (FIX-04 keeps no stray timers). A3: the
     // read is byte-capped because only the leading characters are ever surfaced.
-    const text = await readResponseText(upstream.response, options.errorBodyMaxBytes);
+    let text: string;
+    try {
+      text = await readResponseText(upstream.response, options.errorBodyMaxBytes);
+    } catch (error) {
+      // P02: a client abort or the request deadline that fires while the error body is
+      // being read must keep its documented classification (499 `client_aborted` /
+      // 504 `upstream_timeout`) instead of cooling a healthy provider down as if the
+      // upstream had answered normally. Any other read failure keeps the historical
+      // empty prefix so `upstreamErrorFrom` still maps the upstream status.
+      if (options.signal.aborted || isTimeoutReason(upstream.abortReason)) {
+        disposeUpstream(upstream);
+        throw error;
+      }
+      text = '';
+    }
     disposeUpstream(upstream);
     const mapped =
       upstream.status >= 300 && upstream.status < 400
@@ -847,6 +860,9 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   let errorMessage: string | null = null;
   let writeFailure: Error | null = null;
   let headersWritten = false;
+  // P01: set when the upstream stream drained without forwarding a single frame; the
+  // request must fail over instead of writing an empty `2xx` head.
+  let emptyStream = false;
 
   // G1: a provider that ignores `stream:true` and answers with a JSON body must not be
   // relayed as `text/event-stream` (the SDK's SSE reader would yield nothing and report
@@ -1057,33 +1073,46 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
         }
       }
     } else if (writeFailure === null && !aborted) {
-      if (!headersWritten) {
-        try {
-          writeHead();
-        } catch (error) {
-          writeFailure = error instanceof Error ? error : new Error(String(error));
-        }
-      }
-      if (writeFailure === null) {
-        if (pendingBytes > 0) {
-          const pending = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks);
-          const text = pending.toString('utf8');
-          for (const message of sse.push(`${text}\n\n`)) {
-            usage = mergeUsage(usage, extractUsageFromFrame(message.data));
-          }
-          const rewritten = rewriteSseFrame(text);
-          const bytes = rewritten === text ? pending : Buffer.from(rewritten, 'utf8');
+      if (guard.aborted) {
+        // The client hung up while the upstream was still silent: the documented outcome
+        // is a client abort, never a provider failure or an empty success.
+        aborted = true;
+      } else if (!headersWritten && pendingBytes === 0) {
+        // P01: headers arrived as a `2xx text/event-stream` but the reader drained
+        // without a single frame (or trailing pending bytes). Writing the head here used
+        // to book a broken provider as a success; SPEC §2.1 steps 6/9 make a bodyless
+        // stream a retryable `upstream_not_streaming` failure, so nothing is written and
+        // the caller can still fail over. The reader is cancelled in `finally`.
+        emptyStream = true;
+      } else {
+        if (!headersWritten) {
           try {
-            reply.raw.write(bytes);
-          } catch {
-            /* peer already gone */
+            writeHead();
+          } catch (error) {
+            writeFailure = error instanceof Error ? error : new Error(String(error));
           }
         }
-        for (const message of sse.flush()) usage = mergeUsage(usage, extractUsageFromFrame(message.data));
-        try {
-          reply.raw.end();
-        } catch {
-          /* already closed */
+        if (writeFailure === null) {
+          if (pendingBytes > 0) {
+            const pending = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks);
+            const text = pending.toString('utf8');
+            for (const message of sse.push(`${text}\n\n`)) {
+              usage = mergeUsage(usage, extractUsageFromFrame(message.data));
+            }
+            const rewritten = rewriteSseFrame(text);
+            const bytes = rewritten === text ? pending : Buffer.from(rewritten, 'utf8');
+            try {
+              reply.raw.write(bytes);
+            } catch {
+              /* peer already gone */
+            }
+          }
+          for (const message of sse.flush()) usage = mergeUsage(usage, extractUsageFromFrame(message.data));
+          try {
+            reply.raw.end();
+          } catch {
+            /* already closed */
+          }
         }
       }
     }
@@ -1119,7 +1148,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   } finally {
     clearIdle();
     guard.signal.removeEventListener('abort', onClientAbort);
-    if (aborted || stalled || frameTooLarge || writeFailure !== null) {
+    if (aborted || stalled || frameTooLarge || writeFailure !== null || emptyStream) {
       try {
         await reader.cancel();
       } catch {
@@ -1155,6 +1184,18 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
       usage,
       errorCode: 'upstream_frame_too_large',
       errorMessage: `Upstream SSE frame exceeded ${SSE_MAX_FRAME_BYTES} bytes without a frame delimiter.`,
+    });
+  }
+
+  if (emptyStream) {
+    return surfaceFailure({
+      status: 502,
+      retryable: true,
+      providerFailure: true,
+      ttfbMs,
+      usage,
+      errorCode: 'upstream_not_streaming',
+      errorMessage: `Upstream provider "${provider.name}" closed the event stream without sending a frame.`,
     });
   }
 

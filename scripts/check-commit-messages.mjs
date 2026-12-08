@@ -452,8 +452,13 @@ export const COMMIT_SELF_TEST_CASE_NAMES = [
   'PR title with a tooling prefix',
 ];
 
-/** B1: hard floor for the case count; below it the self-test cannot prove anything. */
-export const MIN_COMMIT_SELF_TEST_CASES = COMMIT_SELF_TEST_CASE_NAMES.length;
+/**
+ * B1: hard floor for the case count. Deliberately a literal pinned by the docs, not
+ * `COMMIT_SELF_TEST_CASE_NAMES.length`: a floor derived from the list it guards drops with
+ * it, so deleting a case *and* its name used to leave the self-test passing vacuously.
+ * @type {number}
+ */
+export const MIN_COMMIT_SELF_TEST_CASES = 11;
 
 /**
  * B1: why a case list is unable to fail the linter (empty, too small, missing names).

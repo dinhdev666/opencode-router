@@ -8,7 +8,14 @@ import { registerGracefulShutdown, type ShutdownHost } from '../src/core/shutdow
 import type { AppContext } from '../src/core/context.js';
 import { openDatabase, type DbHandle } from '../src/db/index.js';
 import { Repo } from '../src/db/repos.js';
-import { generateApiKey, hashApiKey, hashPassword, hmacSign, verifyPassword } from '../src/util/crypto.js';
+import {
+  generateApiKey,
+  hashApiKey,
+  hashPassword,
+  hmacSign,
+  isValidScryptHash,
+  verifyPassword,
+} from '../src/util/crypto.js';
 import { ApiError, isRetryableStatus, upstreamErrorFrom } from '../src/util/errors.js';
 import { extractModels, normalizeProviderModel, resolveEffort } from '../src/util/models.js';
 import { SseParser, formatSseJson } from '../src/util/sse.js';
@@ -36,6 +43,47 @@ describe('crypto', () => {
     expect(verifyPassword('123456', hash)).toBe(true);
     expect(verifyPassword('123457', hash)).toBe(false);
     expect(verifyPassword('123456', 'garbage')).toBe(false);
+  });
+
+  it('never accepts a malformed hash (P03)', () => {
+    const salt = Buffer.from('salt').toString('base64url');
+    const key = Buffer.from('hash').toString('base64url');
+    // Empty derived key: `timingSafeEqual(empty, empty)` used to accept any password.
+    expect(verifyPassword('anything', `scrypt$16384$8$1$${salt}$`)).toBe(false);
+    expect(verifyPassword('anything', `scrypt$16384$8$1$${salt}$${key}`)).toBe(false);
+    // Empty salt, zero/oversized/non-power-of-two N, out-of-band r/p and bad base64.
+    expect(verifyPassword('anything', `scrypt$16384$8$1$$${key}`)).toBe(false);
+    expect(verifyPassword('anything', `scrypt$0$8$1$${salt}$${key}`)).toBe(false);
+    expect(verifyPassword('anything', `scrypt$1048576$8$1$${salt}$${key}`)).toBe(false);
+    expect(verifyPassword('anything', `scrypt$16385$8$1$${salt}$${key}`)).toBe(false);
+    expect(verifyPassword('anything', `scrypt$16384$0$1$${salt}$${key}`)).toBe(false);
+    expect(verifyPassword('anything', `scrypt$16384$8$33$${salt}$${key}`)).toBe(false);
+    expect(verifyPassword('anything', `scrypt$16384$8$1$${salt}$!!!`)).toBe(false);
+    expect(verifyPassword('anything', `argon2$16384$8$1$${salt}$${key}`)).toBe(false);
+  });
+
+  it('validates the scrypt parameter band for snapshot import (P03)', () => {
+    // Exactly what `hashPassword` writes is accepted, and so is a hash produced elsewhere
+    // that this build can still verify.
+    expect(isValidScryptHash(hashPassword('operator-password'))).toBe(true);
+    const salt = Buffer.from('salt').toString('base64url');
+    const key = Buffer.from('hash').toString('base64url');
+    expect(isValidScryptHash(`scrypt$16384$8$1$${salt}$${key}`)).toBe(true);
+
+    const invalid = [
+      `scrypt$16384$8$1$${salt}$`, // empty derived key
+      `scrypt$16384$8$1$$${key}`, // empty salt
+      'scrypt$0$8$1$c2FsdA$aGFzaA', // zero N
+      'scrypt$1048576$8$1$c2FsdA$aGFzaA', // N above the accepted band
+      'scrypt$16385$8$1$c2FsdA$aGFzaA', // N not a power of two
+      'scrypt$16384$8$0$c2FsdA$aGFzaA', // zero p
+      'scrypt$16384$8$33$c2FsdA$aGFzaA', // p above the accepted band
+      'scrypt$32768$8$1$c2FsdA$aGFzaA', // valid shape but above Node's scrypt maxmem
+      'scrypt$16384$8$1$c2FsdA$!!!', // malformed base64url
+      'scrypt$16384$8$1$c2FsdA$aGFzaA$', // empty trailing part
+      'argon2$16384$8$1$c2FsdA$aGFzaA', // wrong algorithm
+    ];
+    for (const stored of invalid) expect(isValidScryptHash(stored), stored).toBe(false);
   });
 
   it('produces okr- api keys and stable hashes', () => {

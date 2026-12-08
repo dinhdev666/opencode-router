@@ -12,6 +12,56 @@ const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const KEY_LEN = 32;
 
+/**
+ * P03: the accepted scrypt parameter band. A hash outside it is refused instead of being
+ * handed to `scryptSync`, which throws `ERR_CRYPTO_INVALID_SCRYPT_PARAMS` (a masked 500 on
+ * every later login) for an oversized cost and would otherwise lock the dashboard out.
+ */
+const SCRYPT_MIN_N = 1 << 14;
+const SCRYPT_MAX_N = 1 << 20;
+const SCRYPT_MIN_R = 1;
+const SCRYPT_MAX_R = 32;
+const SCRYPT_MIN_P = 1;
+const SCRYPT_MAX_P = 32;
+/**
+ * Node's default scrypt `maxmem` is 32 MiB; a work factor above it cannot be verified on
+ * this build (empirically `N=32768, r=8` already throws), so such a hash is malformed for
+ * this deployment even though its shape looks valid.
+ */
+const SCRYPT_MAX_MEM_BYTES = 32 * 1024 * 1024;
+
+/** Shape of every hash this project writes: `scrypt$N$r$p$salt$key` in base64url. */
+const SCRYPT_HASH_RE = /^scrypt\$\d+\$\d+\$\d+\$[A-Za-z0-9_-]+\$[A-Za-z0-9_-]+$/;
+
+function isPowerOfTwo(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0 && (value & (value - 1)) === 0;
+}
+
+/**
+ * P03: true when `n`/`r`/`p` are inside the band this build can actually run — power-of-two
+ * work factor in range, bounded block/parallelism factors and a memory cost below Node's
+ * scrypt `maxmem`.
+ */
+function scryptParamsInBand(n: number, r: number, p: number): boolean {
+  if (!isPowerOfTwo(n) || n < SCRYPT_MIN_N || n > SCRYPT_MAX_N) return false;
+  if (!Number.isSafeInteger(r) || r < SCRYPT_MIN_R || r > SCRYPT_MAX_R) return false;
+  if (!Number.isSafeInteger(p) || p < SCRYPT_MIN_P || p > SCRYPT_MAX_P) return false;
+  // The 128-byte-per-block formula scrypt itself uses to size its working memory.
+  return 128 * n * r < SCRYPT_MAX_MEM_BYTES;
+}
+
+/**
+ * P03: validates a stored password hash before it is persisted (snapshot import). A
+ * `scrypt$16384$8$1$c2FsdA$` value would make `verifyPassword` accept every password and an
+ * absurd `N` would make every login fail, so the format and the parameters are checked here
+ * rather than at the next login attempt.
+ */
+export function isValidScryptHash(stored: string): boolean {
+  if (!SCRYPT_HASH_RE.test(stored)) return false;
+  const parts = stored.split('$');
+  return scryptParamsInBand(Number(parts[1]), Number(parts[2]), Number(parts[3]));
+}
+
 export function uuid(): string {
   return randomUUID();
 }
@@ -53,10 +103,12 @@ export function hashPassword(password: string): string {
 export function verifyPassword(password: string, stored: string): boolean {
   const parts = stored.split('$');
   if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
-  const n = Number.parseInt(parts[1]!, 10);
-  const r = Number.parseInt(parts[2]!, 10);
-  const p = Number.parseInt(parts[3]!, 10);
-  if (!Number.isFinite(n) || !Number.isFinite(r) || !Number.isFinite(p)) return false;
+  const n = Number(parts[1]);
+  const r = Number(parts[2]);
+  const p = Number(parts[3]);
+  // P03: reject an out-of-band cost before it reaches `scryptSync`; an absurd `N`/`r`/`p`
+  // throws `ERR_CRYPTO_INVALID_SCRYPT_PARAMS` and turned every login into a masked 500.
+  if (!scryptParamsInBand(n, r, p)) return false;
   let salt: Buffer;
   let expected: Buffer;
   try {
@@ -65,7 +117,17 @@ export function verifyPassword(password: string, stored: string): boolean {
   } catch {
     return false;
   }
-  const derived = scryptSync(password, salt, expected.length, { N: n, r, p });
+  // P03: an empty derived key must never reach `timingSafeEqual` — two empty buffers compare
+  // equal, which would accept any password.
+  if (salt.length === 0 || expected.length === 0) return false;
+  let derived: Buffer;
+  try {
+    derived = scryptSync(password, salt, expected.length, { N: n, r, p });
+  } catch {
+    // Defence in depth: a parameter combination this band lets through but the runtime
+    // still refuses means "not this password", never a 500 on the login route.
+    return false;
+  }
   if (derived.length !== expected.length) return false;
   return timingSafeEqual(derived, expected);
 }
