@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  vitest@3.2.7:
+    hash: d6e792ad080062909b35d44e6eafc7c5a78888df3c1ee05edf5ff7093bd6cfd1
+    path: patches/vitest@3.2.7.patch
+
 importers:
 
   .:
@@ -65,7 +70,7 @@ importers:
         version: 7.3.8(@types/node@24.19.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
       vitest:
         specifier: ^3.2.4
-        version: 3.2.7(@types/node@24.19.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
+        version: 3.2.7(patch_hash=d6e792ad080062909b35d44e6eafc7c5a78888df3c1ee05edf5ff7093bd6cfd1)(@types/node@24.19.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
 
 packages:
 
@@ -2447,7 +2452,7 @@ snapshots:
       lightningcss: 1.33.0
       tsx: 4.23.15
 
-  vitest@3.2.7(@types/node@24.19.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15):
+  vitest@3.2.7(patch_hash=d6e792ad080062909b35d44e6eafc7c5a78888df3c1ee05edf5ff7093bd6cfd1)(@types/node@24.19.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15):
     dependencies:
       '@types/chai': 5.2.3
       '@vitest/expect': 3.2.7

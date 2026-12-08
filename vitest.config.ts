@@ -1,12 +1,13 @@
 import { defineConfig } from 'vitest/config';
 
 /**
- * P10: the Windows CI leg flaked once with `[vitest-worker]: Timeout calling "onTaskUpdate"`
- * after 922/923 tests had passed — a slow-runner worker-IPC failure, not a test assertion.
- * One bounded retry absorbs that infrastructure flake; it cannot hide a real failure because
- * a genuinely broken test still fails on the retry. It is limited to the Windows CI leg, so
- * Linux CI and every local run keep the exact 0-retry behaviour, and the suite size and all
- * assertions are unchanged.
+ * The Windows CI leg flaked with `[vitest-worker]: Timeout calling "onTaskUpdate"` after
+ * every test had passed — birpc's 60 s worker→host RPC timeout firing on a loaded runner,
+ * not a test assertion (vitest-dev/vitest#11082). The primary fix is the pinned pnpm patch
+ * `patches/vitest@3.2.7.patch`, which raises that timeout to 300 s. The bounded retry below
+ * is belt-and-braces for the same infrastructure flake; it cannot hide a real failure
+ * (a genuinely broken test still fails on the retry), it is limited to the Windows CI leg,
+ * and the suite size and all assertions are unchanged.
  */
 const CI_RETRY = process.env.CI === 'true' && process.platform === 'win32' ? 1 : 0;
 

@@ -202,12 +202,23 @@ describe('CI workflow', () => {
 describe('vitest flake mitigation', () => {
   it('retries at most once, and only on the Windows CI leg', () => {
     const config = readRepoFile('vitest.config.ts');
-    // P10: the flake was `[vitest-worker] Timeout calling "onTaskUpdate"` on a slow Windows
+    // The flake was `[vitest-worker] Timeout calling "onTaskUpdate"` on a slow Windows
     // runner. A bounded retry there must not become a global retry that masks real failures
     // (or grow past one attempt).
     expect(config).toContain("process.platform === 'win32'");
     expect(config).toContain('retry: CI_RETRY');
     expect(config).not.toMatch(/retry:\s*[2-9]/);
+  });
+
+  it('keeps the pinned worker-RPC-timeout patch wired into pnpm', () => {
+    // The real fix for vitest-dev/vitest#11082: without this patch a loaded Windows runner
+    // can still exit 1 after every test passed, so a Dependabot bump that silently drops it
+    // must fail here instead of only in CI.
+    const patch = readRepoFile('patches/vitest@3.2.7.patch');
+    expect(patch).toContain('timeout: 300000');
+    expect(readRepoFile('pnpm-workspace.yaml')).toContain(
+      'vitest@3.2.7: patches/vitest@3.2.7.patch',
+    );
   });
 });
 

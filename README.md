@@ -334,9 +334,12 @@ CI calls the same gate instead of repeating the command list in YAML: the requir
 `pnpm verify --fast` on the documented Node 22.13 floor, an extra `Node 24 checks` job runs the same gate on
 Node 24, the `Build & e2e` job runs the full `pnpm verify`, and a `windows-latest` leg
 (`Windows checks`) runs the same fast gate plus `pnpm build` to catch the pnpm-shim and line-ending failures a
-Linux-only CI cannot see. That Windows leg allows one bounded unit-test retry (`vitest.config.ts`, Windows CI
-only) to absorb the known slow-runner `[vitest-worker] Timeout calling "onTaskUpdate"` IPC flake; the suite
-size and every assertion are unchanged, so a real failure still fails. The `dist/` smoke test is
+Linux-only CI cannot see. The pinned `vitest@3.2.7` build carries a small pnpm patch
+(`patches/vitest@3.2.7.patch`) that raises birpc's 60 s worker→host RPC timeout to 300 s: on a loaded
+Windows runner the 60 s ACK timeout made an all-green run exit 1 (`[vitest-worker]: Timeout calling
+"onTaskUpdate"`, vitest-dev/vitest#11082). That Windows leg additionally allows one bounded unit-test
+retry (`vitest.config.ts`, Windows CI only) as belt-and-braces; the suite size and every assertion are
+unchanged, so a real failure still fails. The `dist/` smoke test is
 `scripts/smoke-dist.ts` (`pnpm smoke`), shared by the local gate and CI.
 
 The enforcement scripts ship negative self-tests: `--self-test` builds throw-away fixture trees/commits and
