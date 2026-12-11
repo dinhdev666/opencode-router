@@ -7,7 +7,10 @@ import type { AppContext } from '../core/context.js';
 import { getActiveRequests } from '../core/context.js';
 import type { LogQuery } from '../db/repos.js';
 import type { ModelCapabilities, ModelReasoning, ProviderRow, ProviderStatus, Surface } from '../types.js';
-import { EFFORT_LEVELS } from '../util/models.js';
+// The model-id cap is shared with the gateway (`src/gateway/proxy.ts` rejects an
+// over-long `model` before any provider attempt) and with the catalog normalizer, so
+// there is exactly one declaration of the number.
+import { EFFORT_LEVELS, MAX_MODEL_ID_CHARS } from '../util/models.js';
 
 export const ADMIN_VERSION = '1.0.0';
 
@@ -223,13 +226,6 @@ export const MAX_PROVIDER_PRIORITY = 10_000;
 export const MAX_PROVIDER_BASE_URL_CHARS = 2_000;
 export const MAX_MODEL_NAME_CHARS = 200;
 export const MAX_KEY_NAME_CHARS = 120;
-
-// The model-id cap is shared with the gateway (`src/gateway/proxy.ts` rejects an
-// over-long `model` before any provider attempt) and with the catalog normalizer, so
-// there is exactly one declaration of the number.
-import { MAX_MODEL_ID_CHARS } from '../util/models.js';
-
-export { MAX_MODEL_ID_CHARS };
 
 export function assertMaxChars(value: string, field: string, max: number): void {
   if (value.length > max) {

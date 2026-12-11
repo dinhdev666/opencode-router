@@ -2,7 +2,7 @@ import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from
 import type { AppContext } from '../core/context.js';
 import type { Surface } from '../types.js';
 import { ApiError } from '../util/errors.js';
-import { recordRequestLog } from './logging.js';
+import { logRejectedRequest } from './logging.js';
 
 /**
  * B14: maps a `/v1/*` URL onto the compatible surface used for error shapes.
@@ -81,25 +81,7 @@ export function installGatewayErrorHandler(scope: FastifyInstance, ctx: AppConte
     const state = request.gateway;
     // Framework failures (invalid JSON, body limit, validation) never reach a
     // route handler, so the single request_logs row is written here instead.
-    if (state && !state.logged) {
-      state.logged = true;
-      recordRequestLog(ctx, {
-        requestId: state.requestId,
-        startedAt: state.startedAt,
-        key: state.key,
-        model: null,
-        surface,
-        stream: false,
-        status: apiError.status,
-        ok: false,
-        errorCode: apiError.code ?? apiError.type,
-        errorMessage: apiError.message,
-        ttfbMs: null,
-        attempts: 0,
-        clientIp: request.ip ?? null,
-        userAgent: typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : null,
-      });
-    }
+    if (state && !state.logged) logRejectedRequest(ctx, request, state, surface, apiError);
     if (state) reply.header('x-opencode-router-request-id', state.requestId);
     void reply.status(apiError.status).send(apiError.toJSON(surface));
   });

@@ -97,7 +97,3 @@ export function openDatabase(config: AppConfig): DbHandle {
 
   return { db, secret };
 }
-
-export function nowMs(): number {
-  return Date.now();
-}

@@ -22,9 +22,8 @@ import {
 import {
   SETTING_MODELS_SYNC_PROVIDER_ID,
   SETTING_MODELS_SYNCED_AT,
+  runProviderSyncRoute,
   syncAllEnabledProviders,
-  syncFailureMessage,
-  syncProviderModels,
 } from './sync.js';
 
 /** AD-05: the global body limit is 128 MB, so the id list needs its own cap. */
@@ -163,39 +162,9 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     }
     const provider = ctx.repo.getProvider(requestedId);
     if (!provider) throw new HttpError(404, 'provider_not_found', `Provider "${requestedId}" not found`);
-    let result;
-    try {
-      result = await syncProviderModels(ctx, provider);
-    } catch (error) {
-      if (error instanceof HttpError) throw error;
-      // FEAT-09: parity with the provider sync route — log the detail, return the
-      // client-safe message; never echo driver/upstream internals.
-      ctx.logger?.warn?.(
-        { providerId: provider.id, detail: error instanceof Error ? error.message : String(error) },
-        'model sync failed',
-      );
-      throw new HttpError(502, 'sync_failed', syncFailureMessage(provider.name));
-    }
-    // AD-16: an unrecognized upstream catalog is a warning, not a healthy round-trip.
-    if (result.warning === undefined) {
-      ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
-      ctx.events.emitProvider({
-        providerId: provider.id,
-        state: 'ok',
-        status: 200,
-        message: null,
-        ts: Date.now(),
-      });
-    }
-    audit(
-      ctx,
-      'model.sync',
-      provider.id,
-      result.warning !== undefined
-        ? `warning=${result.warning}`
-        : `added=${result.added} updated=${result.updated} removed=${result.removed} total=${result.total}`,
-      request,
-    );
-    return result;
+    return runProviderSyncRoute(ctx, provider, request, {
+      auditAction: 'model.sync',
+      logMessage: 'model sync failed',
+    });
   });
 }

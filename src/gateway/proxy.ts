@@ -250,6 +250,47 @@ function surfaceFailure(input: {
   };
 }
 
+/** Builds the successful surface outcome (the client received the upstream response). */
+function surfaceSuccess(status: number, ttfbMs: number | null, usage: Usage): SurfaceOutcome {
+  return {
+    status,
+    ok: true,
+    aborted: false,
+    timedOut: false,
+    retryable: false,
+    providerFailure: false,
+    ttfbMs,
+    usage,
+    errorCode: null,
+    errorMessage: null,
+  };
+}
+
+/**
+ * A1: a client that aborted or stopped reading is not a provider fault, so the request is
+ * answered as 499 with no retry and no cooldown.
+ */
+function surfaceAborted(input: {
+  aborted: boolean;
+  stalled?: boolean;
+  ttfbMs: number | null;
+  usage: Usage;
+}): SurfaceOutcome {
+  return {
+    status: 499,
+    ok: false,
+    aborted: input.aborted,
+    timedOut: false,
+    retryable: false,
+    providerFailure: false,
+    ttfbMs: input.ttfbMs,
+    usage: input.usage,
+    errorCode: input.stalled === true ? 'client_stalled' : 'client_aborted',
+    errorMessage:
+      input.stalled === true ? 'Client stopped reading the response stream.' : 'Client aborted the request.',
+  };
+}
+
 /**
  * G17: a failure that happens before any body byte is written is a gateway-side
  * failure; a `2xx` upstream status must never answer an error envelope (the SDK would
@@ -376,6 +417,19 @@ function disposeUpstream(upstream: UpstreamResponse): void {
   } catch {
     /* already released */
   }
+}
+
+/**
+ * A2/G1/A6: cancels a body nobody is going to read (best effort) before releasing the
+ * upstream socket, so an abandoned response cannot keep the provider connection open.
+ */
+async function discardUpstream(upstream: UpstreamResponse): Promise<void> {
+  try {
+    await upstream.response.body?.cancel();
+  } catch {
+    /* body already gone */
+  }
+  disposeUpstream(upstream);
 }
 
 /* ------------------------------------------------------------------ upstream */
@@ -864,12 +918,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   // an empty success). Nothing has been written yet, so the request may fail over.
   const rawContentType = upstream.headers.get('content-type');
   if (!(rawContentType ?? '').toLowerCase().includes('text/event-stream')) {
-    try {
-      await upstream.response.body?.cancel();
-    } catch {
-      /* body already gone */
-    }
-    disposeUpstream(upstream);
+    await discardUpstream(upstream);
     return surfaceFailure({
       status: 502,
       retryable: true,
@@ -913,14 +962,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
     // as a provider success (SPEC §2.1 step 9 requires the first frame to be forwarded).
     // Nothing was written yet, so the documented retryable `upstream_not_streaming`
     // failure can still fail over to the next provider.
-    if (body) {
-      try {
-        await body.cancel();
-      } catch {
-        /* body already gone */
-      }
-    }
-    disposeUpstream(upstream);
+    await discardUpstream(upstream);
     return surfaceFailure({
       status: 502,
       retryable: true,
@@ -1195,18 +1237,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   }
 
   if (aborted || stalled) {
-    return {
-      status: 499,
-      ok: false,
-      aborted,
-      timedOut: false,
-      retryable: false,
-      providerFailure: false,
-      ttfbMs,
-      usage,
-      errorCode: stalled ? 'client_stalled' : 'client_aborted',
-      errorMessage: stalled ? 'Client stopped reading the response stream.' : 'Client aborted the request.',
-    };
+    return surfaceAborted({ aborted, stalled, ttfbMs, usage });
   }
 
   if (timedOut) {
@@ -1236,18 +1267,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
     });
   }
 
-  return {
-    status: upstream.status,
-    ok: true,
-    aborted: false,
-    timedOut: false,
-    retryable: false,
-    providerFailure: false,
-    ttfbMs,
-    usage,
-    errorCode: null,
-    errorMessage: null,
-  };
+  return surfaceSuccess(upstream.status, ttfbMs, usage);
 }
 
 function parseJson(text: string): unknown {
@@ -1260,7 +1280,6 @@ function parseJson(text: string): unknown {
 
 async function jsonSurface(
   reply: FastifyReply,
-  surface: Surface,
   requestId: string,
   provider: ProviderRow,
   upstream: UpstreamResponse,
@@ -1275,12 +1294,7 @@ async function jsonSurface(
   // buffered whole and re-served as one JSON body containing raw SSE text. Nothing was
   // written, so the request may fail over to a provider that honors `stream:false`.
   if ((upstream.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
-    try {
-      await upstream.response.body?.cancel();
-    } catch {
-      /* body already gone */
-    }
-    disposeUpstream(upstream);
+    await discardUpstream(upstream);
     return surfaceFailure({
       status: 502,
       retryable: true,
@@ -1304,18 +1318,7 @@ async function jsonSurface(
     // check the guard's abort surfaces as `upstream_body_failed` and cools a healthy
     // provider down; the streaming path already classifies it as `client_aborted`/499.
     if (guard.aborted || upstream.abortReason === 'client aborted') {
-      return {
-        status: 499,
-        ok: false,
-        aborted: true,
-        timedOut: false,
-        retryable: false,
-        providerFailure: false,
-        ttfbMs,
-        usage: emptyUsage(),
-        errorCode: 'client_aborted',
-        errorMessage: 'Client aborted the request.',
-      };
+      return surfaceAborted({ aborted: true, ttfbMs, usage: emptyUsage() });
     }
     // A2: the capped reader aborts the upstream and signals the documented outcome.
     if (error instanceof ApiError && error.code === 'upstream_response_too_large') {
@@ -1379,18 +1382,7 @@ async function jsonSurface(
       errorMessage: error instanceof Error ? error.message : String(error),
     });
   }
-  return {
-    status: upstream.status,
-    ok: true,
-    aborted: false,
-    timedOut: false,
-    retryable: false,
-    providerFailure: false,
-    ttfbMs,
-    usage,
-    errorCode: null,
-    errorMessage: null,
-  };
+  return surfaceSuccess(upstream.status, ttfbMs, usage);
 }
 
 /** A-06: failure outcome for an upstream body that exceeds the configured cap. */
@@ -1780,7 +1772,6 @@ async function handleProxyRequest(
             })
           : await jsonSurface(
               reply,
-              surface,
               requestId,
               fresh,
               attempt.response,

@@ -26,8 +26,7 @@ import {
   probeMaxBytes,
   probeProvider,
   recordProbeSuccess,
-  syncFailureMessage,
-  syncProviderModels,
+  runProviderSyncRoute,
 } from './sync.js';
 
 export interface ProviderView {
@@ -262,39 +261,9 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
   scope.post('/providers/:id/sync-models', async (request) => {
     const id = (request.params as { id: string }).id;
     const provider = loadProvider(ctx, id);
-    let result;
-    try {
-      result = await syncProviderModels(ctx, provider);
-    } catch (error) {
-      // The SSRF guard fails with a 400; only upstream failures become a 502.
-      if (error instanceof HttpError) throw error;
-      ctx.logger?.warn?.(
-        { providerId: provider.id, detail: error instanceof Error ? error.message : String(error) },
-        'provider model sync failed',
-      );
-      throw new HttpError(502, 'sync_failed', syncFailureMessage(provider.name));
-    }
-    // AD-16: an unrecognized upstream catalog is a warning, not a success — never
-    // record it as a healthy provider round-trip.
-    if (result.warning === undefined) {
-      ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
-      ctx.events.emitProvider({
-        providerId: provider.id,
-        state: 'ok',
-        status: 200,
-        message: null,
-        ts: Date.now(),
-      });
-    }
-    audit(
-      ctx,
-      'provider.sync',
-      provider.id,
-      result.warning !== undefined
-        ? `warning=${result.warning}`
-        : `added=${result.added} updated=${result.updated} removed=${result.removed} total=${result.total}`,
-      request,
-    );
-    return result;
+    return runProviderSyncRoute(ctx, provider, request, {
+      auditAction: 'provider.sync',
+      logMessage: 'provider model sync failed',
+    });
   });
 }

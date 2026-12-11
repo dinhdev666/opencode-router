@@ -159,16 +159,4 @@ export const EMPTY_USAGE: Usage = {
   cachedTokens: 0,
 };
 
-export interface GatewayRequestContext {
-  requestId: string;
-  surface: Surface;
-  model: string | null;
-  stream: boolean;
-  keyId: string | null;
-  keyName: string | null;
-  clientIp: string | null;
-  userAgent: string | null;
-  startedAt: number;
-}
-
 export type Json = Record<string, unknown>;
