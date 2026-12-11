@@ -25,25 +25,21 @@ export function Bars({
   data,
   height = 150,
   formatValue = formatCompact,
-  className = '',
-  emptyHint = 'No data',
 }: {
   data: BarDatum[];
   height?: number;
   formatValue?: (value: number) => string;
-  className?: string;
-  emptyHint?: string;
 }): ReactNode {
   const [active, setActive] = useState<number | null>(null);
   const max = Math.max(1, ...data.map((datum) => datum.value));
   const summary = summariseBars(data, formatValue);
 
   if (data.length === 0) {
-    return <div className={`flex items-center justify-center text-[12.5px] t-subtle ${className}`} style={{ height }}>{emptyHint}</div>;
+    return <div className="flex items-center justify-center text-[12.5px] t-subtle" style={{ height }}>No data</div>;
   }
 
   return (
-    <div className={className}>
+    <div>
       <div className="flex items-end gap-1.5" style={{ height }} role="group" aria-label={`Bar chart — ${summary}`}>
         {data.map((datum, index) => {
           const ratio = datum.value / max;
@@ -97,27 +93,22 @@ export function Bars({
 export function RankedBars({
   data,
   formatValue = formatCompact,
-  className = '',
-  onSelect,
 }: {
   data: BarDatum[];
   formatValue?: (value: number) => string;
-  className?: string;
-  onSelect?: (datum: BarDatum) => void;
 }): ReactNode {
   const max = Math.max(1, ...data.map((datum) => datum.value));
   if (data.length === 0) {
-    return <p className={`hint ${className}`}>No data yet</p>;
+    return <p className="hint">No data yet</p>;
   }
   return (
-    <ul className={`space-y-2.5 ${className}`}>
+    <ul className="space-y-2.5">
       {data.map((datum, index) => (
         <li key={`${datum.label}-${index}`}>
           <button
             type="button"
             className="w-full rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-[var(--accent-soft)] disabled:cursor-default"
-            onClick={() => onSelect?.(datum)}
-            disabled={!onSelect}
+            disabled={true}
           >
             <div className="flex items-baseline justify-between gap-3">
               <span className="min-w-0 truncate text-[12.5px] t-fg" title={datum.label}>

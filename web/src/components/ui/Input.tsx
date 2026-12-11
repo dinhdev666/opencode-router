@@ -10,7 +10,7 @@ import {
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
 } from 'react';
-import { Check, Eye, EyeOff } from 'lucide-react';
+import { Check, Eye, EyeOff, Search } from 'lucide-react';
 import { fieldAriaIds, mergeDescribedBy } from '../../lib/field-aria';
 
 interface FieldAriaContextValue {
@@ -118,6 +118,22 @@ export function TextInput({ invalid, mono, className = '', ...rest }: TextInputP
   );
 }
 
+/**
+ * A `TextInput` with a leading, non-interactive search icon. Shared by the Keys, Models and
+ * Logs toolbars, which each used to hand-roll the same `relative` wrapper plus absolutely
+ * positioned icon. Every control attribute (`id`, `aria-label`, `placeholder`, `value`,
+ * `maxLength`, `onChange`) is forwarded, so call sites stay explicit about their own
+ * behaviour; only `className` is reserved for the width, with the icon padding applied here.
+ */
+export function SearchInput({ className = '', ...rest }: Omit<TextInputProps, 'className'> & { className?: string }): ReactNode {
+  return (
+    <div className="relative">
+      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2" style={{ color: 'var(--fg-subtle)' }} aria-hidden />
+      <TextInput className={`!pl-8${className ? ` ${className}` : ''}`} {...rest} />
+    </div>
+  );
+}
+
 export interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   invalid?: boolean;
   mono?: boolean;
@@ -161,7 +177,6 @@ export function Switch({
   label,
   description,
   id,
-  className = '',
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
@@ -169,7 +184,6 @@ export function Switch({
   label?: ReactNode;
   description?: ReactNode;
   id?: string;
-  className?: string;
 }): ReactNode {
   const generated = useId();
   const buttonId = id ?? generated;
@@ -186,7 +200,7 @@ export function Switch({
       aria-describedby={description ? descriptionId : undefined}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`flex w-full items-start justify-between gap-4 text-left disabled:cursor-not-allowed disabled:opacity-40 ${className}`}
+      className="flex w-full items-start justify-between gap-4 text-left disabled:cursor-not-allowed disabled:opacity-40"
     >
       {label || description ? (
         <span className="min-w-0">

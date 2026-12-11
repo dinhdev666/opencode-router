@@ -96,7 +96,6 @@ export function Pagination({
   onPageChange,
   onPageSizeChange,
   pageSizes = [10, 25, 50, 100],
-  className = '',
 }: {
   page: number;
   pageSize: number;
@@ -110,7 +109,6 @@ export function Pagination({
   onPageChange: (page: number) => void;
   onPageSizeChange?: (size: number) => void;
   pageSizes?: number[];
-  className?: string;
 }): ReactNode {
   const pageCount = paginationPageCount(total, pageSize, pageCountOverride);
   const from = total === 0 ? 0 : (page - 1) * pageSize + 1;
@@ -119,7 +117,7 @@ export function Pagination({
   // appear, otherwise the select renders with no selection and shows an empty field.
   const sizes = pageSizeOptions(pageSizes, pageSize);
   return (
-    <div className={`flex flex-wrap items-center justify-between gap-3 ${className}`}>
+    <div className="flex flex-wrap items-center justify-between gap-3">
       <p className="text-[11.5px] t-subtle num">
         {total === 0 ? 'No results' : `${formatNumber(from)}–${formatNumber(to)} of ${formatNumber(total)}`}
       </p>
@@ -153,6 +151,79 @@ export function Pagination({
   );
 }
 
+/**
+ * The bordered footer Keys and Models wrap their table in. Extracted so the two pages
+ * cannot drift: it renders exactly the `<div className="px-4 py-3">` with a top border that
+ * both used, around the same `Pagination` widget.
+ */
+export function TablePagination({
+  page,
+  pageSize,
+  total,
+  onPageChange,
+  onPageSizeChange,
+}: {
+  page: number;
+  pageSize: number;
+  total: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange?: (size: number) => void;
+}): ReactNode {
+  return (
+    <div className="px-4 py-3" style={{ borderTop: '1px solid var(--border)' }}>
+      <Pagination
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        onPageChange={onPageChange}
+        onPageSizeChange={onPageSizeChange}
+      />
+    </div>
+  );
+}
+
+/**
+ * A wrapping row of toggle pills: each option is a `pill` button whose `aria-pressed`
+ * mirrors membership in `selected`, with a check glyph when active. Shared by the three
+ * Models form groups (input modalities, output modalities, reasoning efforts).
+ *
+ * `keyPrefix` must be unique per group so two groups sharing an option value keep distinct
+ * React keys.
+ */
+export function TogglePills<T extends string>({
+  options,
+  selected,
+  onToggle,
+  keyPrefix,
+  keyFor = (option) => `${keyPrefix}-${option}`,
+}: {
+  options: readonly T[];
+  selected: readonly T[];
+  onToggle: (option: T) => void;
+  keyPrefix: string;
+  keyFor?: (option: T) => string;
+}): ReactNode {
+  return (
+    <div className="mt-1.5 flex flex-wrap gap-1.5">
+      {options.map((option) => {
+        const active = selected.includes(option);
+        return (
+          <button
+            key={keyFor(option)}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onToggle(option)}
+            className={`pill cursor-pointer ${active ? 'pill-accent' : ''}`}
+          >
+            {active ? <Check className="h-3 w-3" aria-hidden /> : null}
+            {option}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export interface SegmentedOption<T extends string> {
   value: T;
   label: string;
@@ -163,18 +234,16 @@ export function SegmentedControl<T extends string>({
   options,
   value,
   onChange,
-  className = '',
   ariaLabel,
 }: {
   options: ReadonlyArray<SegmentedOption<T>>;
   value: T;
   onChange: (value: T) => void;
-  className?: string;
   ariaLabel?: string;
 }): ReactNode {
   return (
     <div
-      className={`inline-flex items-center gap-0.5 rounded-lg border p-0.5 ${className}`}
+      className="inline-flex items-center gap-0.5 rounded-lg border p-0.5"
       style={{ borderColor: 'var(--border)', background: 'var(--panel-2)' }}
       role="group"
       aria-label={ariaLabel}
@@ -207,15 +276,13 @@ export function InfoRow({
   label,
   value,
   mono = false,
-  className = '',
 }: {
   label: ReactNode;
   value: ReactNode;
   mono?: boolean;
-  className?: string;
 }): ReactNode {
   return (
-    <div className={`flex items-start justify-between gap-4 py-2 ${className}`}>
+    <div className="flex items-start justify-between gap-4 py-2">
       <span className="flex-none text-[12px] t-subtle">{label}</span>
       <span className={`min-w-0 break-words text-right text-[12.5px] t-fg ${mono ? 'mono' : 'num'}`}>{value}</span>
     </div>

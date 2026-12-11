@@ -253,14 +253,8 @@
   box-shadow: var(--shadow-2), var(--inset-hi);
 }
 
-.hair {
-  border: 1px solid var(--border);
-}
 .hair-t {
   border-top: 1px solid var(--border);
-}
-.hair-b {
-  border-bottom: 1px solid var(--border);
 }
 
 .t-fg {
@@ -272,33 +266,8 @@
 .t-subtle {
   color: var(--fg-subtle);
 }
-.t-ok {
-  color: var(--ok);
-}
-.t-warn {
-  color: var(--warn);
-}
 .t-err {
   color: var(--err);
-}
-.t-accent {
-  color: var(--accent);
-}
-
-.bg-panel {
-  background: var(--panel);
-}
-.bg-panel-2 {
-  background: var(--panel-2);
-}
-.bg-hover:hover {
-  background: var(--panel-hover);
-}
-.bg-accent {
-  background: var(--accent);
-}
-.bg-accent-soft {
-  background: var(--accent-soft);
 }
 
 .mono {
@@ -495,16 +464,6 @@
   font-size: 0.6875rem;
   color: var(--err);
   line-height: 1.45;
-}
-
-.kbd {
-  font-family: var(--font-mono);
-  font-size: 0.625rem;
-  padding: 0.1rem 0.3rem;
-  border-radius: 0.3rem;
-  border: 1px solid var(--border);
-  background: var(--panel-2);
-  color: var(--fg-subtle);
 }
 
 /* ------------------------------------------------------------------- pills */
@@ -978,13 +937,6 @@ tr:focus-within .row-actions,
   height: 1rem;
   flex: none;
   opacity: 0.8;
-}
-
-.grid-faint {
-  background-image:
-    linear-gradient(to right, var(--grid) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
-  background-size: 28px 28px;
 }
 
 .code-block {

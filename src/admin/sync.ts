@@ -2,6 +2,7 @@
  * Provider model discovery/synchronisation shared by the admin routes and the
  * background scheduler.
  */
+import type { FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import type { ProviderRow } from '../types.js';
 import { SETTING_MODELS_SYNCED_AT, SETTING_MODELS_SYNC_PROVIDER_ID } from '../db/repos.js';
@@ -13,7 +14,7 @@ import {
   readTruncatedText,
   upstreamFetch,
 } from '../util/upstream.js';
-import { HttpError, assertPublicProviderUrl } from './util.js';
+import { HttpError, assertPublicProviderUrl, audit } from './util.js';
 
 export const SYNC_TIMEOUT_MS = 20_000;
 
@@ -100,6 +101,47 @@ export function probeFailureMessage(status: number): string {
 /** Client-facing sync failure message — same policy as `probeFailureMessage`. */
 export function syncFailureMessage(providerName: string): string {
   return `Upstream request failed while syncing models for provider "${providerName}"`;
+}
+
+/**
+ * Runs the shared `sync-models` route body for one provider: maps an upstream failure to
+ * the client-safe 502, records a healthy round-trip (unless the catalog was
+ * unrecognized) and writes the audit row. `POST /admin/api/providers/:id/sync-models` and
+ * `POST /admin/api/models/sync` differ only in the audit action and the log message.
+ */
+export async function runProviderSyncRoute(
+  ctx: AppContext,
+  provider: ProviderRow,
+  request: FastifyRequest,
+  options: { auditAction: string; logMessage: string },
+): Promise<SyncResult> {
+  let result: SyncResult;
+  try {
+    result = await syncProviderModels(ctx, provider);
+  } catch (error) {
+    // The SSRF guard fails with a 400; only upstream failures become a 502.
+    if (error instanceof HttpError) throw error;
+    ctx.logger?.warn?.(
+      { providerId: provider.id, detail: error instanceof Error ? error.message : String(error) },
+      options.logMessage,
+    );
+    throw new HttpError(502, 'sync_failed', syncFailureMessage(provider.name));
+  }
+  // AD-16: an unrecognized upstream catalog is a warning, not a success — never
+  // record it as a healthy provider round-trip.
+  if (result.warning === undefined) {
+    recordProbeSuccess(ctx, provider.id, result.latencyMs, 200);
+  }
+  audit(
+    ctx,
+    options.auditAction,
+    provider.id,
+    result.warning !== undefined
+      ? `warning=${result.warning}`
+      : `added=${result.added} updated=${result.updated} removed=${result.removed} total=${result.total}`,
+    request,
+  );
+  return result;
 }
 
 /** Detailed upstream error text; kept for logs only, never sent to clients. */

@@ -8,7 +8,7 @@ import { createCorsPreflightHook, installCorsResponseHook } from './cors.js';
 import { sendApiError, surfaceForUrl } from './errors.js';
 import { currentAuthFailureThrottle } from './ip-throttle.js';
 import { currentKeyRateLimiter } from './key-limits.js';
-import { emitRequestStart, recordRequestLog } from './logging.js';
+import { emitRequestStart, logRejectedRequest } from './logging.js';
 
 /** Per-request state produced by the pre-body authentication hook. */
 export interface GatewayRequestState {
@@ -90,7 +90,6 @@ function rejectUnauthenticated(
           code: 'invalid_api_key',
         });
   const surface = surfaceForUrl(request.url);
-  const userAgent = request.headers['user-agent'];
 
   // G4: a per-IP token bucket bounds the write/event amplification of an unauthenticated
   // flood. Over budget the request answers 429 + Retry-After without a `request_logs`
@@ -114,35 +113,7 @@ function rejectUnauthenticated(
 
   // The active-request counter is owned by the gateway onRequest/onResponse hooks
   // (A-03), so a rejection here is already accounted for.
-
-  // Every log row gets its paired start event, rejections included, so SSE
-  // consumers never see an orphan `request:end`.
-  emitRequestStart(ctx, {
-    id: state.requestId,
-    ts: state.startedAt,
-    surface,
-    model: null,
-    stream: false,
-    keyName: null,
-  });
-
-  recordRequestLog(ctx, {
-    requestId: state.requestId,
-    startedAt: state.startedAt,
-    key: null,
-    model: null,
-    surface,
-    stream: false,
-    status: apiError.status,
-    ok: false,
-    errorCode: apiError.code ?? apiError.type,
-    errorMessage: apiError.message,
-    ttfbMs: null,
-    attempts: 0,
-    clientIp: request.ip ?? null,
-    userAgent: typeof userAgent === 'string' ? userAgent : null,
-  });
-  state.logged = true;
+  logRejectedRequest(ctx, request, state, surface, apiError, { emitStart: true });
   sendApiError(reply, surface, apiError, state.requestId);
 }
 
@@ -160,42 +131,18 @@ function rejectRateLimited(
   retryAfterSeconds: number,
 ): void {
   const surface = surfaceForUrl(request.url);
-  const userAgent = request.headers['user-agent'];
   const apiError = new ApiError(
     'rate_limit_error',
     `Request limit reached for this API key (${key.rateLimitRpm} requests/minute). Retry in ${retryAfterSeconds}s.`,
     { status: 429, code: 'rate_limit_exceeded' },
   );
   reply.header('retry-after', String(retryAfterSeconds));
-  emitRequestStart(ctx, {
-    id: state.requestId,
-    ts: state.startedAt,
-    surface,
-    model: null,
-    stream: false,
-    keyName: key.name,
-  });
-  recordRequestLog(ctx, {
-    requestId: state.requestId,
-    startedAt: state.startedAt,
-    key,
-    model: null,
-    surface,
-    stream: false,
-    status: apiError.status,
-    ok: false,
-    errorCode: apiError.code ?? apiError.type,
-    errorMessage: apiError.message,
-    ttfbMs: null,
-    attempts: 0,
-    clientIp: request.ip ?? null,
-    userAgent: typeof userAgent === 'string' ? userAgent : null,
-  });
-  state.logged = true;
+  logRejectedRequest(ctx, request, state, surface, apiError, { emitStart: true });
   sendApiError(reply, surface, apiError, state.requestId);
 }
 
-/** Reads the state attached by `createPreAuthHook`, guarded for runtime safety. */export function gatewayState(request: FastifyRequest): GatewayRequestState {
+/** Reads the state attached by `createPreAuthHook`, guarded for runtime safety. */
+export function gatewayState(request: FastifyRequest): GatewayRequestState {
   const state = request.gateway;
   if (!state) {
     throw new ApiError('api_error', 'Gateway request state is missing.', {

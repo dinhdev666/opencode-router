@@ -12,7 +12,6 @@ import {
   History,
   RefreshCw,
   ScrollText,
-  Search,
   Trash2,
   X,
 } from 'lucide-react';
@@ -23,13 +22,15 @@ import { CopyableId, CopyButton, InfoRow, Pagination, SegmentedControl } from '.
 import { Drawer } from '../components/ui/Drawer';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
 import { Modal } from '../components/ui/Modal';
-import { Field, Select, Switch, TextInput } from '../components/ui/Input';
+import { Field, SearchInput, Select, Switch, TextInput } from '../components/ui/Input';
 import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useRealtimeState } from '../lib/readiness';
 import { api, extractErrorMessage } from '../lib/api';
-import { useDebounced, useDocumentTitle, useDocumentVisible, useInterval, useNow, useResource } from '../lib/hooks';
-import { formatDateTime, formatDuration, formatNumber, formatRelative, formatTokens, surfaceLabel } from '../lib/format';
+import { useDebounced, useDocumentTitle, useDocumentVisible, useInterval, useResource } from '../lib/hooks';
+import { formatDateTime, formatDuration, formatNumber, formatTokens, surfaceLabel } from '../lib/format';
+import { RelativeTime } from '../lib/relative-time.js';
+import { MAX_SAVED_VIEWS, readSavedViews, writeSavedViews, type SavedView } from '../lib/saved-views.js';
 import {
   DEFAULT_LOG_FILTERS,
   LOG_RANGE_MS,
@@ -79,44 +80,6 @@ interface ActiveFilterChip {
 }
 
 /* --------------------------------------------------------- saved views (C-05) */
-
-interface SavedView {
-  name: string;
-  /** The exact query string the view was saved from, so applying it round-trips. */
-  query: string;
-}
-
-const VIEWS_STORAGE_KEY = 'opencode-router.logs.saved-views';
-const MAX_SAVED_VIEWS = 10;
-
-function isSavedView(value: unknown): value is SavedView {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as { name?: unknown }).name === 'string' &&
-    typeof (value as { query?: unknown }).query === 'string'
-  );
-}
-
-function readSavedViews(): SavedView[] {
-  try {
-    const raw = window.localStorage.getItem(VIEWS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(isSavedView).slice(0, MAX_SAVED_VIEWS);
-  } catch {
-    return [];
-  }
-}
-
-function writeSavedViews(views: SavedView[]): void {
-  try {
-    window.localStorage.setItem(VIEWS_STORAGE_KEY, JSON.stringify(views));
-  } catch {
-    /* ignore quota / private mode */
-  }
-}
 
 export function LogsPage(): ReactNode {
   const toast = useToast();
@@ -539,19 +502,15 @@ export function LogsPage(): ReactNode {
             htmlFor="log-search"
             hint={`Model, provider, key or error message · up to ${MAX_LOG_SEARCH_LENGTH} characters`}
           >
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2" style={{ color: 'var(--fg-subtle)' }} aria-hidden />
-              <TextInput
-                id="log-search"
-                className="!pl-8"
-                placeholder="flint-40b"
-                value={search}
-                // W9: the server rejects searches over 200 characters; the input must not
-                // let a paste turn into a red error note.
-                maxLength={MAX_LOG_SEARCH_LENGTH}
-                onChange={(event) => setSearch(event.target.value)}
-              />
-            </div>
+            <SearchInput
+              id="log-search"
+              placeholder="flint-40b"
+              value={search}
+              // W9: the server rejects searches over 200 characters; the input must not
+              // let a paste turn into a red error note.
+              maxLength={MAX_LOG_SEARCH_LENGTH}
+              onChange={(event) => setSearch(event.target.value)}
+            />
           </Field>
 
           <Field label="Surface" htmlFor="log-surface">
@@ -1265,15 +1224,6 @@ function RequestDetail({
     </div>
   );
 }
-/**
- * C-10: relative timestamps advance on their own. The page-local ticker keeps the
- * per-interval re-render inside this cell instead of the whole Logs page.
- */
-function RelativeTime({ ts, intervalMs = 30_000 }: { ts: number | null | undefined; intervalMs?: number }): ReactNode {
-  const now = useNow(intervalMs);
-  return <>{formatRelative(ts, now)}</>;
-}
-
 /**
  * WEB-22: sort affordance inside a `<th aria-sort>`. The button carries the click target
  * so the column stays keyboard operable while the header keeps its table semantics.

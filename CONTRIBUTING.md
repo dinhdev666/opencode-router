@@ -99,9 +99,9 @@ Optional local helpers:
 
 ```bash
 pnpm lint:commits                                                   # origin/main..HEAD
-node scripts/check-commit-messages.mjs origin/main HEAD "feat(gateway): my change"
-node scripts/check-commit-messages.mjs --single "$(git rev-parse HEAD)"   # lint one commit
-node scripts/check-commit-messages.mjs --self-test                  # prove the rules still reject bad input
+node scripts/checks/check-commit-messages.mjs origin/main HEAD "feat(gateway): my change"
+node scripts/checks/check-commit-messages.mjs --single "$(git rev-parse HEAD)"   # lint one commit
+node scripts/checks/check-commit-messages.mjs --self-test                  # prove the rules still reject bad input
 ```
 
 ## Pull request flow

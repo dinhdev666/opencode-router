@@ -14,12 +14,10 @@ export function Sparkline({
   points,
   tone = 'neutral',
   className = '',
-  showArea = true,
 }: {
   points: number[];
   tone?: SparkTone;
   className?: string;
-  showArea?: boolean;
 }): ReactNode {
   const gradientId = useId().replace(/:/g, '');
   if (points.length < 2) {
@@ -57,7 +55,7 @@ export function Sparkline({
           <stop offset="100%" stopColor={color} stopOpacity="0" />
         </linearGradient>
       </defs>
-      {showArea ? <path d={area} fill={`url(#${gradientId})`} /> : null}
+      <path d={area} fill={`url(#${gradientId})`} />
       <path d={line} fill="none" stroke={color} strokeWidth={1.4} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
       {last ? <circle cx={last.x} cy={last.y} r={1.6} fill={color} vectorEffect="non-scaling-stroke" /> : null}
     </svg>

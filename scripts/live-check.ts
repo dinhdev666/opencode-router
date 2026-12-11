@@ -349,7 +349,7 @@ async function main(): Promise<void> {
   }
 }
 
-// Only run the harness when executed directly: `tests/tooling.test.ts` imports
+// Only run the harness when executed directly: `tests/repo/tooling.test.ts` imports
 // `extractSessionCookie`, and an import-time `main()` used to spawn a server/probes from
 // the unit suite.
 const isDirectRun = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

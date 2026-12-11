@@ -47,9 +47,9 @@ jobs:
           # lints the pushed commit explicitly (and fails if it cannot be read).
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             echo "no usable base sha; linting the pushed commit ${HEAD_SHA} via --single"
-            node scripts/check-commit-messages.mjs --single "$HEAD_SHA"
+            node scripts/checks/check-commit-messages.mjs --single "$HEAD_SHA"
           else
-            node scripts/check-commit-messages.mjs "$BASE_SHA" "$HEAD_SHA" "${PR_TITLE:-}"
+            node scripts/checks/check-commit-messages.mjs "$BASE_SHA" "$HEAD_SHA" "${PR_TITLE:-}"
           fi
 
   quality:

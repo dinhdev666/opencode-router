@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { ApiError, unknownEndpointMessage } from '../util/errors.js';
 import { sendApiError, surfaceForUrl } from './errors.js';
-import { recordRequestLog } from './logging.js';
+import { logRejectedRequest } from './logging.js';
 import { gatewayState } from './preauth.js';
 
 interface KnownRoute {
@@ -62,24 +62,7 @@ export function registerUnknownGatewayRoutes(app: FastifyInstance, ctx: AppConte
             { status: 405, code: 'method_not_allowed' },
           );
     if (allowed !== null) reply.header('allow', allowed.join(', '));
-    const userAgent = request.headers['user-agent'];
-    state.logged = true;
-    recordRequestLog(ctx, {
-      requestId: state.requestId,
-      startedAt: state.startedAt,
-      key: state.key,
-      model: null,
-      surface,
-      stream: false,
-      status: error.status,
-      ok: false,
-      errorCode: error.code ?? error.type,
-      errorMessage: error.message,
-      ttfbMs: null,
-      attempts: 0,
-      clientIp: request.ip ?? null,
-      userAgent: typeof userAgent === 'string' ? userAgent : null,
-    });
+    logRejectedRequest(ctx, request, state, surface, error);
     sendApiError(reply, surface, error, state.requestId);
   };
 

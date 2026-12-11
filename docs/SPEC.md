@@ -1004,8 +1004,8 @@ and is unaffected.
   against this file and `docs/API.md`, compares `.env.example` with the config vars in both directions and
   checks the documented env defaults against the code defaults — including that every var with a comparable
   code default still has a documented default row (exits 1 on drift).
-  `pnpm check:docs --self-test`, `pnpm exec tsx scripts/check-env-example.ts --self-test` and
-  `node scripts/check-commit-messages.mjs --self-test`
+  `pnpm check:docs --self-test`, `pnpm exec tsx scripts/checks/check-env-example.ts --self-test` and
+  `node scripts/checks/check-commit-messages.mjs --self-test`
   prove the gates still reject deliberately broken fixtures, and **negative results are a failure**: if a
   checker stops reporting a real problem, the self-test fails rather than passing. Each self-test also
   enforces a floor on its fixture list (docs 20, env 7, commits 11 cases) and that every expected case name
@@ -1017,7 +1017,7 @@ and is unaffected.
   the source text, and unwraps a default wrapped in a call (`resolve(process.env.DATA_DIR ?? './data')`) so the
   `DATA_DIR` row is compared too — the trailing `)` used to make the literal unparsable and left that documented
   default silently unchecked.
-  `node scripts/check-commit-messages.mjs <base> <head> [<pr-title>]` lints Conventional Commits, supports
+  `node scripts/checks/check-commit-messages.mjs <base> <head> [<pr-title>]` lints Conventional Commits, supports
   `--single <sha>` for a one-commit range and fails on an explicitly supplied but empty range; the ignore-list
   for tooling-generated subjects (`fixup!`, `squash!`, `amend!`, `Revert "…"`, `Initial commit`) applies to
   **commit records only** — a PR title is user-authored and is always linted. A lone positional revision and a
@@ -1063,7 +1063,7 @@ and is unaffected.
   `org.opencontainers.image.revision` label equals that same commit, `/health` → `"status":"ok"` and
   `/dashboard` → `302` `/login`; only then does a final job retag that manifest list as `latest`
   (`docker buildx imagetools`), so the default pull tag never points at an untested build. Deleting a
-  published tag upstream is the only way `latest` can move back. `tests/docker.test.ts` asserts this wiring;
+  published tag upstream is the only way `latest` can move back. `tests/repo/docker.test.ts` asserts this wiring;
   the Docker Hub secrets are operator-supplied.
 
 ## 6. Container image (`Dockerfile`, `docker-compose.yml`)

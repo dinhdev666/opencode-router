@@ -53,12 +53,12 @@
     "test:e2e": "tsx scripts/e2e.ts",
     "test:live": "tsx scripts/live-check.ts",
     "mock": "tsx scripts/mock-upstream.ts",
-    "check:docs": "tsx scripts/check-docs.ts",
-    "check:env-example": "tsx scripts/check-env-example.ts",
-    "self-test:docs": "tsx scripts/check-docs.ts --self-test && tsx scripts/check-env-example.ts --self-test",
-    "self-test:commits": "node scripts/check-commit-messages.mjs --self-test",
+    "check:docs": "tsx scripts/checks/check-docs.ts",
+    "check:env-example": "tsx scripts/checks/check-env-example.ts",
+    "self-test:docs": "tsx scripts/checks/check-docs.ts --self-test && tsx scripts/checks/check-env-example.ts --self-test",
+    "self-test:commits": "node scripts/checks/check-commit-messages.mjs --self-test",
     "verify": "tsx scripts/verify.ts",
-    "lint:commits": "node scripts/check-commit-messages.mjs"
+    "lint:commits": "node scripts/checks/check-commit-messages.mjs"
   },
   "dependencies": {
     "@fastify/cookie": "^11.0.2",

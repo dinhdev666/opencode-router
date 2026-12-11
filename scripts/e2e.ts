@@ -353,7 +353,10 @@ async function openEventFeed(): Promise<SseFeed> {
   const decoder = new TextDecoder();
   let buffer = '';
   let markReady = (): void => {};
-  let failReady = (error: Error): void => {};
+  // The initial no-op ignores its argument; `failReady` is swapped for the promise
+  // reject below and is the only way `openEventFeed` reports a stream that never
+  // produced a first frame.
+  let failReady = (_error: Error): void => {};
   const ready = new Promise<void>((resolve, reject) => {
     markReady = resolve;
     failReady = reject;
@@ -4274,7 +4277,7 @@ async function main(): Promise<void> {
   console.log('Run `pnpm test:live` to smoke-test a real provider endpoint.');
 }
 
-// Only run the harness when executed directly: `tests/tooling.test.ts` imports the pinned
+// Only run the harness when executed directly: `tests/repo/tooling.test.ts` imports the pinned
 // environment and the completeness helper, and an import-time `main()` would boot servers
 // from the unit suite (same guard as `scripts/live-check.ts`).
 const isDirectRun = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

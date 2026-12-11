@@ -9,15 +9,6 @@ export interface NormalizedModel {
   reasoning: ModelReasoning;
 }
 
-export const DEFAULT_CAPABILITIES: ModelCapabilities = {
-  tools: true,
-  input: ['text'],
-  output: ['text'],
-  temperature: true,
-};
-
-export const DEFAULT_REASONING: ModelReasoning = { supported: false, efforts: [], defaultEffort: null };
-
 /** Canonical reasoning effort levels, ordered from cheapest to most expensive. */
 export const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 

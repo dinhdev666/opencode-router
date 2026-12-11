@@ -63,10 +63,6 @@ export function applyTheme(theme: Theme): void {
   apply(theme, true);
 }
 
-export function setTheme(theme: Theme): void {
-  applyTheme(theme);
-}
-
 /** Undoes the OS-theme subscription installed by `initTheme` (safe to call when unset). */
 let detachSystemTheme: (() => void) | null = null;
 

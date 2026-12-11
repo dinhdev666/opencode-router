@@ -32,3 +32,14 @@ export function isSuccessRatePlaceholder(
 ): boolean {
   return successRateValue(totals, options) === null;
 }
+
+/**
+ * Success fraction (0..1) for a provider row from its raw attempt counters. A provider
+ * with no recorded attempts has never failed, so it reports a perfect score rather than
+ * `NaN` — the "unknown vs 0%" placeholder distinction lives in `successRateValue`, which
+ * gates on the loaded payload instead.
+ */
+export function successRateOf(successCount: number, failureCount: number): number {
+  const total = successCount + failureCount;
+  return total > 0 ? successCount / total : 1;
+}

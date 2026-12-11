@@ -1,8 +1,9 @@
+import type { FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import type { ProviderEvent, RequestEndEvent, RequestStartEvent } from '../core/events.js';
 import type { ApiKeyRow, AttemptRow, ProviderRow, RequestLogRow, Surface, Usage } from '../types.js';
 import { uuid } from '../util/crypto.js';
-import { sanitizeErrorMessage } from '../util/errors.js';
+import { sanitizeErrorMessage, type ApiError } from '../util/errors.js';
 import { emptyUsage } from './usage.js';
 
 /**
@@ -130,4 +131,59 @@ export function recordRequestLog(ctx: AppContext, input: RequestLogInput): Reque
   }
   emitRequestEnd(ctx, { log });
   return log;
+}
+
+/**
+ * The gateway request-state fields `logRejectedRequest` touches. Structural on purpose:
+ * `preauth.ts` already imports this module, so importing `GatewayRequestState` back would
+ * create a cycle.
+ */
+export interface RejectedRequestState {
+  requestId: string;
+  startedAt: number;
+  key: ApiKeyRow | null;
+  logged: boolean;
+}
+
+/**
+ * Writes the single `request_logs` row for a request the gateway rejected before any
+ * provider attempt (golden rule 3). Rejections that happen before the pre-auth hook
+ * emitted `request:start` pass `emitStart` so the log row never becomes an orphan
+ * `request:end`. The caller still answers with `sendApiError`.
+ */
+export function logRejectedRequest(
+  ctx: AppContext,
+  request: FastifyRequest,
+  state: RejectedRequestState,
+  surface: Surface,
+  error: ApiError,
+  options: { emitStart?: boolean; model?: string | null } = {},
+): void {
+  if (options.emitStart === true) {
+    emitRequestStart(ctx, {
+      id: state.requestId,
+      ts: state.startedAt,
+      surface,
+      model: options.model ?? null,
+      stream: false,
+      keyName: state.key?.name ?? null,
+    });
+  }
+  recordRequestLog(ctx, {
+    requestId: state.requestId,
+    startedAt: state.startedAt,
+    key: state.key,
+    model: options.model ?? null,
+    surface,
+    stream: false,
+    status: error.status,
+    ok: false,
+    errorCode: error.code ?? error.type,
+    errorMessage: error.message,
+    ttfbMs: null,
+    attempts: 0,
+    clientIp: request.ip ?? null,
+    userAgent: typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : null,
+  });
+  state.logged = true;
 }

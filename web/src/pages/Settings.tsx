@@ -33,11 +33,13 @@ import { useToast } from '../components/ui/Toast';
 import { useReadiness, setupSteps } from '../lib/readiness';
 import { useAuth } from '../lib/auth';
 import { api, extractErrorMessage, setUnauthorizedRedirectsSuspended, ADMIN_BASE } from '../lib/api';
-import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
-import { formatDateTime, formatDuration, formatNumber, formatRelative, formatUptime, titleCase } from '../lib/format';
+import { useDocumentTitle, useResource } from '../lib/hooks';
+import { formatDateTime, formatDuration, formatNumber, formatUptime, titleCase } from '../lib/format';
+import { RelativeTime } from '../lib/relative-time.js';
 import { settingsValues, type SessionInfo, type SettingsImportResult, type SettingsSnapshot, type SettingsValues } from '../lib/types';
 import { DEFAULTS, NUMERIC_SPECS, computeDirtyKeys, validateSettings } from '../lib/settings-form';
 import { sameValues, toDisplaySettings, toServerSettings } from '../lib/settings-units';
+import { downloadBlob } from '../lib/download.js';
 import {
   MAX_SNAPSHOT_BYTES,
   decodeSnapshotContent,
@@ -184,16 +186,7 @@ function ResetFieldButton({
 
 /** Saves the export as a local file; the blob is revoked once the browser starts the download. */
 function downloadSnapshotFile(text: string, filename: string): void {
-  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.rel = 'noopener';
-  document.body.append(link);
-  link.click();
-  link.remove();
-  // Revoke on the next macrotask so Safari has started the download.
-  window.setTimeout(() => URL.revokeObjectURL(url), 4_000);
+  downloadBlob(new Blob([text], { type: 'application/json' }), filename);
 }
 
 export function SettingsPage(): ReactNode {
@@ -1552,21 +1545,4 @@ export function SettingsPage(): ReactNode {
       </Modal>
     </div>
   );
-}
-/**
- * C-10: relative timestamps advance on their own. Scoping the 60 s clock to this
- * component keeps the ticker out of the whole Settings page (sessions + audit rows).
- */
-function RelativeTime({
-  ts,
-  intervalMs = 60_000,
-  fallback = '—',
-}: {
-  ts: number | null | undefined;
-  intervalMs?: number;
-  fallback?: string;
-}): ReactNode {
-  const now = useNow(intervalMs);
-  if (!ts) return <>{fallback}</>;
-  return <>{formatRelative(ts, now)}</>;
 }
