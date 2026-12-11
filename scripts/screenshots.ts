@@ -127,10 +127,25 @@ async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {
   throw new Error(`${url} not ready`);
 }
 
+/**
+ * Hermetic child environment.
+ *
+ * `src/index.ts` loads `<cwd>/.env` unconditionally and a real environment variable wins
+ * over that file, so an inherited `.env` could change the login password this harness
+ * types (a hard-coded `123456`), make `request.ip` attacker-controlled through
+ * `TRUST_PROXY`, or change the signing secret behind the seeded dashboard session.
+ * Pinning the documented values keeps a screenshot run reproducible on any checkout.
+ */
+export const SHOTS_PINNED_ENV: Readonly<Record<string, string>> = {
+  DASHBOARD_PASSWORD: '123456',
+  TRUST_PROXY: 'false',
+  ROUTER_SECRET: '',
+};
+
 function startProcess(command: string, commandArgs: string[], env: Record<string, string>): ChildProcess {
   const child = spawn(command, commandArgs, {
     cwd: process.cwd(),
-    env: { ...process.env, ...env },
+    env: { ...process.env, ...SHOTS_PINNED_ENV, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout?.on('data', () => undefined);

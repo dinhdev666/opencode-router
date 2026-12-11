@@ -13,6 +13,7 @@
  */
 import type { AppContext } from '../core/context.js';
 import { getActiveRequests } from '../core/context.js';
+import { effectiveProviderStatus, buildHealth } from './util.js';
 
 /** Prometheus text exposition format (version 0.0.4). */
 export const METRICS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
@@ -22,6 +23,13 @@ export const METRICS_WINDOW_MS = 3_600_000;
 export const METRICS_BUCKET_MS = 60_000;
 /** Trailing window for the exact `*_last_60s` gauges (independent of the bucket size). */
 export const METRICS_TRAILING_MS = 60_000;
+/**
+ * O01: how long one rendered exposition is reused. `statsOverview` sorts the window's
+ * latencies, and `/admin/api/stats` already shields the identical work behind a 2 s TTL; a
+ * 15 s scrape interval must not pay that cost per scrape (or per scraper). Short enough that
+ * the process gauges (`active_requests`, `uptime_seconds`) stay visibly live.
+ */
+export const METRICS_CACHE_TTL_MS = 2_000;
 
 export interface MetricSample {
   labels?: Record<string, string>;
@@ -67,15 +75,52 @@ function renderMetric(
  * Renders the whole exposition. Deterministic for a given state: label sets are sorted and
  * provider series are ordered by provider id, so a scrape diff stays readable.
  */
-export function renderPrometheusMetrics(ctx: AppContext, now: number = Date.now()): string {
+export function renderPrometheusMetrics(ctx: AppContext, now?: number): string {
+  // O01: reuse a very recent rendering. The cache is invalidated by call age only, so a
+  // scrape that arrives after the TTL always observes the current state while a scrape
+  // interval (≥ 15 s) never pays for the window aggregate more than once.
+  //
+  // An explicitly supplied clock renders unconditionally: the tests drive one instant twice
+  // to prove the exposition is deterministic, and a caller that holds its own clock must not
+  // be handed a rendering made at a different instant.
+  const at = now ?? Date.now();
+  if (now === undefined) {
+    const cached = ctx.metricsCache;
+    const age = cached === undefined ? Number.NaN : at - cached.at;
+    if (cached !== undefined && age >= 0 && age < METRICS_CACHE_TTL_MS) return cached.text;
+  }
+  const text = buildPrometheusMetrics(ctx, at);
+  ctx.metricsCache = { at, text };
+  return text;
+}
+
+function buildPrometheusMetrics(ctx: AppContext, now: number): string {
   const lines: string[] = [];
   const overview = ctx.repo.statsOverview(METRICS_WINDOW_MS, METRICS_BUCKET_MS, getActiveRequests());
   const trailing = ctx.repo.recentCounts(METRICS_TRAILING_MS);
   const providers = [...ctx.repo.listProviders()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  // F02: `buildHealth` already folds the stored label with the cooldown deadline and reports
+  // the provider rows the dashboard shows; reuse it so the readiness gauge and the health
+  // series can never disagree with `/health` or the Overview page.
+  const health = buildHealth(ctx, getActiveRequests());
 
   renderMetric(lines, 'opencode_router_up', 'gauge', 'Always 1 while the router process is serving.', [
     { value: 1 },
   ]);
+  renderMetric(
+    lines,
+    'opencode_router_gateway_ready',
+    'gauge',
+    '1 when at least one enabled provider, one enabled model and one active API key exist, i.e. the gateway will serve /v1/* traffic.',
+    [{ value: health.providers.some((provider) => provider.enabled) && health.modelsEnabled > 0 && health.keysActive > 0 ? 1 : 0 }],
+  );
+  renderMetric(
+    lines,
+    'opencode_router_providers_disabled',
+    'gauge',
+    'Configured providers that are currently disabled.',
+    [{ value: providers.filter((provider) => !provider.enabled).length }],
+  );
   renderMetric(
     lines,
     'opencode_router_uptime_seconds',
@@ -186,12 +231,15 @@ export function renderPrometheusMetrics(ctx: AppContext, now: number = Date.now(
     'opencode_router_provider_health',
     'gauge',
     '1 for the provider\'s current status label, 0 for the others.',
-    providers.flatMap((provider) =>
-      (['ok', 'cooldown', 'error', 'unknown'] as const).map((status) => ({
+    providers.flatMap((provider) => {
+      // B01: the exposition must agree with /health and the dashboard, so a live
+      // `cooldown_until` outranks the stored `status` column here too.
+      const effective = effectiveProviderStatus(provider, now);
+      return (['ok', 'cooldown', 'error', 'unknown'] as const).map((status) => ({
         labels: { provider: provider.id, name: provider.name, status },
-        value: provider.status === status ? 1 : 0,
-      })),
-    ),
+        value: effective === status ? 1 : 0,
+      }));
+    }),
   );
   renderMetric(
     lines,

@@ -534,6 +534,24 @@ export class Repo {
       .run(Date.now(), latencyMs, Date.now(), id);
   }
 
+  /**
+   * B13: clears a *lapsed* cooldown after a successful recovery probe, but only while the
+   * stored deadline is still the lapsed one. The probe awaits a network round-trip, so a
+   * real client failure recorded in the meantime may have written a fresh, longer cooldown;
+   * an unconditional `updateProvider({cooldownUntil: null})` used to erase it and send the
+   * router straight back to a provider that had just failed.
+   *
+   * Returns true when this call was the one that cleared the row, so the caller only emits a
+   * `provider:update` transition for a real change.
+   */
+  clearLapsedProviderCooldown(id: string, now = Date.now()): boolean {
+    const res = this.stmt(
+      `UPDATE providers SET status='ok', cooldown_until=NULL, last_error=NULL, updated_at=?
+         WHERE id=? AND cooldown_until IS NOT NULL AND cooldown_until <= ?`,
+    ).run(now, id, now);
+    return Number(res.changes) > 0;
+  }
+
   recordProviderFailure(id: string, status: number | null, error: string, cooldownMs: number): void {
     const now = Date.now();
     const rateLimited = status === 429 || status === 503 || status === 529 || (status !== null && status >= 500);
@@ -1147,7 +1165,14 @@ export class Repo {
   /* --------------------------------------------------------------------- stats */
 
   statsOverview(windowMs: number, bucketMs: number, activeRequests: number): StatsOverview {
-    const since = Date.now() - windowMs;
+    // B02: the series `GROUP BY` buckets on `floor(ts / bucketMs) * bucketMs`, so a
+    // `Date.now() - windowMs` start lands in the *middle* of the oldest bucket and only the
+    // remainder of that bucket is counted. The trailing-edge chart then showed a phantom dip
+    // and `sum(series.requests)` never matched `totals.requests`. Aligning the window start
+    // down to the bucket grid makes the oldest bucket whole; every other aggregate shares the
+    // same `since`, so totals and series describe exactly the same window.
+    const bucket = Number.isFinite(bucketMs) && bucketMs > 0 ? Math.floor(bucketMs) : 1;
+    const since = Math.floor((Date.now() - windowMs) / bucket) * bucket;
     const totalsRow = this.stmt(
         `SELECT COUNT(*) AS requests,
                 COALESCE(SUM(ok), 0) AS ok,
@@ -1187,7 +1212,7 @@ export class Repo {
                 COALESCE(SUM(total_tokens), 0) AS tokens
          FROM request_logs WHERE ts >= ? GROUP BY bucket ORDER BY bucket ASC`,
       )
-      .all(bucketMs, bucketMs, since) as Row[];
+      .all(bucket, bucket, since) as Row[];
 
     const byModel = (
       this.stmt(

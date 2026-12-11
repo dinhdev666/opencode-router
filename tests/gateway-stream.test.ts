@@ -417,6 +417,59 @@ describe('stream field validation (G3)', () => {
   });
 });
 
+/* --------------------------------------------------------------------- B15 */
+
+describe('B15: chat stream_options shape', () => {
+  it('rejects a malformed stream_options instead of silently replacing it', async () => {
+    const upstream = await startUpstream((_req, res) => jsonResponse(res, 200, { ok: true }));
+    addProvider('up', upstream.baseUrl, 1);
+
+    // `normalizeBody` reads the field through an object guard; a truthy non-object used to be
+    // replaced by `{ include_usage: true }`, silently discarding the client's value.
+    for (const value of [true, 'yes', 1, ['include_usage'], null]) {
+      const response = await gatewayFetch(CHAT, {
+        method: 'POST',
+        body: JSON.stringify({
+          model: 'test/model',
+          stream: true,
+          stream_options: value,
+          messages: [{ role: 'user', content: 'x' }],
+        }),
+      });
+      expect(response.status, JSON.stringify(value)).toBe(400);
+      const body = (await response.json()) as { error?: { code?: string; param?: string } };
+      expect(body.error?.code, JSON.stringify(value)).toBe('invalid_stream_options');
+      expect(body.error?.param).toBe('stream_options');
+      const requestId = response.headers.get('x-opencode-router-request-id')!;
+      expect(logsFor(db, requestId)).toMatchObject([{ status: 400, errorCode: 'invalid_stream_options' }]);
+    }
+    expect(upstream.requests).toHaveLength(0);
+  });
+
+  it('still forwards an object-shaped stream_options unchanged', async () => {
+    const upstream = await startUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"a":1}\n\n');
+      res.end();
+    });
+    addProvider('up', upstream.baseUrl, 1);
+
+    const response = await gatewayFetch(CHAT, {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'test/model',
+        stream: true,
+        stream_options: { include_usage: false },
+        messages: [{ role: 'user', content: 'x' }],
+      }),
+    });
+    expect(response.status).toBe(200);
+    // The explicit opt-out is the client's decision and must reach the provider verbatim.
+    expect(upstream.requests).toHaveLength(1);
+    expect(upstream.requests[0]!.body.toString('utf8')).toContain('"include_usage":false');
+  });
+});
+
 /* --------------------------------------- GW-06/07/09/11 headers and model id */
 
 describe('headers, model id and response headers (GW-06/GW-07/GW-09/GW-11)', () => {
@@ -460,6 +513,38 @@ describe('headers, model id and response headers (GW-06/GW-07/GW-09/GW-11)', () 
       body: JSON.stringify({ model: 'test/model', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
     });
     expect(upstream.requests.at(-1)!.headers['anthropic-version']).toBe('2025-01-01');
+  });
+
+  it('B03: rejects an over-long model id before any provider attempt', async () => {
+    const upstream = await startUpstream((_req, res) => jsonResponse(res, 200, { ok: true }));
+    addProvider('up', upstream.baseUrl, 1);
+
+    // The admin API caps model ids at 200 characters; the gateway path used to accept an
+    // arbitrarily long id and persist it verbatim in `request_logs.model`.
+    const tooLong = 'm'.repeat(201);
+    const response = await gatewayFetch(CHAT, {
+      method: 'POST',
+      body: JSON.stringify({ model: tooLong, messages: [{ role: 'user', content: 'x' }] }),
+    });
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error?: { code?: string; param?: string } };
+    expect(body.error?.code).toBe('invalid_request');
+    expect(body.error?.param).toBe('model');
+    const requestId = response.headers.get('x-opencode-router-request-id')!;
+    const logs = logsFor(db, requestId);
+    expect(logs).toMatchObject([{ status: 400, errorCode: 'invalid_request' }]);
+    // The rejected id never reaches the log row.
+    expect(logs[0]!.model).toBeNull();
+    expect(upstream.requests).toHaveLength(0);
+
+    // Exactly at the cap is still a valid (if unknown) id, so it fails on the registry check
+    // rather than on the length check.
+    const atCap = await gatewayFetch(CHAT, {
+      method: 'POST',
+      body: JSON.stringify({ model: 'm'.repeat(200), messages: [{ role: 'user', content: 'x' }] }),
+    });
+    expect(atCap.status).toBe(404);
+    expect(((await atCap.json()) as { error?: { code?: string } }).error?.code).toBe('model_not_found');
   });
 
   it('defaults accept to text/event-stream for a streaming call with no accept', async () => {

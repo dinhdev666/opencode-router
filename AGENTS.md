@@ -108,6 +108,7 @@ Every knob read by a script (this list is complete; defaults in parentheses):
 | `scripts/live-check.ts` | `LIVE_REQUEST_TIMEOUT_MS` (60000) | Per-request deadline for the live check |
 | `scripts/screenshots.ts` | `CHROME_PATH` | Chrome/Chromium binary (default: the macOS Chrome path) |
 | `scripts/check-commit-messages.mjs` | `PR_TITLE` (unset) | PR title linted alongside the commits (set by CI from `github.event.pull_request.title`) |
+| `web/vite.config.ts` | `OKR_API_TARGET` (`http://127.0.0.1:20125`) | Dev/preview proxy target for `/admin`, `/v1` and `/health` (`pnpm dev:web`); never read by `src/**`, so it is not a server env var and is absent from `.env.example` |
 
 `scripts/screenshots.ts` flags: `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193),
 `--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` (fail instead of skipping when

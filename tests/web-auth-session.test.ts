@@ -18,6 +18,7 @@ function readSource(relativePath: string): string {
 
 const authSource = readSource('../web/src/lib/auth.tsx');
 const appSource = readSource('../web/src/App.tsx');
+const apiSource = readSource('../web/src/lib/api.ts');
 
 interface Session {
   authenticated: boolean;
@@ -109,5 +110,40 @@ describe('P08 session probe wiring', () => {
     expect(appSource).toContain('const { refresh } = useAuth();');
     expect(appSource).toContain('onClick={() => void retry()}');
     expect(appSource).toContain('loading={retrying}');
+  });
+});
+
+describe('P09 one-time secret export paths', () => {
+  const fn = (source: string, start: string, end: string): string => {
+    const from = source.indexOf(start);
+    const to = source.indexOf(end, from);
+    return from < 0 ? '' : source.slice(from, to < 0 ? undefined : to);
+  };
+
+  it('P09: both download surfaces keep the 401 redirect behind the suspension guard', () => {
+    // The signing-secret rotation flow suspends redirects until the operator copied the
+    // one-time secret; an export fetch must not sign the dashboard out behind its back.
+    expect(apiSource).toMatch(/if \(response\.status === 401\) redirectUnauthorized\(\);/);
+    // The one-shot suspension state must stay inside the guard: neither export path may
+    // call the redirect helper itself.
+    expect(apiSource).toContain('function redirectUnauthorized(): void {');
+    expect(apiSource).toContain('if (redirectsSuspended) return;');
+  });
+
+  it('P09: an abort stays an abort on both export paths', () => {
+    expect(apiSource).toContain('function rethrowAbort(');
+    expect(apiSource).toContain('rethrowAbort(cause);');
+    expect(apiSource).toContain("cause instanceof DOMException && cause.name === 'AbortError'");
+  });
+
+  it('P09: the shared fetch helper owns credentials and is reused by both exports', () => {
+    expect(apiSource).toContain("credentials: 'include', ...init");
+    const exportFile = fn(apiSource, 'async exportFile(', 'async exportSnapshot(');
+    expect(exportFile).toContain('const response = await fetchExport(');
+    // The raw fetch must not reappear on the export path: it bypassed the guard.
+    expect(exportFile).not.toContain('await fetch(');
+    const exportSnapshot = fn(apiSource, 'async exportSnapshot(', '/** Replaces providers');
+    expect(exportSnapshot).toContain("const response = await fetchExport('/settings/export'");
+    expect(exportSnapshot).not.toContain('await fetch(');
   });
 });

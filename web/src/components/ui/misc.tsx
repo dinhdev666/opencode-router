@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, TriangleAlert } from 'lucide-react';
 import { useCopy } from '../../lib/hooks';
 import { formatNumber } from '../../lib/format';
-import { pageSizeOptions } from '../../lib/pagination';
+import { pageSizeOptions, paginationPageCount } from '../../lib/pagination';
 import { IconButton } from './Button';
 import { useToast } from './Toast';
 
@@ -92,6 +92,7 @@ export function Pagination({
   page,
   pageSize,
   total,
+  pageCount: pageCountOverride,
   onPageChange,
   onPageSizeChange,
   pageSizes = [10, 25, 50, 100],
@@ -100,12 +101,18 @@ export function Pagination({
   page: number;
   pageSize: number;
   total: number;
+  /**
+   * Reachable page count. Callers whose server caps the offset window (Logs) pass their own
+   * clamp, otherwise the widget would advertise pages the API can never serve. `total` keeps
+   * describing the unfiltered row count for the range label.
+   */
+  pageCount?: number;
   onPageChange: (page: number) => void;
   onPageSizeChange?: (size: number) => void;
   pageSizes?: number[];
   className?: string;
 }): ReactNode {
-  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const pageCount = paginationPageCount(total, pageSize, pageCountOverride);
   const from = total === 0 ? 0 : (page - 1) * pageSize + 1;
   const to = Math.min(total, page * pageSize);
   // WEB-5: a size that is not a preset (e.g. `?size=20` from the Logs URL) must still

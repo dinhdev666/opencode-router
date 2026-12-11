@@ -4,21 +4,14 @@ import fastifyStatic from '@fastify/static';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { AppContext } from './core/context.js';
-import type { Surface } from './types.js';
 import { ApiError, unknownEndpointMessage } from './util/errors.js';
 import { safeEqual } from './util/crypto.js';
 import { METRICS_CONTENT_TYPE, renderPrometheusMetrics } from './admin/metrics.js';
 import { registerGatewayRoutes } from './gateway/index.js';
+import { surfaceForUrl } from './gateway/errors.js';
 import { rememberInlineScriptHashes, securityHeaders } from './gateway/security-headers.js';
 import { registerAdminRoutes } from './admin/index.js';
 import { resolveSession } from './admin/session.js';
-
-function surfaceForUrl(url: string): Surface {
-  if (url.startsWith('/v1/messages')) return 'messages';
-  if (url.startsWith('/v1/responses')) return 'responses';
-  if (url.startsWith('/v1/embeddings')) return 'embeddings';
-  return 'chat';
-}
 
 export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   const app = Fastify({

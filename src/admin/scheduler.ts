@@ -183,7 +183,10 @@ export function startScheduler(ctx: AppContext): () => void {
             log: (detail) => log('warn', 'cooldown recovery probe failed', { providerId: provider.id, detail }),
           });
           if (probe.ok) {
-            ctx.repo.updateProvider(provider.id, { cooldownUntil: null, status: 'ok' });
+            // B13: conditional clear — the probe awaited a network round-trip, so a real
+            // client failure may have written a fresh cooldown in the meantime. Only a row
+            // this call actually cleared may emit an `ok` transition.
+            if (!ctx.repo.clearLapsedProviderCooldown(provider.id)) continue;
             ctx.events.emitProvider({
               providerId: provider.id,
               state: 'ok',

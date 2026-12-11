@@ -4,11 +4,24 @@ import type { Surface } from '../types.js';
 import { ApiError } from '../util/errors.js';
 import { recordRequestLog } from './logging.js';
 
-/** Maps a `/v1/*` URL onto the compatible surface used for error shapes. */
+/**
+ * B14: maps a `/v1/*` URL onto the compatible surface used for error shapes.
+ *
+ * The query string is dropped and the path is matched as a whole segment (`/v1/messages` or
+ * `/v1/messages/...`), so a mistyped sibling such as `/v1/messagesFoo` is no longer rendered
+ * in the Anthropic envelope. `/v1/models` itself is listed explicitly because it does not
+ * start with `/v1/m`; the rest fall through to the default chat surface.
+ */
 export function surfaceForUrl(url: string): Surface {
-  if (url.startsWith('/v1/messages')) return 'messages';
-  if (url.startsWith('/v1/responses')) return 'responses';
-  if (url.startsWith('/v1/embeddings')) return 'embeddings';
+  const query = url.indexOf('?');
+  const hash = url.indexOf('#');
+  const cut = [query, hash].filter((index) => index >= 0);
+  const path = cut.length > 0 ? url.slice(0, Math.min(...cut)) : url;
+  if (path === '/v1/models' || path.startsWith('/v1/models/')) return 'chat';
+  if (path === '/v1/chat' || path.startsWith('/v1/chat/')) return 'chat';
+  if (path === '/v1/responses' || path.startsWith('/v1/responses/')) return 'responses';
+  if (path === '/v1/messages' || path.startsWith('/v1/messages/')) return 'messages';
+  if (path === '/v1/embeddings' || path.startsWith('/v1/embeddings/')) return 'embeddings';
   return 'chat';
 }
 
