@@ -22,7 +22,7 @@ const DISALLOWED = 'https://evil.example';
 
 /** Loopback provider: JSON for a buffered request, one SSE frame for a streaming one. */
 const startUpstream = (): Promise<MockUpstream> =>
-  startMockUpstream((req, res, body) => {
+  startMockUpstream((_req, res, body) => {
     const parsed = JSON.parse(body.toString('utf8') || '{}') as { stream?: boolean };
     if (parsed.stream === true) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });

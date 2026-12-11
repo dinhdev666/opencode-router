@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDb } from '../helpers.js';
 import { buildGatewayApp, chatBody, gatewayFetch as fetchGateway, seedProvider } from '../support/gateway-app.js';
-import { closeAllUpstreams, jsonResponse, startUpstream, waitFor, type MockUpstream } from '../support/upstream.js';
+import { closeAllUpstreams, startUpstream, waitFor, type MockUpstream } from '../support/upstream.js';
 
 let db: TestDb;
 let app: FastifyInstance;

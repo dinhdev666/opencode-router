@@ -1,12 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import {
-  authReducer,
-  initialAuthState,
-  isGatewayUnavailable,
-  type AuthState,
-} from '../../web/src/lib/auth-state.js';
+import { authReducer, initialAuthState, isGatewayUnavailable } from '../../web/src/lib/auth-state.js';
 
 /**
  * Windows checkouts can materialize CRLF even though the blobs are LF; the source patterns
