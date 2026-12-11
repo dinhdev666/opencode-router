@@ -156,6 +156,9 @@ describe('P07 Logs snap-back regression guard', () => {
       'const changePage = (value: number): void => setPage(Math.min(Math.max(1, value), pageCount));',
     );
     expect(logsSource).toContain('onPageChange={changePage}');
+    // The widget must adopt the same clamp instead of recomputing `ceil(total / pageSize)`,
+    // which advertised pages past the server's offset ceiling.
+    expect(logsSource).toContain('pageCount={pageCount}');
   });
 
   it('P07: the URL writer never stores an out-of-range page or size', () => {

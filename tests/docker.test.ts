@@ -142,6 +142,29 @@ describe('docker-compose.yml', () => {
     expect(compose).toMatch(/^volumes:\n  router-data:$/m);
   });
 
+  it('P1: documents the loopback publish form in the README and the SPEC', () => {
+    // The README's "Exposure" bullet says to publish on 127.0.0.1, and compose does exactly
+    // that, but both `docker run` examples and the SPEC sentence used to show the bare
+    // publish form (which binds every interface). Keep them source-consistent. The bare form
+    // is assembled at runtime so this assertion's own source cannot satisfy or trip it.
+    const bare = `20125${':'}20125`;
+    const loopback = `127.0.0.1${':'}${bare}`;
+    // A bare publish form is the mapping with no host prefix; the loopback form contains
+    // the same digits, so the check has to anchor on the start of the token.
+    const barePublish = new RegExp(`(^|[\\s"'])${bare}(?=[\\s"'\\\\]|$)`);
+    for (const [label, text] of [
+      ['README.md', readRepoFile('README.md')],
+      ['docs/SPEC.md', readRepoFile('docs/SPEC.md')],
+    ] as const) {
+      expect(text, `${label} must not publish the bare ${bare} form`).not.toMatch(barePublish);
+      expect(text, `${label} must document the loopback form`).toContain(loopback);
+    }
+    // Both README `docker run` examples carry the loopback mapping.
+    const runMappings = [...readRepoFile('README.md').matchAll(/-p (\S+)/g)].map((match) => match[1]);
+    expect(runMappings.length).toBeGreaterThanOrEqual(2);
+    for (const mapping of runMappings) expect(mapping).toBe(loopback);
+  });
+
   it('restarts unless stopped and declares a healthcheck', () => {
     expect(compose).toMatch(/^    restart: unless-stopped$/m);
     expect(compose).toMatch(/^    healthcheck:$/m);
@@ -175,6 +198,8 @@ describe('CI workflow', () => {
     expect(job).toMatch(/^    runs-on: ubuntu-latest$/m);
     expect(job).toMatch(/^    timeout-minutes: \d+$/m);
     expect(job).toContain('docker build');
+    // P6: a compose file a real parser rejects must not pass on text assertions alone.
+    expect(job).toContain('docker compose config -q');
     // A fresh named volume at /data and a published port for the health probe.
     expect(job).toContain('docker volume create');
     expect(job).toContain('-v "${VOLUME}:/data"');
@@ -196,6 +221,15 @@ describe('CI workflow', () => {
     expect(job).toMatch(/if: always\(\)/);
     expect(job).toContain('docker rm -f');
     expect(job).toContain('docker volume rm');
+  });
+
+  it('P6: boots the compiled entry point on the Windows leg after building it', () => {
+    // `pnpm build` succeeding is not proof `dist/src/index.js` starts on Windows, which is
+    // the platform whose spawn/path behaviour Linux-only CI cannot see.
+    const job = workflow.slice(workflow.indexOf('name: Windows checks'));
+    expect(job).toContain('pnpm build');
+    expect(job).toContain('pnpm smoke');
+    expect(job.indexOf('pnpm smoke')).toBeGreaterThan(job.indexOf('pnpm build'));
   });
 });
 
@@ -219,6 +253,50 @@ describe('vitest flake mitigation', () => {
     expect(readRepoFile('pnpm-workspace.yaml')).toContain(
       'vitest@3.2.7: patches/vitest@3.2.7.patch',
     );
+  });
+
+  it('P6: the lockfile really carries the patch record for the pinned vitest version', () => {
+    // The text-only guard above stays green when Dependabot bumps vitest: `patchedDependencies`
+    // can detach from the installed version (pnpm then silently stops applying the patch) while
+    // both files still mention 3.2.7 somewhere. Bind the workspace pin to the lockfile record.
+    const workspace = readRepoFile('pnpm-workspace.yaml');
+    const pinned = /^\s*(?:'([^']+)'|"([^"]+)"|([^\s:]+))\s*:\s*patches\/[^\s]+\.patch\s*$/m.exec(workspace);
+    expect(pinned, 'pnpm-workspace.yaml declares no patchedDependencies entry').not.toBeNull();
+    const key = (pinned![1] ?? pinned![2] ?? pinned![3]) as string;
+    const version = /^(.*)@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$/.exec(key)?.[2];
+    expect(version, `patched dependency "${key}" does not pin an exact version`).toBeDefined();
+
+    const lockfile = readRepoFile('pnpm-lock.yaml');
+    const record = /^patchedDependencies:\n((?:[ \t]+.*\n|\n)*)/m.exec(lockfile)?.[1] ?? '';
+    expect(record, 'pnpm-lock.yaml has no patchedDependencies record').toContain(key);
+    expect(record).toMatch(/hash:\s*[0-9a-f]{64}/);
+    expect(record).toContain('path: patches/');
+
+    // The installed version carries the patch hash, and it is the version the workspace pins.
+    const withPatch = [...lockfile.matchAll(/^\s{2}([^\s:]+@[^\s:(]+)\(patch_hash=([0-9a-f]+)\)/gm)];
+    expect(withPatch.length, 'no package in pnpm-lock.yaml carries a (patch_hash=…) suffix').toBeGreaterThan(0);
+    const vitest = withPatch.filter((match) => match[1]!.startsWith('vitest@'));
+    expect(vitest.map((match) => match[1])).toContain(`vitest@${version}`);
+    expect(vitest.some((match) => match[2] === (/(?:^|\s)hash:\s*([0-9a-f]{64})/m.exec(record)?.[1]))).toBe(true);
+  });
+});
+
+describe('P7: runtime dependencies exclude dashboard-only packages', () => {
+  it('keeps the Vite-bundled dashboard packages out of `dependencies`', () => {
+    const pkg = JSON.parse(readRepoFile('package.json')) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    // `@fontsource-variable/inter` and `react-router-dom` are imported only from
+    // `web/src/**` and inlined into `web/dist/` by Vite, so a production install (the
+    // Docker `prod-deps` stage) would ship them into the network-facing image for nothing.
+    for (const name of ['@fontsource-variable/inter', 'react-router-dom']) {
+      expect(Object.keys(pkg.dependencies ?? {}), `${name} must not be a runtime dependency`).not.toContain(name);
+      expect(Object.keys(pkg.devDependencies ?? {}), `${name} must stay installed for the build`).toContain(name);
+    }
+    // `pino-pretty` is resolved as a pino transport target by `src/server.ts`, so it must
+    // remain a real runtime dependency of the built server.
+    expect(Object.keys(pkg.dependencies ?? {})).toContain('pino-pretty');
   });
 });
 

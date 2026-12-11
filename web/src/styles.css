@@ -603,9 +603,12 @@
   opacity: 0;
   transition: opacity 140ms ease;
 }
+/* Revealed on hover and on focus: a keyboard user must never tab into an invisible
+   control, and the Logs detail button is the row's only nested control. */
 tr:hover .row-actions,
 tr:focus-within .row-actions,
-.row-actions:focus-within {
+.row-actions:focus-within,
+.row-actions:focus-visible {
   opacity: 1;
 }
 /* Touch devices have no hover state: keep row actions permanently visible. */

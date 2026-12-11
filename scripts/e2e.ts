@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { e2eFetch, optionalPortFromEnv, portFromEnv, setE2ePhase } from './e2e-http.js';
 
@@ -48,6 +49,24 @@ interface CheckResult {
   detail: string;
   ms: number;
 }
+
+/**
+ * Hermetic child environment shared by every server this harness spawns.
+ *
+ * `src/index.ts` unconditionally loads `<cwd>/.env` (the file the README tells a
+ * contributor to create), and a real environment variable wins over that file. Pinning
+ * these values makes the run independent of the developer's `.env`: the documented
+ * default dashboard password is a fixed literal, the login brute-force guard and
+ * `client_ip` logging never start trusting `X-Forwarded-*` from an inherited proxy
+ * setting, and an inherited `ROUTER_SECRET` cannot make `rotate-secret` answer `409
+ * secret_from_env` (which would break the checks that exercise rotation). Individual
+ * spawns still override the entries they need (`withAltServer` flips `TRUST_PROXY`).
+ */
+export const E2E_PINNED_ENV: Readonly<Record<string, string>> = {
+  DASHBOARD_PASSWORD: '123456',
+  TRUST_PROXY: 'false',
+  ROUTER_SECRET: '',
+};
 
 const results: CheckResult[] = [];
 let cookie = '';
@@ -392,6 +411,7 @@ function startServer(dataDir: string, options: { port?: number; env?: Record<str
     cwd: process.cwd(),
     env: {
       ...process.env,
+      ...E2E_PINNED_ENV,
       PORT: String(options.port ?? PORT),
       HOST: '127.0.0.1',
       DATA_DIR: dataDir,
@@ -409,7 +429,7 @@ function startServer(dataDir: string, options: { port?: number; env?: Record<str
 function startMock(port: number, name: string): ChildProcess {
   return spawn(process.execPath, ['--import', 'tsx', 'scripts/mock-upstream.ts'], {
     cwd: process.cwd(),
-    env: { ...process.env, MOCK_PORT: String(port), MOCK_NAME: name, MOCK_KEY: MOCK_KEY },
+    env: { ...process.env, ...E2E_PINNED_ENV, MOCK_PORT: String(port), MOCK_NAME: name, MOCK_KEY: MOCK_KEY },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
@@ -854,6 +874,54 @@ async function withRecorderProvider(
 }
 
 /* ---------------------------------------------------------------------- main */
+
+/**
+ * F7: the suite used to print `${passed}/${total} checks passed` and exit 0 for *any*
+ * total, including 0 — unlike every other checker in this repository, which pins a
+ * literal floor plus the names it must run. A refactor that unregistered every check
+ * (or that skipped a whole section) reported success vacuously; these two constants make
+ * that a failure. `MIN_E2E_CHECKS` is a pinned literal, never `results.length`, so it
+ * cannot drop together with the list it guards. Bump it deliberately when checks are
+ * added — a lower number is a weakened gate.
+ */
+export const MIN_E2E_CHECKS = 137;
+
+/**
+ * Stable name substrings that must appear among the recorded checks: the
+ * exactly-one-log-row family, the round-robin distribution check, the CORS preflight
+ * check and the embeddings surface check. A substring (not an exact name) keeps this list
+ * from breaking on every incidental rename while still failing when a whole area stops
+ * running.
+ */
+export const REQUIRED_E2E_CHECK_NAMES: readonly string[] = [
+  'exactly one log row',
+  'round-robin distributes',
+  'CORS preflight',
+  'embeddings surface',
+];
+
+/**
+ * F7: why a completed run did not prove the acceptance suite is intact. Pure so the unit
+ * suite can assert the floor, the required names and the pass/fail summary without
+ * booting the harness. Returns `[]` for a healthy run and an actionable list otherwise.
+ */
+export function e2eCompletenessFailures(
+  names: readonly string[],
+  options: { total: number; failed: number },
+): string[] {
+  const failures: string[] = [];
+  if (options.total < MIN_E2E_CHECKS) {
+    failures.push(
+      options.total === 0
+        ? `no e2e checks ran; the suite passed vacuously (expected at least ${MIN_E2E_CHECKS})`
+        : `only ${options.total} e2e check(s) ran; at least ${MIN_E2E_CHECKS} are required or the suite passes vacuously`,
+    );
+  }
+  const missing = REQUIRED_E2E_CHECK_NAMES.filter((required) => !names.some((name) => name.includes(required)));
+  if (missing.length > 0) failures.push(`required e2e check(s) did not run: ${missing.join(', ')}`);
+  if (options.failed > 0) failures.push(`${options.failed} e2e check(s) failed`);
+  return failures;
+}
 
 /**
  * B3: one idempotent teardown shared by the normal `finally` and the SIGINT/SIGTERM
@@ -4186,9 +4254,19 @@ async function main(): Promise<void> {
 
   const failures = results.filter((result) => !result.ok);
   console.log(`\n${results.length - failures.length}/${results.length} checks passed`);
+  // F7: a floor breach, a missing required check or a real failure all end the run
+  // non-zero, with a message that names what is missing.
+  const completeness = e2eCompletenessFailures(
+    results.map((result) => result.name),
+    { total: results.length, failed: failures.length },
+  );
   if (failures.length > 0) {
     console.log('\nFailures:');
     for (const failure of failures) console.log(`  - ${failure.name}: ${failure.detail}`);
+  }
+  if (completeness.length > 0) {
+    console.log('\nIncomplete e2e run:');
+    for (const problem of completeness) console.log(`  - ${problem}`);
     process.exitCode = 1;
     return;
   }
@@ -4196,7 +4274,14 @@ async function main(): Promise<void> {
   console.log('Run `pnpm test:live` to smoke-test a real provider endpoint.');
 }
 
-main().catch((error) => {
-  console.error('e2e crashed:', error);
-  process.exitCode = 1;
-});
+// Only run the harness when executed directly: `tests/tooling.test.ts` imports the pinned
+// environment and the completeness helper, and an import-time `main()` would boot servers
+// from the unit suite (same guard as `scripts/live-check.ts`).
+const isDirectRun = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch((error) => {
+    console.error('e2e crashed:', error);
+    process.exitCode = 1;
+  });
+}

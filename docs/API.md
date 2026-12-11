@@ -326,8 +326,10 @@ leading BOM reach the client unchanged. Every blank-line frame boundary is recog
 `x_opencode` objects are stripped too. Usage extraction accepts the same line endings, so a bare-CR frame is
 parsed exactly like an LF frame.
 
-`request_timeout_ms` (Dashboard → Settings → Routing) is a total deadline that covers the streamed body, and
-`stream_idle_timeout_ms` (default 120000, min 1000) cuts off an upstream that goes silent between reads. The
+`request_timeout_ms` (Dashboard → Settings → Routing) is a total deadline that covers the streamed body *of
+one attempt*; `max_retries` counts attempts in total, so the worst case for a single client request is
+`max_retries × request_timeout_ms` plus the body reads. `stream_idle_timeout_ms` (default 120000, min 1000)
+cuts off an upstream that goes silent between reads. The
 idle timer is suspended while the gateway waits for a slow client to drain, so a healthy upstream is never
 aborted as a timeout; if that drain wait expires the request is logged with `client_stalled` (status 499).
 An unterminated SSE frame is capped at 1 MiB: the upstream is aborted and the request fails with

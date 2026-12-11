@@ -49,6 +49,13 @@ export function useResource<T>(
   const { enabled = true, pollMs = 0 } = options;
   const loaderRef = useRef(loader);
   loaderRef.current = loader;
+  /**
+   * A19: the interval cadence is read through a ref instead of the load effect's dependency
+   * list, so changing the option (Overview flips it with the realtime mode) restarts the
+   * timer without re-running the loader and refetching the resource.
+   */
+  const pollRef = useRef(pollMs);
+  pollRef.current = pollMs;
 
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<Error | null>(null);
@@ -116,19 +123,24 @@ export function useResource<T>(
       wasHidden.current = false;
       return;
     }
-    if (!pollMs || pollMs <= 0) return;
-    // Background tabs stop polling; the first visible tick refreshes immediately so the
-    // operator never reads a stale snapshot when they return to the tab.
+    // The cadence comes from the ref so a pollMs change restarts the interval without
+    // reloading the resource (the load effect above does not depend on it).
+    const intervalMs = pollRef.current;
+    // A background tab stops polling; the first visible tick refreshes immediately so the
+    // operator never reads a stale snapshot when they return. The flag is set before the
+    // `intervalMs` guard below so enabling polling while hidden still catches up on return.
     if (!visible) {
       wasHidden.current = true;
       return;
     }
+    if (!intervalMs || intervalMs <= 0) return;
     if (wasHidden.current) {
       wasHidden.current = false;
       setNonce((value) => value + 1);
     }
-    const id = window.setInterval(() => setNonce((value) => value + 1), pollMs);
+    const id = window.setInterval(() => setNonce((value) => value + 1), intervalMs);
     return () => window.clearInterval(id);
+    // `pollMs` is read from `pollRef`; including it only restarts the timer, never the loader.
   }, [enabled, pollMs, visible]);
 
   // Stable identity: consumers that memoise on this object must not re-render on

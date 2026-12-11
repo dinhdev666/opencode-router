@@ -11,6 +11,14 @@ export interface AppContext {
   events: EventBus;
   logger: FastifyBaseLogger;
   startedAt: number;
+  /**
+   * O01: short-lived memo for the Prometheus exposition. `renderPrometheusMetrics` runs the
+   * same expensive window aggregate as `/admin/api/stats` (which already caches it for 2 s),
+   * so a scraper hitting `/metrics` repeatedly must not re-sort the window's latencies on
+   * every scrape. Owned by `src/admin/metrics.ts`; optional so a bare test context needs no
+   * setup.
+   */
+  metricsCache?: { at: number; text: string };
 }
 
 let activeRequests = 0;

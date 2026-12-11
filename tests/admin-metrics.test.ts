@@ -113,8 +113,29 @@ describe('Prometheus metrics exposition', () => {
     expect(samples.get('opencode_router_models_enabled')).toBe(0);
     expect(samples.get('opencode_router_keys_total')).toBe(0);
     expect(samples.get('opencode_router_storage_rows{table="request_logs"}')).toBe(0);
+    // F02: a fresh router cannot serve traffic yet.
+    expect(samples.get('opencode_router_gateway_ready')).toBe(0);
+    expect(samples.get('opencode_router_providers_disabled')).toBe(0);
     // An empty window must never serialise NaN/Infinity into the payload.
     expect(renderPrometheusMetrics(ctx)).not.toMatch(/\b(NaN|Infinity)\b/);
+  });
+
+  it('F02: reports gateway readiness once a provider, a model and a key exist', () => {
+    const { ctx, repo } = buildFixture();
+    repo.createProvider({ id: 'p1', name: 'P1', baseUrl: 'https://p.example.com/v1', apiKey: 'k' });
+    repo.upsertModel({ id: 'test/model', name: 'Test Model' });
+    repo.createApiKey('k1');
+    // An explicit clock also bypasses the O01 render cache, so both reads observe the state
+    // written above rather than a memoized exposition from the same millisecond.
+    const samples = parse(renderPrometheusMetrics(ctx, Date.now()));
+    expect(samples.get('opencode_router_gateway_ready')).toBe(1);
+    expect(samples.get('opencode_router_providers_disabled')).toBe(0);
+
+    // Disabling the only provider removes readiness again, without touching the catalog.
+    repo.updateProvider('p1', { enabled: false });
+    const disabled = parse(renderPrometheusMetrics(ctx, Date.now() + 1));
+    expect(disabled.get('opencode_router_gateway_ready')).toBe(0);
+    expect(disabled.get('opencode_router_providers_disabled')).toBe(1);
   });
 
   it('aggregates requests, errors, statuses and tokens by surface inside the window', () => {

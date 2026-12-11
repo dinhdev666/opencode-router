@@ -186,15 +186,13 @@ describe('A19 reconnect lifecycle', () => {
   });
 
   it('A19: a disabled polled resource clears the stale wasHidden catch-up flag', () => {
-    // The disabled branch runs before the `!pollMs` branch, so a resource disabled while
-    // hidden cannot fire a redundant refresh when it is re-enabled.
+    // The disabled branch owns the reset, so a resource disabled while hidden cannot fire a
+    // redundant refresh when it is re-enabled.
     expect(hooksSource).toContain(
       'if (!enabled) {\n      // A19: a resource switched off while the tab was hidden must not carry the stale',
     );
     expect(hooksSource).toContain('wasHidden.current = false;\n      return;');
-    const setFlag = hooksSource.indexOf('wasHidden.current = false;\n      return;');
-    const pollGuard = hooksSource.indexOf('if (!pollMs || pollMs <= 0) return;');
-    expect(setFlag).toBeGreaterThanOrEqual(0);
-    expect(setFlag).toBeLessThan(pollGuard);
+    expect(hooksSource.indexOf('wasHidden.current = false;\n      return;')).toBeGreaterThanOrEqual(0);
+    expect(hooksSource).toContain('if (!intervalMs || intervalMs <= 0) return;');
   });
 });

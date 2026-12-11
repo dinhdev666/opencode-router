@@ -160,6 +160,21 @@ async function stop(child: ChildProcess | null): Promise<void> {
   if (child.exitCode === null) child.kill('SIGKILL');
 }
 
+/**
+ * Hermetic child environment.
+ *
+ * `src/index.ts` loads `<cwd>/.env` unconditionally and a real environment variable wins
+ * over that file, so an inherited `.env` (the file the README tells contributors to
+ * create) could change the login password, make `request.ip` attacker-controlled through
+ * `TRUST_PROXY`, or make `rotate-secret` answer `409 secret_from_env`. Pinning the
+ * documented values keeps the live check reproducible on any checkout.
+ */
+export const LIVE_PINNED_ENV: Readonly<Record<string, string>> = {
+  DASHBOARD_PASSWORD: '123456',
+  TRUST_PROXY: 'false',
+  ROUTER_SECRET: '',
+};
+
 async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), 'okr-live-'));
   let server: ChildProcess | null = null;
@@ -167,7 +182,14 @@ async function main(): Promise<void> {
     console.log(`\nOpenCode Router live check — ${UPSTREAM} via ${BASE}\n`);
     server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
       cwd: process.cwd(),
-      env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR: dataDir, LOG_LEVEL: 'warn' },
+      env: {
+        ...process.env,
+        ...LIVE_PINNED_ENV,
+        PORT: String(PORT),
+        HOST: '127.0.0.1',
+        DATA_DIR: dataDir,
+        LOG_LEVEL: 'warn',
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     server.stdout?.on('data', () => undefined);

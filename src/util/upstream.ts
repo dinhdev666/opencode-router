@@ -234,7 +234,12 @@ async function readBodyBytes(
 ): Promise<{ body: Buffer; exceeded: boolean }> {
   const cap = normaliseCap(maxBytes);
   if (cap === 0) return { body: Buffer.from(await response.arrayBuffer()), exceeded: false };
-  const declared = Number(response.headers.get('content-length'));
+  // O07: `Number('1e9')` is a finite 1e9 but is not what an HTTP `content-length` may be, and
+  // `Number('4096, 4096')` is NaN — either silently skips this declared-size fast path. Only
+  // the strict digit form counts, so a hostile encoding falls through to the streaming cap
+  // below (which is correctness-preserving, just not optimised).
+  const declaredRaw = response.headers.get('content-length');
+  const declared = declaredRaw !== null && /^\d+$/.test(declaredRaw.trim()) ? Number(declaredRaw.trim()) : Number.NaN;
   if (Number.isFinite(declared) && declared > cap) {
     await cancelBody(response);
     return { body: Buffer.alloc(0), exceeded: true };

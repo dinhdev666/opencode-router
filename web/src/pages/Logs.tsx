@@ -849,87 +849,13 @@ export function LogsPage(): ReactNode {
                 </thead>
                 <tbody>
                   {sortedLogs.map((log) => (
-                    <tr
+                    <LogRow
                       key={log.id}
-                      // WEB-3: pointer-only row activation. A button role on a <tr> that
-                      // contains a real button is invalid ARIA and created two Tab stops;
-                      // the details button is now the single keyboard/AT entry point.
-                      onClick={() => setDetailId(log.id)}
-                      className="cursor-pointer"
-                    >
-                      <td className="whitespace-nowrap t-muted num" title={formatDateTime(log.ts)}>
-                        {timeMode === 'absolute' ? formatDateTime(log.ts) : <RelativeTime ts={log.ts} />}
-                      </td>
-                      <td>
-                        <HttpStatusPill status={log.status} ok={log.ok} />
-                      </td>
-                      <td>
-                        <div className="flex min-w-0 flex-col">
-                          {log.model ? (
-                            <Link
-                              to={filterHref({ model: log.model })}
-                              className="mono truncate t-fg"
-                              title={`Filter logs by ${log.model}`}
-                              onClick={(event) => event.stopPropagation()}
-                            >
-                              {log.model}
-                            </Link>
-                          ) : (
-                            <span className="mono truncate t-fg">—</span>
-                          )}
-                          {log.errorCode ? <span className="text-[10.5px]" style={{ color: 'var(--err)' }}>{log.errorCode}</span> : null}
-                        </div>
-                      </td>
-                      <td>
-                        <SurfaceBadge surface={log.surface} />
-                      </td>
-                      <td className="t-muted">
-                        {log.providerId ? (
-                          <Link
-                            to={filterHref({ providerId: log.providerId })}
-                            className="truncate hover:t-fg"
-                            title={`Filter logs by ${log.providerName ?? log.providerId}`}
-                            onClick={(event) => event.stopPropagation()}
-                          >
-                            {log.providerName ?? log.providerId}
-                          </Link>
-                        ) : (
-                          <span className="truncate">{log.providerName ?? '—'}</span>
-                        )}
-                        {log.stream ? <Pill tone="neutral" className="ml-1.5">stream</Pill> : null}
-                      </td>
-                      <td className="t-muted">
-                        {log.keyId ? (
-                          <Link
-                            to={filterHref({ keyId: log.keyId })}
-                            className="truncate hover:t-fg"
-                            title={`Filter logs by ${log.keyName ?? log.keyId}`}
-                            onClick={(event) => event.stopPropagation()}
-                          >
-                            {log.keyName ?? log.keyId}
-                          </Link>
-                        ) : (
-                          <span className="truncate">{log.keyName ?? '—'}</span>
-                        )}
-                      </td>
-                      <td className="text-right num t-fg">{formatDuration(log.latencyMs)}</td>
-                      <td className="text-right num t-muted">{formatTokens(log.totalTokens)}</td>
-                      <td className="text-right num t-muted">{formatNumber(log.attempts)}</td>
-                      <td className="text-right">
-                        <button
-                          type="button"
-                          className="row-actions btn btn-ghost btn-sm"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            setDetailId(log.id);
-                          }}
-                          aria-label={`Open details for request ${log.id}`}
-                        >
-                          details
-                          <ChevronRight className="h-3.5 w-3.5" aria-hidden />
-                        </button>
-                      </td>
-                    </tr>
+                      log={log}
+                      timeMode={timeMode}
+                      filterHref={filterHref}
+                      onOpen={() => setDetailId(log.id)}
+                    />
                   ))}
                 </tbody>
               </table>
@@ -939,6 +865,9 @@ export function LogsPage(): ReactNode {
                 page={safePage}
                 pageSize={pageSize}
                 total={total}
+                // P07: hand over the clamped count so the widget cannot advertise pages past
+                // the server's offset ceiling (`total` may be larger than what is reachable).
+                pageCount={pageCount}
                 onPageChange={changePage}
                 onPageSizeChange={setPageSize}
               />
@@ -989,6 +918,119 @@ export function LogsPage(): ReactNode {
         onClear={() => void clearLogs()}
       />
     </div>
+  );
+}
+
+interface LogRowProps {
+  log: RequestLog;
+  timeMode: LogTimeMode;
+  filterHref: (patch: Partial<LogFilters>) => string;
+  onOpen: () => void;
+}
+
+/**
+ * WEB-6: one row owns the details drill-down. Pointer clicks and Enter/Space on the focused
+ * row both open it; the row keeps its table semantics (`role="row"`), and the nested links
+ * and `details` button handle their own activation.
+ */
+function LogRow({ log, timeMode, filterHref, onOpen }: LogRowProps): ReactNode {
+  const openLabel = `Open details for request ${log.id}`;
+  return (
+    <tr
+      role="row"
+      tabIndex={0}
+      aria-label={openLabel}
+      onClick={onOpen}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        // Nested links/buttons keep their own activation; Space must not scroll the table.
+        if (event.target !== event.currentTarget) return;
+        event.preventDefault();
+        onOpen();
+      }}
+      className="cursor-pointer"
+    >
+      <td className="whitespace-nowrap t-muted num" title={formatDateTime(log.ts)}>
+        {timeMode === 'absolute' ? formatDateTime(log.ts) : <RelativeTime ts={log.ts} />}
+      </td>
+      <td>
+        <HttpStatusPill status={log.status} ok={log.ok} />
+      </td>
+      <td>
+        <div className="flex min-w-0 flex-col">
+          {log.model ? (
+            <Link
+              to={filterHref({ model: log.model })}
+              className="mono truncate t-fg"
+              title={`Filter logs by ${log.model}`}
+              onClick={(event) => event.stopPropagation()}
+            >
+              {log.model}
+            </Link>
+          ) : (
+            <span className="mono truncate t-fg">—</span>
+          )}
+          {log.errorCode ? (
+            <span className="text-[10.5px]" style={{ color: 'var(--err)' }}>
+              {log.errorCode}
+            </span>
+          ) : null}
+        </div>
+      </td>
+      <td>
+        <SurfaceBadge surface={log.surface} />
+      </td>
+      <td className="t-muted">
+        {log.providerId ? (
+          <Link
+            to={filterHref({ providerId: log.providerId })}
+            className="truncate hover:t-fg"
+            title={`Filter logs by ${log.providerName ?? log.providerId}`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            {log.providerName ?? log.providerId}
+          </Link>
+        ) : (
+          <span className="truncate">{log.providerName ?? '—'}</span>
+        )}
+        {log.stream ? (
+          <Pill tone="neutral" className="ml-1.5">
+            stream
+          </Pill>
+        ) : null}
+      </td>
+      <td className="t-muted">
+        {log.keyId ? (
+          <Link
+            to={filterHref({ keyId: log.keyId })}
+            className="truncate hover:t-fg"
+            title={`Filter logs by ${log.keyName ?? log.keyId}`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            {log.keyName ?? log.keyId}
+          </Link>
+        ) : (
+          <span className="truncate">{log.keyName ?? '—'}</span>
+        )}
+      </td>
+      <td className="text-right num t-fg">{formatDuration(log.latencyMs)}</td>
+      <td className="text-right num t-muted">{formatTokens(log.totalTokens)}</td>
+      <td className="text-right num t-muted">{formatNumber(log.attempts)}</td>
+      <td className="text-right">
+        <button
+          type="button"
+          className="row-actions btn btn-ghost btn-sm"
+          onClick={(event) => {
+            event.stopPropagation();
+            onOpen();
+          }}
+          aria-label={openLabel}
+        >
+          details
+          <ChevronRight className="h-3.5 w-3.5" aria-hidden />
+        </button>
+      </td>
+    </tr>
   );
 }
 
