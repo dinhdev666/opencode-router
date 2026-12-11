@@ -66,8 +66,13 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
-      image: ${{ steps.resolve.outputs.image }}
-      tags: ${{ steps.resolve.outputs.tags }}
+      # GitHub silently drops a job output whose value contains a secret ("Skip output … since
+      # it may contain secret") and the namespace *is* the `DOCKERHUB_USERNAME` secret, so the
+      # full `<namespace>/<repo>` reference cannot cross a job boundary: exporting it as `tags`
+      # left the build step with an empty input ("tag is needed when pushing to registry").
+      # Only the non-secret repository name travels; every consumer rebuilds the reference from
+      # the same secret/variable it is allowed to read (see the three jobs below).
+      image_repo: ${{ steps.resolve.outputs.image_repo }}
       platforms: ${{ steps.resolve.outputs.platforms }}
       update_latest: ${{ steps.resolve.outputs.update_latest }}
     steps:
@@ -136,6 +141,8 @@ jobs:
             echo "::error::set the DOCKERHUB_USERNAME secret (or the DOCKERHUB_NAMESPACE variable)"
             exit 1
           fi
+          # The namespace is a secret, so it never leaves this job as a job output; the three
+          # consumer jobs rebuild `<namespace>/<repo>` from the same secret/variable.
           IMAGE="${NAMESPACE}/${IMAGE_NAME:-opencode-router}"
 
           # Invariant, not operator input: the list is fixed in the workflow `env`, so a
@@ -178,7 +185,11 @@ jobs:
             echo "tag=${TAG}"
             echo "sha=$(git rev-parse "${TAG}^{commit}")"
             echo "version=${VERSION}"
+            # Kept as *step* outputs (the summary below reads them); the namespace-derived
+            # `image`/`tags` values are deliberately not promoted to job outputs, because a job
+            # output carrying the DOCKERHUB_USERNAME secret is dropped by GitHub.
             echo "image=${IMAGE}"
+            echo "image_repo=${IMAGE_NAME:-opencode-router}"
             echo "platforms=${TARGET_PLATFORMS}"
             echo "update_latest=${UPDATE_LATEST}"
             echo 'tags<<EOF'
@@ -253,8 +264,9 @@ jobs:
           context: .
           file: ./Dockerfile
           # Only the version tag: `latest` is moved by the `latest` job after this image has
-          # been booted, so an unverified build is never the default pull tag.
-          tags: ${{ needs.version.outputs.tags }}
+          # been booted, so an unverified build is never the default pull tag. The namespace is
+          # rebuilt here because a job output carrying a secret never arrives.
+          tags: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}/${{ needs.version.outputs.image_repo }}:${{ needs.version.outputs.version }}
           platforms: ${{ needs.version.outputs.platforms }}
           push: true
           # Attestation/SBOM manifests confuse older Docker and Portainer clients while
@@ -289,8 +301,10 @@ jobs:
     timeout-minutes: 15
     env:
       # The exact version tag that was just pushed, pulled back from the registry so the
-      # published artifact (not the local build context) is what gets booted.
-      IMAGE: ${{ needs.version.outputs.image }}:${{ needs.version.outputs.version }}
+      # published artifact (not the local build context) is what gets booted. The namespace is
+      # rebuilt here (with the repo name the resolver exported) because a job output carrying
+      # the DOCKERHUB_USERNAME secret is dropped before it reaches this job.
+      IMAGE: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}/${{ needs.version.outputs.image_repo }}:${{ needs.version.outputs.version }}
       CONTAINER: opencode-router-publish
       VOLUME: opencode-router-publish-data
       PORT: '20125'
@@ -374,7 +388,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      IMAGE: ${{ needs.version.outputs.image }}
+      # Same local rebuild of the namespace (see the smoke job): the manifest list is retagged
+      # through `docker buildx imagetools`, so no local pull is needed.
+      IMAGE: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}/${{ needs.version.outputs.image_repo }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Set up Buildx

@@ -1057,7 +1057,10 @@ and is unaffected.
   pre-release, a re-run of an older release, a tag kept on an unmerged branch or an `allow_unmerged` publish
   never claims `latest`. The push logs in with the `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` secrets (namespace
   overridable through the `DOCKERHUB_NAMESPACE` repository variable) and builds both architectures with
-  buildx/QEMU and no attestation manifests. The build checks out `refs/tags/<tag>` and asserts its `HEAD`
+  buildx/QEMU and no attestation manifests. Because GitHub drops a job output whose value contains a secret
+  and the namespace is one of them, the resolver exports only the repository name and each job rebuilds
+  `<namespace>/<repo>` from the same secret/variable. The build checks out `refs/tags/<tag>` and asserts its
+  `HEAD`
   equals the commit the resolver read from that tag — a dispatch would otherwise build the dispatch branch —
   and the smoke job pulls the published tag back to assert the image's
   `org.opencontainers.image.revision` label equals that same commit, `/health` → `"status":"ok"` and

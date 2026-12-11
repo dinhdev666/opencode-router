@@ -403,7 +403,12 @@ describe('Publish workflow', () => {
     expect(publish).toContain('docker/login-action@v4');
     expect(publish).toContain('docker/build-push-action@v7');
     expect(publish).toMatch(/^          push: true$/m);
-    expect(publish).toContain('needs.version.outputs.tags');
+    // The image reference is rebuilt from the namespace secret plus the repo name the resolver
+    // exports: a job output carrying the namespace is dropped by GitHub as secret-bearing.
+    expect(publish).toContain('needs.version.outputs.image_repo');
+    expect(publish).toContain('needs.version.outputs.version');
+    expect(publish).toContain('vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME');
+    expect(publish).not.toContain('needs.version.outputs.tags');
     expect(publish).toContain('needs.version.outputs.platforms');
     // Attestation/SBOM manifests break older Docker and Portainer clients.
     expect(publish).toMatch(/^          provenance: false$/m);
@@ -447,5 +452,20 @@ describe('Publish workflow', () => {
     expect(publishWorkflow).toContain('TAGS: ${{ steps.resolve.outputs.tags }}');
     expect(publishWorkflow).toContain('PLATFORMS: ${{ steps.resolve.outputs.platforms }}');
     expect(publishWorkflow).not.toContain('echo "${{');
+  });
+
+  it('never exports the secret-derived namespace through a job output', () => {
+    const version = jobBlock('version');
+    const outputs = version.slice(0, version.indexOf('\n    steps:'));
+    // GitHub refuses to pass a job output whose value contains a secret, and the namespace *is*
+    // the DOCKERHUB_USERNAME secret. Exporting `<namespace>/opencode-router` as `tags` emptied
+    // that output, so buildx failed with "tag is needed when pushing to registry" and the image
+    // was never published. Only the non-secret repository name may cross a job boundary.
+    expect(outputs).not.toMatch(/^\s+(image|tags):/m);
+    expect(outputs).toContain('image_repo:');
+    // Each consumer therefore rebuilds `<namespace>/<repo>` from the secret/variable it may read.
+    for (const job of ['publish', 'smoke', 'latest']) {
+      expect(jobBlock(job)).toContain('${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}');
+    }
   });
 });
