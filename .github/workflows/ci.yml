@@ -138,6 +138,12 @@ jobs:
       - name: Build server and dashboard
         run: pnpm build
 
+      # T6: a successful build is not proof the compiled entry point boots on Windows
+      # (path separators, CRLF output, native modules). `pnpm smoke` boots
+      # dist/src/index.js and asserts /health, the /dashboard gate and a clean SIGTERM.
+      - name: Smoke-test the compiled server
+        run: pnpm smoke
+
   build-and-e2e:
     name: Build & e2e
     runs-on: ubuntu-latest
@@ -219,6 +225,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml
+        # A real compose parser runs here (a daemon is available on this runner), so a
+        # file Docker Compose rejects fails the job instead of only being checked by the
+        # text assertions in tests/docker.test.ts.
+        run: docker compose config -q
 
       - name: Build image
         # `docker build` from the repository root is what the README documents.

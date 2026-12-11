@@ -53,6 +53,32 @@ describe('IpFailureThrottle (G4)', () => {
     expect(AUTH_FAILURE_REFILL_MS).toBe(1_000);
   });
 
+  it('B16: the hard cap never evicts a bucket that is still throttling', () => {
+    // The cap used to drop the oldest *inserted* entry, so a flood from many distinct
+    // addresses pushed a victim's still-throttled bucket out and handed it a fresh full
+    // budget — exactly the amplification this throttle exists to bound.
+    let now = 0;
+    const throttle = new IpFailureThrottle(AUTH_FAILURE_BUCKET_CAPACITY, AUTH_FAILURE_REFILL_MS, () => now);
+    for (let index = 0; index < AUTH_FAILURE_BUCKET_CAPACITY; index += 1) {
+      expect(throttle.consume('victim').allowed).toBe(true);
+    }
+    expect(throttle.consume('victim').allowed).toBe(false);
+
+    // Many distinct addresses. Nothing can refill at the same instant, so no bucket is
+    // evictable yet and the map may only be pruned once the clock moves.
+    for (let index = 0; index < MAX_TRACKED_IPS + 200; index += 1) throttle.consume(`flood-${index}`);
+    // The point of the fix: the victim keeps its budget instead of being reset by the flood.
+    // Its bucket is the most throttled (0 tokens), so the forced evictions pick a flood
+    // bucket — every one of which has spent a single token — instead.
+    expect(throttle.consume('victim').allowed).toBe(false);
+    expect(throttle.size()).toBeLessThanOrEqual(MAX_TRACKED_IPS);
+
+    // The victim's budget has genuinely refilled by now, so it is indistinguishable from a
+    // fresh bucket and starts over.
+    now += AUTH_FAILURE_REFILL_MS * AUTH_FAILURE_BUCKET_CAPACITY;
+    expect(throttle.consume('victim').allowed).toBe(true);
+  });
+
   it('A4: bounds the tracked map when many distinct IPs fail once', () => {
     let now = 0;
     const throttle = new IpFailureThrottle(AUTH_FAILURE_BUCKET_CAPACITY, AUTH_FAILURE_REFILL_MS, () => now);
@@ -60,7 +86,8 @@ describe('IpFailureThrottle (G4)', () => {
       throttle.consume(`ip-${index}`);
     }
     // The old predicate (`tokens >= capacity`) could never match a bucket that had spent
-    // one token, so the map grew past the documented bound and never shrank.
+    // one token, so the map grew past the documented bound and never shrank; the hard cap
+    // now holds even while nothing can refill.
     expect(throttle.size()).toBeLessThanOrEqual(MAX_TRACKED_IPS);
 
     // A returning IP is still throttled/refilled exactly as before: a full budget after
@@ -180,3 +207,4 @@ describe('unauthenticated flood throttle (G4)', () => {
     expect(((await valid.json()) as { error?: { code?: string } }).error?.code).toBe('no_provider_configured');
   });
 });
+

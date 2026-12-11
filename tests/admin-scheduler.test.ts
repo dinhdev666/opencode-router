@@ -42,11 +42,14 @@ interface FakeRepo {
   settings: Record<string, string>;
   purged: number;
   updates: Array<{ id: string; patch: Record<string, unknown> }>;
+  /** B13: ids whose lapsed cooldown the recovery probe actually cleared. */
+  cleared: string[];
   getBool(key: string): boolean;
   getInt(key: string, fallback: number): number;
   listProviders(): ProviderRow[];
   purgeExpiredSessions(): void;
   updateProvider(id: string, patch: Record<string, unknown>): void;
+  clearLapsedProviderCooldown(id: string): boolean;
 }
 
 interface FakeHarness {
@@ -70,6 +73,7 @@ function makeHarness(options: { providers?: ProviderRow[]; settings?: Record<str
     settings,
     purged: 0,
     updates: [],
+    cleared: [],
     getBool(key) {
       return settings[key] === 'true';
     },
@@ -87,6 +91,15 @@ function makeHarness(options: { providers?: ProviderRow[]; settings?: Record<str
       repo.updates.push({ id, patch });
       const row = repo.providers.find((candidate) => candidate.id === id);
       if (row) Object.assign(row, patch);
+    },
+    // B13: the scheduler clears the cooldown through this conditional write, so the fake
+    // mirrors only what a real lapsed-cooldown row would accept.
+    clearLapsedProviderCooldown(id) {
+      const row = repo.providers.find((candidate) => candidate.id === id);
+      if (!row || row.cooldownUntil === null || row.cooldownUntil > Date.now()) return false;
+      repo.cleared.push(id);
+      Object.assign(row, { cooldownUntil: null, status: 'ok' });
+      return true;
     },
   };
   const events = {
@@ -247,9 +260,9 @@ describe('startScheduler', () => {
     expect(sync.probeCalls).toHaveLength(5);
 
     expect(harness.emitted).toEqual(['p1', 'p2', 'p3', 'p4', 'p5']);
-    expect(harness.repo.updates.map((update) => update.id)).toEqual(['p1', 'p2', 'p3', 'p4', 'p5']);
-    for (const update of harness.repo.updates) {
-      expect(update.patch).toEqual({ cooldownUntil: null, status: 'ok' });
+    expect(harness.repo.cleared).toEqual(['p1', 'p2', 'p3', 'p4', 'p5']);
+    for (const row of harness.repo.providers) {
+      expect(row).toMatchObject({ cooldownUntil: null, status: 'ok' });
     }
     expect(getSchedulerStatus(harness.ctx).lastRecoveryAt).not.toBeNull();
   });
@@ -266,7 +279,7 @@ describe('startScheduler', () => {
 
     await vi.advanceTimersByTimeAsync(5_000);
     expect(sync.probeCalls).toEqual(['p1', 'p2']);
-    expect(harness.repo.updates.map((update) => update.id)).toEqual(['p2']);
+    expect(harness.repo.cleared).toEqual(['p2']);
   });
 
   it('stop() clears every timer and stops all work', async () => {

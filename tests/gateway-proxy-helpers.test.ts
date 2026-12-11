@@ -8,7 +8,6 @@ import {
   parseRetryAfter,
   parseUpstreamResponseMaxBytes,
   preBodyWriteFailureStatus,
-  retryAfterMs,
   retryAfterSeconds,
   rewriteSseFrame,
   sanitizeHeaderValue,
@@ -94,7 +93,17 @@ describe('rewriteSseFrame', () => {
   });
 });
 
-describe('retryAfterMs', () => {
+/**
+ * `retryAfterMs` was a thin production wrapper around `parseRetryAfter` with no caller, so
+ * it was removed (O03). The cases below still exercise the same decoding through the real
+ * helper it delegated to.
+ */
+const retryAfterMs = (value: string | null, now = Date.now()): number | null => {
+  const parsed = parseRetryAfter(value, now);
+  return parsed === null ? null : parsed.ms;
+};
+
+describe('retryAfterMs (via parseRetryAfter)', () => {
   it('parses delta seconds', () => {
     expect(retryAfterMs('2')).toBe(2000);
     expect(retryAfterMs(' 30 ')).toBe(30_000);

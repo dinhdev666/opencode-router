@@ -439,6 +439,22 @@ describe('readJsonBody size cap (A4)', () => {
     expect((error as ApiError).code).toBe('upstream_response_too_large');
   });
 
+  it('O07: ignores a non-digit content-length instead of misreading it', async () => {
+    // `Number('1e9')` is finite, so the old check treated an exponent (and a comma-joined
+    // list as NaN) as an oversized declared length. Only the strict digit form is a real
+    // content-length; anything else falls through to the streaming cap, which still passes a
+    // small body through unchanged.
+    for (const declared of ['1e9', '4, 4', '+4096', '4096.5']) {
+      const response = new Response('{"a":1}', { headers: { 'content-length': declared } });
+      expect(await readJsonBody(response, 1_024), declared).toEqual({ a: 1 });
+    }
+    // A genuine oversized declared length is still refused without buffering.
+    const oversized = new Response('{"a":1}', { headers: { 'content-length': ' 9999 ' } });
+    const error = await readJsonBody(oversized, 1_024).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe('upstream_response_too_large');
+  });
+
   it('A4: strips a UTF-8 BOM on the capped path too', async () => {
     expect(await readJsonBody(new Response('\uFEFF{"a":1}'), 1_024)).toEqual({ a: 1 });
   });

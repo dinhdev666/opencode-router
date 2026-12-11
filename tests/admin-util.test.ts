@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import type { FastifyRequest } from 'fastify';
 import {
   HttpError,
   asTimestamp,
   assertNoControlChars,
   assertPublicProviderUrl,
   csvEscape,
+  effectiveProviderStatus,
   httpBaseUrl,
   keyAllowedModelsCreateFrom,
   keyAllowedModelsFrom,
@@ -13,8 +15,10 @@ import {
   keyRateLimitFrom,
   keyRateLimitImportFrom,
   maskApiKey,
+  parseLogQuery,
   queryInt,
   queryTimestamp,
+  rejectRepeatedQuery,
 } from '../src/admin/util.js';
 
 describe('csvEscape', () => {
@@ -234,6 +238,57 @@ describe('C3: per-key rate limit validator', () => {
     } catch (error) {
       expect((error as HttpError).code).toBe('invalid_request');
       expect((error as HttpError).message).not.toContain('100001');
+    }
+  });
+});
+
+describe('B01: effective provider status', () => {
+  it('reports cooldown whenever a live deadline exists, whatever the stored label', () => {
+    const now = 1_700_000_000_000;
+    // `recordProviderFailure` stores `error` for network/timeout/408/409/425/3xx failures
+    // even though it also writes a cooldown; every reader must fold the two the same way.
+    expect(effectiveProviderStatus({ status: 'error', cooldownUntil: now + 60_000 }, now)).toBe('cooldown');
+    expect(effectiveProviderStatus({ status: 'error', cooldownUntil: now - 1 }, now)).toBe('error');
+    expect(effectiveProviderStatus({ status: 'error', cooldownUntil: null }, now)).toBe('error');
+    expect(effectiveProviderStatus({ status: 'ok', cooldownUntil: null }, now)).toBe('ok');
+    expect(effectiveProviderStatus({ status: 'unknown', cooldownUntil: null }, now)).toBe('unknown');
+    // Exactly at the deadline the cooldown has lapsed.
+    expect(effectiveProviderStatus({ status: 'error', cooldownUntil: now }, now)).toBe('error');
+  });
+});
+
+describe('O04: repeated query parameters', () => {
+  const request = (query: Record<string, unknown>): FastifyRequest =>
+    ({ query }) as unknown as FastifyRequest;
+
+  it('rejects an array-valued parameter instead of silently ignoring the filter', () => {
+    expect(() => rejectRepeatedQuery(request({ model: 'a' }), ['model'])).not.toThrow();
+    expect(() => rejectRepeatedQuery(request({ model: ['a', 'b'] }), ['model'])).toThrow(HttpError);
+    try {
+      rejectRepeatedQuery(request({ model: ['a', 'b'] }), ['model']);
+    } catch (error) {
+      expect((error as HttpError).statusCode).toBe(400);
+      expect((error as HttpError).code).toBe('invalid_request');
+      expect((error as HttpError).message).toContain('model');
+    }
+  });
+
+  it('parseLogQuery rejects a repeated filter, limit or timestamp', () => {
+    expect(parseLogQuery(request({ model: 'a/model' })).model).toBe('a/model');
+    for (const query of [
+      { model: ['a', 'b'] },
+      { providerId: ['p1', 'p2'] },
+      { keyId: ['k1', 'k2'] },
+      { search: ['x', 'y'] },
+      { surface: ['chat', 'messages'] },
+      { limit: ['10', '20'] },
+      { offset: ['0', '10'] },
+      { ok: ['true', 'false'] },
+      { stream: ['true'] },
+      { since: ['1', '2'] },
+      { until: ['1', '2'] },
+    ]) {
+      expect(() => parseLogQuery(request(query)), JSON.stringify(query)).toThrow(HttpError);
     }
   });
 });

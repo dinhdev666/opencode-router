@@ -188,15 +188,24 @@ export function collectConfigDefaults(root = ROOT): Map<string, string | boolean
 
   const defaults = new Map<string, string | boolean | number>();
   const literal = (token: string): string | number | boolean | undefined => {
-    const string = /^(['"`])((?:\\.|(?!\1).)*)\1$/.exec(token);
+    // The `?? <token>` capture runs to the next `,`/`;`/newline, so a default wrapped in a
+    // call keeps the closing delimiters (`resolve(process.env.DATA_DIR ?? './data')` →
+    // `'./data')`). Unwrap trailing `)`/`]` until a token is left: without this the
+    // wrapped default failed to parse and `DATA_DIR` had *no* comparable default, so its
+    // documented value was silently unchecked. A trailing `)` can only belong to an
+    // enclosing call/array here — the quoted-literal branch below is what matches the
+    // value — so unwrapping never truncates a real literal.
+    let text = token.trim();
+    while (/[)\]]$/.test(text)) text = text.slice(0, -1).trimEnd();
+    const string = /^(['"`])((?:\\.|(?!\1).)*)\1$/.exec(text);
     if (string) return string[2]!;
-    if (/^-?[0-9][0-9_]*$/.test(token)) return Number(token.replaceAll('_', ''));
-    if (token === 'true' || token === 'false') return token === 'true';
+    if (/^-?[0-9][0-9_]*$/.test(text)) return Number(text.replaceAll('_', ''));
+    if (text === 'true' || text === 'false') return text === 'true';
     // `128 * 1024 * 1024` is a literal expression, not a variable: evaluate the
     // arithmetic-only subset rather than dropping a real default.
-    if (/^[-0-9_*+/()\s]+$/.test(token) && /[0-9]/.test(token) && !/[A-Za-z_$]/.test(token)) {
+    if (/^[-0-9_*+/()\s]+$/.test(text) && /[0-9]/.test(text) && !/[A-Za-z_$]/.test(text)) {
       try {
-        const value = Number(Function(`"use strict"; return (${token.replaceAll('_', '')});`)());
+        const value = Number(Function(`"use strict"; return (${text.replaceAll('_', '')});`)());
         if (Number.isFinite(value)) return value;
       } catch {
         /* not a literal expression after all */
@@ -571,6 +580,7 @@ export interface DocCheckFixture {
 const FIXTURE_FILES: Record<string, string> = {
   'src/config.ts': `const envBool = (name: string, fallback: boolean): boolean => fallback;
 const envInt = (name: string, fallback: number): number => fallback;
+const resolvePath = (value: string): string => value;
 const fixtureFlag = process.env.FIXTURE_FLAG;
 const fixturePort = process.env.FIXTURE_PORT;
 const fixtureRetries = process.env.FIXTURE_RETRIES;
@@ -582,6 +592,9 @@ export const config = {
   retries: envInt(fixtureRetries, 3),
   logLevel: process.env.FIXTURE_LOG_LEVEL ?? 'info',
   secret: process.env.FIXTURE_SECRET ?? '',
+  // Mirrors the real DATA_DIR read: the default is wrapped in a call, so the captured
+  // token is './wrapped' plus the closing paren rather than a bare quoted literal.
+  wrapped: resolvePath(process.env.FIXTURE_WRAPPED ?? './wrapped'),
   trustProxy: trustProxy.length > 0 ? true : TRUST_PROXY_DEFAULT,
 };
 `,
@@ -612,6 +625,7 @@ FIXTURE_PORT=1234
 FIXTURE_RETRIES=3
 FIXTURE_LOG_LEVEL=info
 FIXTURE_SECRET=
+FIXTURE_WRAPPED=./wrapped
 TRUST_PROXY=false
 NODE_ENV=production
 `,
@@ -626,6 +640,7 @@ Environment variables (\`src/config.ts\`):
 | \`FIXTURE_RETRIES\` | \`3\` | Fixture retry budget |
 | \`FIXTURE_LOG_LEVEL\` | \`info\` | Fixture log level |
 | \`FIXTURE_SECRET\` | \`\` | Fixture secret |
+| \`FIXTURE_WRAPPED\` | \`./wrapped\` | Fixture default wrapped in a call |
 | \`TRUST_PROXY\` | \`false\` | Fixture trust-proxy default (read from \`TRUST_PROXY_DEFAULT\`) |
 | \`NODE_ENV\` | \`production\` | Runtime mode read by \`src/server.ts\` |
 
@@ -707,6 +722,14 @@ export function createDocCheckFixtures(): DocCheckFixture[] {
       name: 'documented default contradicts the code',
       expectClean: false,
       mutate: (root) => replace(root, 'docs/SPEC.md', '`FIXTURE_PORT` | `1234`', '`FIXTURE_PORT` | `4321`'),
+    },
+    {
+      // The default is wrapped in a call (`resolve(process.env.DATA_DIR ?? './data')`), so
+      // the captured token carries a trailing `)`: without unwrapping it, the literal did
+      // not parse and the documented value was silently unchecked.
+      name: 'wrapped default contradicts the code',
+      expectClean: false,
+      mutate: (root) => replace(root, 'docs/SPEC.md', '`FIXTURE_WRAPPED` | `./wrapped`', '`FIXTURE_WRAPPED` | `./other`'),
     },
     {
       name: 'documented default row removed from the env table',
@@ -796,6 +819,7 @@ export const DOC_SELF_TEST_CASE_NAMES: readonly string[] = [
   'env var missing from .env.example',
   'stale .env.example key',
   'documented default contradicts the code',
+  'wrapped default contradicts the code',
   'documented default row removed from the env table',
   'documented env table removed entirely',
   'documented method contradicts the registration',
@@ -812,7 +836,7 @@ export const DOC_SELF_TEST_CASE_NAMES: readonly string[] = [
  * `DOC_SELF_TEST_CASE_NAMES.length`: a floor derived from the list it guards drops with it,
  * so deleting a fixture *and* its name used to leave the self-test passing vacuously.
  */
-export const MIN_DOC_SELF_TEST_CASES = 19;
+export const MIN_DOC_SELF_TEST_CASES = 20;
 
 /** B1: why a fixture list is unable to fail the checker (empty, too small, missing names). */
 export function docSelfTestRegistrationFailures(fixtures: readonly { name: string }[]): string[] {

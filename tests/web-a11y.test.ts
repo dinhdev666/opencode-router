@@ -167,6 +167,33 @@ describe('C-08 field aria wiring', () => {
     }
     expect(inputSource.match(/useControlAria\(/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
   });
+
+  it('C-08: each Keys limit field owns its error slot instead of sharing the name error', () => {
+    // One shared slot marked all three controls invalid and pointed them at the same
+    // message node; every input now binds its own Field error/description.
+    expect(keysSource).toContain('const [rateLimitError, setRateLimitError] = useState<string | null>(null);');
+    expect(keysSource).toContain('const [modelsError, setModelsError] = useState<string | null>(null);');
+    expect(keysSource).toContain('const [editRateLimitError, setEditRateLimitError] = useState<string | null>(null);');
+    expect(keysSource).toContain('const [editModelsError, setEditModelsError] = useState<string | null>(null);');
+    expect(keysSource).toContain('error={rateLimitError}');
+    expect(keysSource).toContain('error={modelsError}');
+    expect(keysSource).toContain('error={editRateLimitError}');
+    expect(keysSource).toContain('error={editModelsError}');
+    expect(keysSource).toContain('invalid={Boolean(rateLimitError)}');
+    expect(keysSource).toContain('invalid={Boolean(modelsError)}');
+    expect(keysSource).toContain('invalid={Boolean(editRateLimitError)}');
+    expect(keysSource).toContain('invalid={Boolean(editModelsError)}');
+    expect(keysSource).toContain('setRateLimitError(parsed.errors.rateLimit ?? null);');
+    expect(keysSource).toContain('setModelsError(parsed.errors.allowedModels ?? null);');
+    // The rate-limit/allowlist controls must never be described by the key-name error again.
+    const snippet = (from: string): string => {
+      const start = keysSource.indexOf(from);
+      return start < 0 ? '' : keysSource.slice(start, start + 600);
+    };
+    expect(snippet('label="Request limit"')).not.toContain('nameError');
+    expect(snippet('label="Model allowlist"')).not.toContain('nameError');
+    expect(keysSource).not.toContain('setNameError(parsed.error)');
+  });
 });
 
 describe('C-09 switch semantics', () => {
@@ -260,18 +287,32 @@ describe('W5 dialogs keep live regions live', () => {
 });
 
 describe('W6 Logs row activation', () => {
-  it('W6/WEB-3: the row is pointer-only and one details button is the keyboard entry point', () => {
-    const row = /<tr\s+key=\{log\.id\}[\s\S]*?className="cursor-pointer"[\s\S]*?>/.exec(logsSource)?.[0] ?? '';
-    expect(row).toContain('onClick={() => setDetailId(log.id)}');
+  it('W6: the focused row opens the details and keeps a single nested Tab stop', () => {
+    const row = /<tr\s+role="row"[\s\S]*?className="cursor-pointer"[\s\S]*?>/.exec(logsSource)?.[0] ?? '';
+    // W6: the row is keyboard-activatable (Enter/Space) with an accessible name, so a
+    // keyboard user no longer has to reach the hover-revealed details button.
+    expect(row).toContain('role="row"');
+    expect(row).toContain('tabIndex={0}');
+    expect(row).toContain('aria-label={openLabel}');
+    expect(row).toContain('onKeyDown={(event) => {');
+    expect(row).toContain("event.key !== 'Enter' && event.key !== ' '");
+    expect(row).toContain('onClick={onOpen}');
     expect(row).toContain('className="cursor-pointer"');
-    // WEB-3: a `role="button"` row containing a real button is invalid ARIA and created
-    // a second Tab stop; the keyboard path is the details button alone now.
+    // A `role="button"` row containing a real button is invalid ARIA; the row keeps its
+    // grid semantics and the nested controls keep their own activation.
     expect(row).not.toContain('role="button"');
-    expect(row).not.toContain('tabIndex={0}');
-    expect(row).not.toContain('onKeyDown=');
-    expect(row).not.toContain('aria-label={`Open details for request ${log.id}`}');
-    // Exactly one real button per row carries the row's accessible name.
-    expect(logsSource.match(/aria-label=\{`Open details for request \$\{log\.id\}`\}/g)?.length ?? 0).toBe(1);
+    expect(row).toContain("if (event.target !== event.currentTarget) return;");
+    // Exactly one nested control carries the row's accessible name.
+    expect(logsSource.match(/const openLabel = `Open details for request \$\{log\.id\}`;/g)?.length ?? 0).toBe(1);
+  });
+
+  it('W6: row actions are revealed by hover and by keyboard focus, not permanently', () => {
+    const actions = block(stylesCss, '.row-actions');
+    expect(actions).toContain('opacity: 0');
+    const revealed = /tr:hover \.row-actions,\s*\ntr:focus-within \.row-actions,\s*\n\.row-actions:focus-within,\s*\n\.row-actions:focus-visible\s*\{([\s\S]*?)\n\}/.exec(
+      stylesCss,
+    );
+    expect(revealed?.[1]).toContain('opacity: 1');
   });
 });
 
@@ -709,8 +750,13 @@ describe('A19 small hardening batch', () => {
     expect(modelsSource).toContain('const bulkRef = useRef(false);');
     expect(modelsSource).toContain('if (syncingRef.current) return;');
     expect(modelsSource.match(/if \(bulkRef\.current\) return;/g)?.length ?? 0).toBe(2);
-    expect(providersSource).toContain('const actionRef = useRef(false);');
-    expect(providersSource.match(/if \(actionRef\.current\) return;/g)?.length ?? 0).toBe(2);
+    expect(providersSource).toContain('const actionRef = useRef<string | null>(null);');
+    // Per provider+action, so a second click on the same control is rejected while an
+    // unrelated row action (or another row) is not silently swallowed.
+    expect(providersSource).toContain('if (actionRef.current === `toggle:${provider.id}`) return;');
+    expect(providersSource).toContain('if (actionRef.current === `test:${provider.id}`) return;');
+    expect(providersSource).toContain('if (actionRef.current === `sync:${provider.id}`) return;');
+    expect(providersSource).toContain('if (actionRef.current === `delete:${pendingDelete.id}`) return;');
     expect(settingsSource).toContain('const syncingRef = useRef(false);');
     expect(settingsSource).toContain('const revokingRef = useRef(false);');
     expect(settingsSource).toContain('if (syncingRef.current) return;');

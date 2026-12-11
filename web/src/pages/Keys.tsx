@@ -39,22 +39,22 @@ function modelsToText(models: readonly string[] | undefined): string {
 }
 
 /**
- * C3: validates the request budget + allowlist shared by the create and edit forms and
- * builds the API payload. Returns the payload, or the human-readable error to show.
+ * C3: parses the request budget. Kept per-field so a rejected rate limit is reported by the
+ * rate-limit field alone instead of marking the whole form invalid.
  */
-function limitsFromFields(
-  rateLimit: string,
-  modelsText: string,
-): { limits: Required<ApiKeyLimitsInput> } | { error: string } {
+function parseRateLimitField(rateLimit: string): { rateLimitRpm: number } | { error: string } {
   const raw = rateLimit.trim();
-  let rateLimitRpm = 0;
-  if (raw !== '') {
-    if (!/^\d+$/.test(raw)) return { error: 'Requests per minute must be a whole number (0 = unlimited).' };
-    rateLimitRpm = Number(raw);
-    if (rateLimitRpm > MAX_RATE_LIMIT_RPM) {
-      return { error: `Requests per minute must be between 0 and ${MAX_RATE_LIMIT_RPM}.` };
-    }
+  if (raw === '') return { rateLimitRpm: 0 };
+  if (!/^\d+$/.test(raw)) return { error: 'Requests per minute must be a whole number (0 = unlimited).' };
+  const rateLimitRpm = Number(raw);
+  if (rateLimitRpm > MAX_RATE_LIMIT_RPM) {
+    return { error: `Requests per minute must be between 0 and ${MAX_RATE_LIMIT_RPM}.` };
   }
+  return { rateLimitRpm };
+}
+
+/** C3: parses the model allowlist; an empty list means every model. */
+function parseAllowedModelsField(modelsText: string): { allowedModels: string[] } | { error: string } {
   const allowedModels = modelsFromText(modelsText);
   if (allowedModels.length > MAX_ALLOWED_MODELS) {
     return { error: `List at most ${MAX_ALLOWED_MODELS} model ids.` };
@@ -63,7 +63,29 @@ function limitsFromFields(
   if (tooLong !== undefined) {
     return { error: `Every model id must be at most ${MAX_ALLOWED_MODEL_CHARS} characters.` };
   }
-  return { limits: { rateLimitRpm, allowedModels } };
+  return { allowedModels };
+}
+
+/**
+ * C3: validates both limit fields for the create and edit forms and builds the API payload.
+ * Reports an error per field so each `<Field>` binds its own description node (C-08).
+ */
+function limitsFromFields(
+  rateLimit: string,
+  modelsText: string,
+): { limits: Required<ApiKeyLimitsInput>; errors: { rateLimit?: string; allowedModels?: string } } {
+  const rate = parseRateLimitField(rateLimit);
+  const models = parseAllowedModelsField(modelsText);
+  return {
+    limits: {
+      rateLimitRpm: 'error' in rate ? 0 : rate.rateLimitRpm,
+      allowedModels: 'error' in models ? [] : models.allowedModels,
+    },
+    errors: {
+      ...('error' in rate ? { rateLimit: rate.error } : {}),
+      ...('error' in models ? { allowedModels: models.error } : {}),
+    },
+  };
 }
 
 export function KeysPage(): ReactNode {
@@ -79,13 +101,21 @@ export function KeysPage(): ReactNode {
   const [newName, setNewName] = useState('');
   const [newRateLimit, setNewRateLimit] = useState('');
   const [newModels, setNewModels] = useState('');
+  // C-08: one error slot per field. A shared slot made a rejected rate limit mark all three
+  // inputs invalid and describe them all with the same message node.
   const [nameError, setNameError] = useState<string | null>(null);
+  const [rateLimitError, setRateLimitError] = useState<string | null>(null);
+  const [modelsError, setModelsError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [freshKey, setFreshKey] = useState<{ plaintext: string; key: ApiKey; rotated: boolean } | null>(null);
   const [editing, setEditing] = useState<ApiKey | null>(null);
   const [editName, setEditName] = useState('');
   const [editRateLimit, setEditRateLimit] = useState('');
   const [editModels, setEditModels] = useState('');
+  // C-08: the edit modal has its own slots so the create form's errors never leak into it.
+  const [editNameError, setEditNameError] = useState<string | null>(null);
+  const [editRateLimitError, setEditRateLimitError] = useState<string | null>(null);
+  const [editModelsError, setEditModelsError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [pending, setPending] = useState<PendingAction>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -121,10 +151,9 @@ export function KeysPage(): ReactNode {
       return;
     }
     const parsed = limitsFromFields(newRateLimit, newModels);
-    if ('error' in parsed) {
-      setNameError(parsed.error);
-      return;
-    }
+    setRateLimitError(parsed.errors.rateLimit ?? null);
+    setModelsError(parsed.errors.allowedModels ?? null);
+    if (parsed.errors.rateLimit || parsed.errors.allowedModels) return;
     creatingRef.current = true;
     setCreating(true);
     try {
@@ -135,6 +164,8 @@ export function KeysPage(): ReactNode {
       setNewRateLimit('');
       setNewModels('');
       setNameError(null);
+      setRateLimitError(null);
+      setModelsError(null);
       resource.refresh();
       toast.success('API key created', 'Copy the plaintext key now — it is shown only once.');
     } catch (cause) {
@@ -150,6 +181,8 @@ export function KeysPage(): ReactNode {
     setNewRateLimit('');
     setNewModels('');
     setNameError(null);
+    setRateLimitError(null);
+    setModelsError(null);
     setCreateOpen(true);
   };
 
@@ -160,6 +193,9 @@ export function KeysPage(): ReactNode {
     // blank for them so the form reads as "no restriction" instead of "0 requests".
     setEditRateLimit(key.rateLimitRpm > 0 ? String(key.rateLimitRpm) : '');
     setEditModels(modelsToText(key.allowedModels));
+    setEditNameError(null);
+    setEditRateLimitError(null);
+    setEditModelsError(null);
   };
 
   const toggleEnabled = async (key: ApiKey): Promise<void> => {
@@ -179,14 +215,14 @@ export function KeysPage(): ReactNode {
     if (!editing) return;
     const name = editName.trim();
     if (!name) {
-      toast.error('Name required', 'Enter a name for this key.');
+      setEditNameError('Give the key a name so you can identify it later.');
       return;
     }
+    setEditNameError(null);
     const parsed = limitsFromFields(editRateLimit, editModels);
-    if ('error' in parsed) {
-      toast.error('Invalid limits', parsed.error);
-      return;
-    }
+    setEditRateLimitError(parsed.errors.rateLimit ?? null);
+    setEditModelsError(parsed.errors.allowedModels ?? null);
+    if (parsed.errors.rateLimit || parsed.errors.allowedModels) return;
     setSavingEdit(true);
     try {
       await api.keys.update(editing.id, { name, ...parsed.limits });
@@ -482,6 +518,7 @@ export function KeysPage(): ReactNode {
           <Field
             label="Request limit"
             htmlFor="key-rate-limit"
+            error={rateLimitError}
             hint="Requests per minute for this key. Leave empty for unlimited."
           >
             <TextInput
@@ -490,16 +527,17 @@ export function KeysPage(): ReactNode {
               mono
               value={newRateLimit}
               placeholder="0"
-              invalid={Boolean(nameError)}
+              invalid={Boolean(rateLimitError)}
               onChange={(event) => {
                 setNewRateLimit(event.target.value);
-                setNameError(null);
+                setRateLimitError(null);
               }}
             />
           </Field>
           <Field
             label="Model allowlist"
             htmlFor="key-models"
+            error={modelsError}
             hint="One exact model id per line. Leave empty to allow every model."
           >
             <TextArea
@@ -508,10 +546,10 @@ export function KeysPage(): ReactNode {
               mono
               value={newModels}
               placeholder={'opencode/flint-40b-free\nopencode/hy4-flash-free'}
-              invalid={Boolean(nameError)}
+              invalid={Boolean(modelsError)}
               onChange={(event) => {
                 setNewModels(event.target.value);
-                setNameError(null);
+                setModelsError(null);
               }}
             />
           </Field>
@@ -574,17 +612,22 @@ export function KeysPage(): ReactNode {
         }
       >
         <div className="space-y-4">
-          <Field label="Key name" htmlFor="key-rename" required>
+          <Field label="Key name" htmlFor="key-rename" required error={editNameError}>
             <TextInput
               id="key-rename"
               value={editName}
               autoFocus
-              onChange={(event) => setEditName(event.target.value)}
+              invalid={Boolean(editNameError)}
+              onChange={(event) => {
+                setEditName(event.target.value);
+                setEditNameError(null);
+              }}
             />
           </Field>
           <Field
             label="Request limit"
             htmlFor="key-edit-rate-limit"
+            error={editRateLimitError}
             hint="Requests per minute for this key. Leave empty for unlimited."
           >
             <TextInput
@@ -593,12 +636,17 @@ export function KeysPage(): ReactNode {
               mono
               value={editRateLimit}
               placeholder="0"
-              onChange={(event) => setEditRateLimit(event.target.value)}
+              invalid={Boolean(editRateLimitError)}
+              onChange={(event) => {
+                setEditRateLimit(event.target.value);
+                setEditRateLimitError(null);
+              }}
             />
           </Field>
           <Field
             label="Model allowlist"
             htmlFor="key-edit-models"
+            error={editModelsError}
             hint="One exact model id per line. Leave empty to allow every model."
           >
             <TextArea
@@ -607,7 +655,11 @@ export function KeysPage(): ReactNode {
               mono
               value={editModels}
               placeholder={'opencode/flint-40b-free\nopencode/hy4-flash-free'}
-              onChange={(event) => setEditModels(event.target.value)}
+              invalid={Boolean(editModelsError)}
+              onChange={(event) => {
+                setEditModels(event.target.value);
+                setEditModelsError(null);
+              }}
             />
           </Field>
         </div>

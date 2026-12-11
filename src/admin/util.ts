@@ -6,7 +6,7 @@ import type { FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { getActiveRequests } from '../core/context.js';
 import type { LogQuery } from '../db/repos.js';
-import type { ModelCapabilities, ModelReasoning, Surface } from '../types.js';
+import type { ModelCapabilities, ModelReasoning, ProviderRow, ProviderStatus, Surface } from '../types.js';
 import { EFFORT_LEVELS } from '../util/models.js';
 
 export const ADMIN_VERSION = '1.0.0';
@@ -38,6 +38,22 @@ export function queryOf(request: FastifyRequest): Record<string, unknown> {
   const query = request.query;
   if (query === null || typeof query !== 'object') return {};
   return query as Record<string, unknown>;
+}
+
+/**
+ * O04: Fastify's default query parser turns `?model=a&model=b` into an array, and the
+ * string/int coercers used to return `null`/fall back for a non-string — so a hand-built or
+ * proxied URL silently dropped the filter and returned the full unfiltered table while the
+ * UI showed a filter. A repeated parameter is a caller bug, so it is rejected with the same
+ * `400 invalid_request` the scalar parsers already produce for junk.
+ */
+export function rejectRepeatedQuery(request: FastifyRequest, fields: readonly string[]): void {
+  const query = queryOf(request);
+  for (const field of fields) {
+    if (Array.isArray(query[field])) {
+      fail(400, 'invalid_request', `Query parameter "${field}" must be given at most once`);
+    }
+  }
 }
 
 export function asString(value: unknown): string | null {
@@ -205,9 +221,15 @@ export const MAX_PROVIDER_ID_CHARS = 64;
 export const MAX_PROVIDER_NAME_CHARS = 120;
 export const MAX_PROVIDER_PRIORITY = 10_000;
 export const MAX_PROVIDER_BASE_URL_CHARS = 2_000;
-export const MAX_MODEL_ID_CHARS = 200;
 export const MAX_MODEL_NAME_CHARS = 200;
 export const MAX_KEY_NAME_CHARS = 120;
+
+// The model-id cap is shared with the gateway (`src/gateway/proxy.ts` rejects an
+// over-long `model` before any provider attempt) and with the catalog normalizer, so
+// there is exactly one declaration of the number.
+import { MAX_MODEL_ID_CHARS } from '../util/models.js';
+
+export { MAX_MODEL_ID_CHARS };
 
 export function assertMaxChars(value: string, field: string, max: number): void {
   if (value.length > max) {
@@ -704,7 +726,7 @@ export function audit(
 export interface ProviderHealthEntry {
   id: string;
   name: string;
-  status: string;
+  status: ProviderStatus;
   enabled: boolean;
   cooldownUntil: number | null;
   lastLatencyMs: number | null;
@@ -728,6 +750,24 @@ export function activeKeyCount(ctx: AppContext): number {
 }
 
 /**
+ * B01: the one place that decides what a provider's status *is right now*.
+ *
+ * `Repo.recordProviderFailure` stores `status = 'cooldown'` only for the statuses that are
+ * unambiguously rate limiting (`429/503/529/5xx`); every other cooling failure (a network
+ * error, a timeout, `408/409/425`, a redirect) keeps `status = 'error'` while still writing a
+ * future `cooldown_until`. The effective status therefore has to fold the stored label with the
+ * deadline — a live cooldown outranks it — and `/health`, `/stats`, the scheduler and the
+ * Prometheus exposition must all use this derivation or they contradict each other.
+ */
+export function effectiveProviderStatus(
+  provider: Pick<ProviderRow, 'status' | 'cooldownUntil'>,
+  now: number = Date.now(),
+): ProviderStatus {
+  if (provider.cooldownUntil !== null && provider.cooldownUntil > now) return 'cooldown';
+  return provider.status;
+}
+
+/**
  * AD-14: `/stats` caches the expensive aggregates for ~2 s but reports
  * `health.activeRequests` live. Both fields must come from one read of the
  * counter, so callers pass the value they already snapshotted.
@@ -737,8 +777,7 @@ export function buildHealth(ctx: AppContext, activeRequests: number = getActiveR
   const providers: ProviderHealthEntry[] = ctx.repo.listProviders().map((provider) => ({
     id: provider.id,
     name: provider.name,
-    status:
-      provider.cooldownUntil !== null && provider.cooldownUntil > now ? 'cooldown' : provider.status,
+    status: effectiveProviderStatus(provider, now),
     enabled: provider.enabled,
     cooldownUntil: provider.cooldownUntil,
     lastLatencyMs: provider.lastLatencyMs,
@@ -763,11 +802,6 @@ export function buildHealth(ctx: AppContext, activeRequests: number = getActiveR
   };
 }
 
-export function settingInt(ctx: AppContext, key: string, fallback: number): number {
-  const parsed = ctx.repo.getInt(key, fallback);
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
 export function settingTimestamp(ctx: AppContext, key: string): number | null {
   const raw = ctx.repo.getSetting(key);
   if (raw === null || raw === undefined || raw.length === 0) return null;
@@ -786,6 +820,21 @@ export const MAX_LOG_SEARCH_LENGTH = 200;
 export const SURFACE_VALUES: readonly Surface[] = ['chat', 'responses', 'messages', 'embeddings'];
 
 export function parseLogQuery(request: FastifyRequest): LogQuery {
+  // O04: reject a repeated parameter instead of silently ignoring it (the scalar parsers
+  // below already reject the same input, so the route was inconsistent with itself).
+  rejectRepeatedQuery(request, [
+    'limit',
+    'offset',
+    'surface',
+    'model',
+    'providerId',
+    'keyId',
+    'ok',
+    'stream',
+    'search',
+    'since',
+    'until',
+  ]);
   const query = queryOf(request);
   const surfaceRaw = asString(query.surface);
   let surface: Surface | null = null;

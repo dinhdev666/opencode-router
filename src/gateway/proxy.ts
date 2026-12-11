@@ -3,6 +3,7 @@ import type { AppContext } from '../core/context.js';
 import type { ProviderEvent } from '../core/events.js';
 import type { ApiKeyRow, Json, ProviderRow, Surface, Usage } from '../types.js';
 import { ApiError, isRetryableStatus, scrubSecrets, upstreamErrorFrom } from '../util/errors.js';
+import { MAX_MODEL_ID_CHARS } from '../util/models.js';
 import { SseParser } from '../util/sse.js';
 import {
   upstreamFetch,
@@ -112,12 +113,6 @@ export function parseRetryAfter(value: string | null, now = Date.now()): ParsedR
   if (ms === null || Number.isNaN(ms)) return null;
   if (ms > MAX_RETRY_AFTER_MS) return { ms: MAX_RETRY_AFTER_MS, capped: true, raw };
   return { ms, capped: false, raw };
-}
-
-/** Decodes `retry-after` into (clamped) milliseconds. */
-export function retryAfterMs(value: string | null, now = Date.now()): number | null {
-  const parsed = parseRetryAfter(value, now);
-  return parsed === null ? null : parsed.ms;
 }
 
 /** `upstream_response_max_bytes` maximum (1 GiB); `0` disables the cap. */
@@ -1522,7 +1517,22 @@ async function handleProxyRequest(
         param: 'model',
       });
     }
-    modelId = requestedModel.trim();
+    // B03: the admin API caps model ids at `MAX_MODEL_ID_CHARS`, but the gateway path had no
+    // bound at all — and this value is persisted verbatim in `request_logs.model` (retained
+    // for `log_retention_days`) and then materialised by `GET /admin/api/logs` and the
+    // dashboard. With the 128 MiB default `BODY_LIMIT`, one request could write a ~100 MB
+    // row and wedge the dashboard, so the id is length-checked *before* it is published to
+    // the request state and rejected before any provider is touched (which also keeps it a
+    // single request_logs row, with no model recorded).
+    const trimmedModel = requestedModel.trim();
+    if (trimmedModel.length > MAX_MODEL_ID_CHARS) {
+      throw new ApiError(
+        'invalid_request_error',
+        `Field "model" must be at most ${MAX_MODEL_ID_CHARS} characters.`,
+        { code: 'invalid_request', param: 'model' },
+      );
+    }
+    modelId = trimmedModel;
     // G3: the body is forwarded byte-for-byte, so a truthy non-boolean `stream`
     // (e.g. "true", 1) would reach the provider as a streaming request that the
     // gateway then buffers as JSON (usage 0, ttfb = completion). Reject it instead.
@@ -1531,6 +1541,22 @@ async function handleProxyRequest(
         code: 'invalid_stream',
         param: 'stream',
       });
+    }
+    // B15: `normalizeBody` reads `stream_options` through the same `asJson` guard as every
+    // other object field, so a truthy non-object (`true`, a string, an array) returned `null`
+    // and was silently replaced by `{ include_usage: true }` — the client's own value was
+    // rewritten with no diagnostic. It is the client's input, so it is rejected like a
+    // non-boolean `stream` already is. Only the chat surface consumes the field, so the other
+    // surfaces keep forwarding it byte-for-byte (pass-through fidelity).
+    if (surface === 'chat' && body.stream_options !== undefined) {
+      const options = body.stream_options;
+      if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+        throw new ApiError(
+          'invalid_request_error',
+          'Field "stream_options" must be an object when present.',
+          { code: 'invalid_stream_options', param: 'stream_options' },
+        );
+      }
     }
     // A token counter and the buffered-only embeddings surface are never negotiated as
     // streaming, whatever the client body says.

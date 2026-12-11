@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -59,8 +59,19 @@ import {
   portFromEnv,
   setE2ePhase,
 } from '../scripts/e2e-http.js';
-import { DEFAULT_LIVE_REQUEST_TIMEOUT_MS, LIVE_REQUEST_TIMEOUT_MS, extractSessionCookie } from '../scripts/live-check.js';
-import { EXPECTED, SHOTS, chromeVersion, ensureChrome, isChromeVersionOutput } from '../scripts/screenshots.js';
+import {
+  E2E_PINNED_ENV,
+  MIN_E2E_CHECKS,
+  REQUIRED_E2E_CHECK_NAMES,
+  e2eCompletenessFailures,
+} from '../scripts/e2e.js';
+import {
+  DEFAULT_LIVE_REQUEST_TIMEOUT_MS,
+  LIVE_PINNED_ENV,
+  LIVE_REQUEST_TIMEOUT_MS,
+  extractSessionCookie,
+} from '../scripts/live-check.js';
+import { EXPECTED, SHOTS, SHOTS_PINNED_ENV, chromeVersion, ensureChrome, isChromeVersionOutput } from '../scripts/screenshots.js';
 import { runSmokeDist } from '../scripts/smoke-dist.js';
 import {
   STAGE_KILL_GRACE_MS,
@@ -643,6 +654,7 @@ describe('D-03: check-docs collectors', () => {
       'FIXTURE_PORT',
       'FIXTURE_RETRIES',
       'FIXTURE_SECRET',
+      'FIXTURE_WRAPPED',
       'NODE_ENV',
       'TRUST_PROXY',
     ]);
@@ -699,6 +711,39 @@ describe('D-03: check-docs collectors', () => {
     expect(real.get('SESSION_TTL_MS')).toBe(604800000);
     expect(real.get('TRUST_PROXY')).toBe(false);
     expect(real.get('HOST')).toBe('0.0.0.0');
+  });
+
+  it('unwraps a default wrapped in a call so DATA_DIR is compared, not silently skipped', () => {
+    // `resolve(process.env.DATA_DIR ?? './data')` makes the captured token `'./data')`, which
+    // the literal parser used to reject: DATA_DIR then had *no* comparable default, so its
+    // documented value was never checked.
+    const fixture = makeRepoFixture();
+    expect(collectConfigDefaults(fixture).get('FIXTURE_WRAPPED')).toBe('./wrapped');
+    expect(collectConfigDefaults(process.cwd()).get('DATA_DIR')).toBe('./data');
+    // The documented `./data` row and the code default agree, so the real tree stays clean.
+    expect(collectDocumentedDefaults(readRepoFile('docs/SPEC.md')).get('DATA_DIR')).toBe('./data');
+    // ...and a contradicting documented value is now real drift.
+    const drifted = makeRepoFixture();
+    patchFixtureFile(drifted, 'docs/SPEC.md', '`FIXTURE_WRAPPED` | `./wrapped`', '`FIXTURE_WRAPPED` | `./other`');
+    const findings = runCheck(drifted).findings.filter((finding) => finding.group === 'documented defaults');
+    expect(findings.some((finding) => finding.message.includes('FIXTURE_WRAPPED'))).toBe(true);
+  });
+
+  it('P4: the real DATA_DIR default is compared with the docs (a code-side change is caught)', () => {
+    // The fixture above proves the parser unwraps a call; this proves the consequence on the
+    // real `src/config.ts`: before the fix `DATA_DIR` had no comparable default at all, so the
+    // documented `./data` row was never compared and a code default change went unnoticed.
+    const root = makeRepoFixture();
+    for (const rel of ['src', 'docs', '.env.example']) {
+      cpSync(join(process.cwd(), rel), join(root, rel), { recursive: true });
+    }
+    expect(collectConfigDefaults(root).get('DATA_DIR')).toBe('./data');
+    expect(runCheck(root).findings.filter((finding) => finding.group === 'documented defaults')).toEqual([]);
+    patchFixtureFile(root, 'src/config.ts', "process.env.DATA_DIR ?? './data'", "process.env.DATA_DIR ?? './elsewhere'");
+    const findings = runCheck(root).findings.filter((finding) => finding.group === 'documented defaults');
+    expect(
+      findings.some((finding) => finding.message.includes('DATA_DIR') && finding.message.includes('"./elsewhere"')),
+    ).toBe(true);
   });
 
   it('T15: reads TRUST_PROXY from the exported constant, so a flipped default fails', () => {
@@ -1024,6 +1069,14 @@ describe('D-14: check-docs self-test', () => {
     expect(names).toContain('TRUST_PROXY code default flipped');
   });
 
+  it('P4: the fixture set includes a default wrapped in a call', () => {
+    // `resolve(process.env.DATA_DIR ?? './data')`: the captured token keeps a trailing `)`,
+    // so this fixture is the one that proves the literal parser unwraps it instead of
+    // silently dropping the default (and with it the documented-value comparison).
+    const names = createDocCheckFixtures().map((fixture) => fixture.name);
+    expect(names).toContain('wrapped default contradicts the code');
+  });
+
   it('B1: an empty fixture list fails instead of passing vacuously', () => {
     const { failures, cases } = runDocsSelfTest({ createFixtures: () => [] });
     expect(cases).toBe(0);
@@ -1056,7 +1109,7 @@ describe('D-14: check-docs self-test', () => {
   it('B1: the declared required fixture names are all registered', () => {
     // Pinned literal (not `DOC_SELF_TEST_CASE_NAMES.length`): a floor derived from the list
     // it guards drops with it, so deleting a fixture and its name used to pass vacuously.
-    expect(MIN_DOC_SELF_TEST_CASES).toBe(19);
+    expect(MIN_DOC_SELF_TEST_CASES).toBe(20);
     const names = createDocCheckFixtures().map((fixture) => fixture.name);
     expect(names.length).toBeGreaterThanOrEqual(MIN_DOC_SELF_TEST_CASES);
     for (const name of DOC_SELF_TEST_CASE_NAMES) expect(names).toContain(name);
@@ -1657,6 +1710,133 @@ describe('T7/T9: e2e coverage for the redirect contract and the per-session revo
   });
 });
 
+/* ------------------------------------------- P2 hermetic e2e/live/screenshots env */
+
+describe('P2: the harnesses pin a deterministic child environment', () => {
+  /** The `env: { … }` value of the spawn call whose argv line carries `script`. */
+  function spawnEnvArgs(source: string, script: string): string {
+    // The argv literal (`'src/index.ts']`) is matched rather than the bare file name, so a
+    // doc comment that mentions the entry point cannot satisfy the assertion.
+    const marker = `'${script}']`;
+    const at = source.indexOf(marker);
+    expect(at, `${script} is not spawned by this file`).toBeGreaterThanOrEqual(0);
+    return source.slice(at, source.indexOf('stdio:', at));
+  }
+
+  it('pins the documented password, trust-proxy flag and signing secret', () => {
+    // `src/index.ts` loads `<cwd>/.env` unconditionally, so an inherited value (or the
+    // contributor's `.env` copy) could otherwise change the password the harness types,
+    // make `request.ip` attacker-controlled, or make `rotate-secret` answer
+    // `409 secret_from_env`.
+    expect(E2E_PINNED_ENV).toEqual({
+      DASHBOARD_PASSWORD: '123456',
+      TRUST_PROXY: 'false',
+      ROUTER_SECRET: '',
+    });
+    expect(LIVE_PINNED_ENV).toEqual(E2E_PINNED_ENV);
+    expect(SHOTS_PINNED_ENV).toEqual(E2E_PINNED_ENV);
+  });
+
+  it('applies the pinned values to every server and mock the e2e harness spawns', () => {
+    const source = readRepoFile('scripts/e2e.ts');
+    expect(source).toContain('...E2E_PINNED_ENV');
+    for (const script of ['src/index.ts', 'scripts/mock-upstream.ts']) {
+      expect(spawnEnvArgs(source, script)).toContain('...E2E_PINNED_ENV');
+    }
+  });
+
+  it('applies the pinned values in the live check and the screenshot harness', () => {
+    const live = readRepoFile('scripts/live-check.ts');
+    expect(live).toContain('...LIVE_PINNED_ENV');
+    expect(spawnEnvArgs(live, 'src/index.ts')).toContain('...LIVE_PINNED_ENV');
+
+    // Every child of the screenshot harness is spawned through `startProcess`, so the
+    // pinned values are applied once, in that helper.
+    const shots = readRepoFile('scripts/screenshots.ts');
+    expect(shots).toContain('...SHOTS_PINNED_ENV');
+    const helperAt = shots.indexOf('function startProcess(');
+    expect(helperAt).toBeGreaterThanOrEqual(0);
+    expect(shots.slice(helperAt, shots.indexOf('stdio:', helperAt))).toContain('...SHOTS_PINNED_ENV');
+    expect(shots.slice(helperAt, shots.indexOf('stdio:', helperAt))).toContain('...process.env');
+  });
+
+  it('does not start the e2e harness when the unit suite imports it', () => {
+    // The module is imported above for its constants; an import-time `main()` would boot
+    // servers and mocks on the fixed e2e ports from inside the unit suite.
+    expect(readRepoFile('scripts/e2e.ts')).toContain('const isDirectRun =');
+  });
+});
+
+/* ------------------------------------------------ P3 e2e check-count floor (pure) */
+
+describe('P3: e2e completeness floor and required check names', () => {
+  it('pins a literal floor and stable required check names', () => {
+    // Pinned literal, never `results.length`: a floor derived from the run it guards drops
+    // with it, which is how `0/0 checks passed` used to exit 0.
+    expect(MIN_E2E_CHECKS).toBe(137);
+    expect(REQUIRED_E2E_CHECK_NAMES).toEqual([
+      'exactly one log row',
+      'round-robin distributes',
+      'CORS preflight',
+      'embeddings surface',
+    ]);
+  });
+
+  it('accepts a complete, all-passing run', () => {
+    const names = REQUIRED_E2E_CHECK_NAMES.map((required) => `${required} (fixture)`);
+    expect(e2eCompletenessFailures(names, { total: MIN_E2E_CHECKS, failed: 0 })).toEqual([]);
+  });
+
+  it('fails when the run registered fewer checks than the floor', () => {
+    const failures = e2eCompletenessFailures(REQUIRED_E2E_CHECK_NAMES, {
+      total: MIN_E2E_CHECKS - 1,
+      failed: 0,
+    });
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain(`at least ${MIN_E2E_CHECKS}`);
+    expect(failures[0]).toContain(`${MIN_E2E_CHECKS - 1} e2e check(s) ran`);
+  });
+
+  it('fails when nothing ran instead of reporting a vacuous pass', () => {
+    const failures = e2eCompletenessFailures([], { total: 0, failed: 0 });
+    // The old summary printed `0/0 checks passed` and exited 0; the empty run must name
+    // both the vacuous pass and the missing required checks.
+    expect(failures.some((failure) => failure.includes('passed vacuously'))).toBe(true);
+    for (const required of REQUIRED_E2E_CHECK_NAMES) {
+      expect(failures.join('\n')).toContain(required);
+    }
+  });
+
+  it('fails and names the required checks that did not run', () => {
+    const names = ['CORS preflight', 'embeddings surface'];
+    const failures = e2eCompletenessFailures(names, { total: MIN_E2E_CHECKS, failed: 0 });
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain('required e2e check(s) did not run');
+    expect(failures[0]).toContain('exactly one log row');
+    expect(failures[0]).toContain('round-robin distributes');
+    expect(failures[0]).not.toContain('CORS preflight');
+  });
+
+  it('reports real failures separately from completeness', () => {
+    const names = REQUIRED_E2E_CHECK_NAMES.map((required) => `${required} (fixture)`);
+    const failures = e2eCompletenessFailures(names, { total: MIN_E2E_CHECKS, failed: 2 });
+    expect(failures).toEqual(['2 e2e check(s) failed']);
+  });
+
+  it('keeps the floor under the real suite and the summary wired to it', () => {
+    const source = readRepoFile('scripts/e2e.ts');
+    const registered = [...source.matchAll(/await check\('([^']*)'/g)].map((match) => match[1]!);
+    expect(registered.length).toBeGreaterThanOrEqual(MIN_E2E_CHECKS);
+    expect(new Set(registered).size).toBe(registered.length);
+    expect(source).toContain('e2eCompletenessFailures(');
+    // Every required substring must actually occur in a registered check name, otherwise the
+    // guard would fail every run (or, worse, be quietly satisfied by a comment).
+    for (const required of REQUIRED_E2E_CHECK_NAMES) {
+      expect(registered.filter((name) => name.includes(required)), `no e2e check matches "${required}"`).not.toEqual([]);
+    }
+  });
+});
+
 /* ---------------------------------------------------------------- CI workflow */
 
 describe('D-01/D-02/D-14: CI workflow wiring', () => {
@@ -1801,6 +1981,7 @@ const FIXTURE_SOURCE_ENV_NAMES = new Set([
   'FIXTURE_PORT',
   'FIXTURE_RETRIES',
   'FIXTURE_SECRET',
+  'FIXTURE_WRAPPED',
   'NODE_ENV',
   'TRUST_PROXY',
   'UNDOCUMENTED_FLAG',
@@ -1846,9 +2027,27 @@ function assertKnobsDocumented(agentsText: string, names: Iterable<string>): voi
   }
 }
 
+/**
+ * P5: the build tooling reads knobs too. `web/vite.config.ts` picks the dev/preview proxy
+ * target from `OKR_API_TARGET`; when the table only covered `scripts/**` nothing forced the
+ * knob to be documented, so it could stay invisible to every operator and contributor.
+ */
+const BUILD_TOOLING_FILES = ['web/vite.config.ts'];
+
+/** Every `process.env.NAME` read in the files that build or run the project. */
+function collectBuildToolingEnvNames(): Set<string> {
+  const names = new Set<string>();
+  for (const rel of BUILD_TOOLING_FILES) {
+    for (const match of stripComments(readRepoFile(rel)).matchAll(/process\.env\.([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])/g)) {
+      names.add(match[1]!);
+    }
+  }
+  return names;
+}
+
 describe('T9: the AGENTS.md script-knob table is complete', () => {
   it('documents PR_TITLE and every process.env read under scripts/**', () => {
-    const names = collectScriptEnvNames();
+    const names = new Set([...collectScriptEnvNames(), ...collectBuildToolingEnvNames()]);
     // Pinned so a scanner or comment-stripper regression cannot silently pass an empty set.
     expect([...names].sort()).toEqual([
       'CHROME_PATH',
@@ -1868,9 +2067,18 @@ describe('T9: the AGENTS.md script-knob table is complete', () => {
       'MOCK_KEY',
       'MOCK_NAME',
       'MOCK_PORT',
+      'OKR_API_TARGET',
       'PR_TITLE',
     ]);
     assertKnobsDocumented(readRepoFile('AGENTS.md'), names);
+  });
+
+  it('flags an undocumented knob in a build-tooling file', () => {
+    // The regression this guards: `OKR_API_TARGET` was read by the Vite config and
+    // documented nowhere while the table only scanned scripts/**.
+    expect(collectBuildToolingEnvNames()).toEqual(new Set(['OKR_API_TARGET']));
+    expect(readRepoFile('AGENTS.md')).toContain('`OKR_API_TARGET`');
+    expect(() => assertKnobsDocumented('| no knobs here |', collectBuildToolingEnvNames())).toThrow(/OKR_API_TARGET/);
   });
 
   it('fails when a knob row is removed from a copy of the table', () => {
