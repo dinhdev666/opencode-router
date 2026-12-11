@@ -311,8 +311,11 @@ src/
   gateway/          API-key auth, rotation, pass-through proxy, /v1/models
   admin/            dashboard API (auth, providers, models, keys, logs, settings), scheduler
 web/                React 19 + Tailwind 4 dashboard (Vite)
-tests/              vitest unit tests
-scripts/e2e.ts      full end-to-end acceptance run
+tests/              vitest unit tests, grouped by area (admin, gateway, web, db, util, core, repo)
+  support/          shared mock-upstream and app-boot harnesses
+  helpers.ts        shared test config/db fixtures
+scripts/            e2e, live check, mock upstream, screenshots, dist smoke, verify gate
+scripts/checks/     doc-drift, .env.example parity and commit-message enforcement
 ```
 
 ## Verification
@@ -402,8 +405,8 @@ pnpm lint:commits                     # validate your branch's commits locally
 pnpm check:docs                       # env vars / routes / settings / .env.example vs the docs
 pnpm self-test:docs                   # prove the documentation checkers still fail on bad input
 pnpm smoke                            # boot the built server (SKIPs without dist/)
-node scripts/check-commit-messages.mjs origin/main HEAD "feat(gateway): example"
-node scripts/check-commit-messages.mjs --single "$(git rev-parse HEAD)"
+node scripts/checks/check-commit-messages.mjs origin/main HEAD "feat(gateway): example"
+node scripts/checks/check-commit-messages.mjs --single "$(git rev-parse HEAD)"
 ```
 
 Agents and automated contributors should read [AGENTS.md](AGENTS.md) first.

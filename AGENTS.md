@@ -65,12 +65,12 @@ them in the `Lint & test` job):
 ```bash
 pnpm self-test:docs                          # check-docs + check-env-example fixtures
 pnpm self-test:commits                       # commit-linter fixtures
-pnpm exec tsx scripts/check-docs.ts --self-test
-pnpm exec tsx scripts/check-env-example.ts --self-test
-node scripts/check-commit-messages.mjs --self-test
-pnpm exec tsx scripts/check-docs.ts --self-test-invert "undocumented env var"          # must FAIL
-pnpm exec tsx scripts/check-env-example.ts --self-test-invert "documented default contradicts the code"
-node scripts/check-commit-messages.mjs --self-test-invert "bad type via --single"
+pnpm exec tsx scripts/checks/check-docs.ts --self-test
+pnpm exec tsx scripts/checks/check-env-example.ts --self-test
+node scripts/checks/check-commit-messages.mjs --self-test
+pnpm exec tsx scripts/checks/check-docs.ts --self-test-invert "undocumented env var"          # must FAIL
+pnpm exec tsx scripts/checks/check-env-example.ts --self-test-invert "documented default contradicts the code"
+node scripts/checks/check-commit-messages.mjs --self-test-invert "bad type via --single"
 ```
 
 `--self-test-invert <case>` deliberately flips one case's expectation, so it must exit
@@ -81,9 +81,9 @@ Commit linting locally:
 
 ```bash
 pnpm lint:commits                            # origin/main..HEAD
-node scripts/check-commit-messages.mjs <base-sha> <head-sha> "<pr title>"
-node scripts/check-commit-messages.mjs --single <sha>   # lint exactly one commit
-node scripts/check-commit-messages.mjs --self-test
+node scripts/checks/check-commit-messages.mjs <base-sha> <head-sha> "<pr title>"
+node scripts/checks/check-commit-messages.mjs --single <sha>   # lint exactly one commit
+node scripts/checks/check-commit-messages.mjs --self-test
 ```
 
 ### Script env knobs
@@ -107,7 +107,7 @@ Every knob read by a script (this list is complete; defaults in parentheses):
 | `scripts/live-check.ts` | `LIVE_VISION_MODEL` (`opencode/hy4-flash-free`) | Vision model under test |
 | `scripts/live-check.ts` | `LIVE_REQUEST_TIMEOUT_MS` (60000) | Per-request deadline for the live check |
 | `scripts/screenshots.ts` | `CHROME_PATH` | Chrome/Chromium binary (default: the macOS Chrome path) |
-| `scripts/check-commit-messages.mjs` | `PR_TITLE` (unset) | PR title linted alongside the commits (set by CI from `github.event.pull_request.title`) |
+| `scripts/checks/check-commit-messages.mjs` | `PR_TITLE` (unset) | PR title linted alongside the commits (set by CI from `github.event.pull_request.title`) |
 | `web/vite.config.ts` | `OKR_API_TARGET` (`http://127.0.0.1:20125`) | Dev/preview proxy target for `/admin`, `/v1` and `/health` (`pnpm dev:web`); never read by `src/**`, so it is not a server env var and is absent from `.env.example` |
 
 `scripts/screenshots.ts` flags: `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193),
@@ -130,8 +130,9 @@ Before opening a PR run `pnpm verify` (or at least
 | `src/gateway/` | `/v1/*` auth, rotation, pass-through proxy, `/v1/models` |
 | `src/admin/` | `/admin/api/*` (auth, providers, models, keys, logs, settings), scheduler |
 | `web/` | React 19 + Tailwind dashboard (Vite root, builds to `web/dist`) |
-| `scripts/` | e2e, live check, mock upstream, commit-message linter, doc-drift + `.env.example` checkers, `verify.ts` gate, `smoke-dist.ts`, screenshots |
-| `tests/` | vitest unit tests (incl. `tooling.test.ts` for the repo scripts) |
+| `scripts/` | harnesses (`e2e.ts`, `e2e-http.ts`, `live-check.ts`, `mock-upstream.ts`, `screenshots.ts`, `smoke-dist.ts`), the `verify.ts` gate |
+| `scripts/checks/` | the enforcement checkers: doc drift (`check-docs.ts`), `.env.example` parity (`check-env-example.ts`), commit messages (`check-commit-messages.mjs`) |
+| `tests/` | vitest unit tests grouped by area (`admin/`, `gateway/`, `web/`, `db/`, `util/`, `core/`, `repo/`); shared fixtures in `helpers.ts`, shared harnesses in `support/` |
 | `docs/` | `SPEC.md` (contract), `API.md` (gateway reference), screenshots |
 | `.github/workflows/` | CI |
 
@@ -149,7 +150,7 @@ Before opening a PR run `pnpm verify` (or at least
 ## Commit messages
 
 [Conventional Commits](https://www.conventionalcommits.org/) are enforced by CI
-(`scripts/check-commit-messages.mjs`) and by branch protection:
+(`scripts/checks/check-commit-messages.mjs`) and by branch protection:
 
 ```
 <type>(<scope>)!: <description>

@@ -6,7 +6,7 @@
 #   docker compose down                 # keeps the data volume
 #   docker compose down -v              # also drops SQLite + the signing secret
 #
-# `docker compose config` renders this file and is exercised by tests/docker.test.ts.
+# `docker compose config` renders this file and is exercised by tests/repo/docker.test.ts.
 services:
   router:
     build:

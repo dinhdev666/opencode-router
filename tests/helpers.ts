@@ -36,9 +36,17 @@ export interface TestDb {
   cleanup(): void;
 }
 
+/**
+ * Creates a throw-away temp directory for a fixture that has to compose its own config
+ * (the prefix keeps per-suite temp dirs identifiable, exactly like `createTestDb`).
+ */
+export function tempDataDir(prefix = 'okr-test-'): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
 /** Creates a throw-away data dir + sqlite DB + Repo for one test. */
 export function createTestDb(prefix = 'okr-test-'): TestDb {
-  const dataDir = mkdtempSync(join(tmpdir(), prefix));
+  const dataDir = tempDataDir(prefix);
   const handle = openDatabase(testConfig(dataDir));
   const repo = new Repo(handle.db);
   return {

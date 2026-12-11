@@ -44,7 +44,7 @@ export const SHOTS: Array<{ path: string; name: string; theme: 'dark' | 'light' 
 ];
 
 /**
- * Content every shot must render. Exported so `tests/tooling.test.ts` can prove that each
+ * Content every shot must render. Exported so `tests/repo/tooling.test.ts` can prove that each
  * captured shot asserts something: `overview-light` used to be captured with no entry
  * here, so a broken light-mode render was reported as fine (T22).
  */
@@ -183,11 +183,6 @@ async function adminJson<T>(path: string, options: { method?: string; body?: unk
 }
 
 /* ------------------------------------------------------------------ CDP client */
-
-interface CdpEvent {
-  method: string;
-  params: Record<string, unknown>;
-}
 
 class Cdp {
   private socket!: WebSocket;
