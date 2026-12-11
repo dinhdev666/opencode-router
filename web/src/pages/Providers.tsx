@@ -21,32 +21,13 @@ import { Field, Switch, TextInput } from '../components/ui/Input';
 import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useReadiness } from '../lib/readiness';
+import { successRateOf } from '../lib/stats-view';
 import { ApiError, api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
-import { formatCountdown, formatDuration, formatNumber, formatPercent, formatRelative } from '../lib/format';
+import { formatCountdown, formatDuration, formatNumber, formatPercent } from '../lib/format';
+import { RelativeTime } from '../lib/relative-time.js';
 import type { Provider, TestResult } from '../lib/types';
-
-interface ProviderForm {
-  id: string;
-  name: string;
-  baseUrl: string;
-  apiKey: string;
-  priority: string;
-  enabled: boolean;
-}
-
-const EMPTY_FORM: ProviderForm = { id: '', name: '', baseUrl: '', apiKey: '', priority: '0', enabled: true };
-
-function toForm(provider: Provider): ProviderForm {
-  return {
-    id: provider.id,
-    name: provider.name,
-    baseUrl: provider.baseUrl,
-    apiKey: '',
-    priority: String(provider.priority),
-    enabled: provider.enabled,
-  };
-}
+import { EMPTY_FORM, toForm, validate, type ProviderForm } from '../lib/provider-form.js';
 
 interface ProviderAction {
   id: string;
@@ -103,13 +84,8 @@ export function ProvidersPage(): ReactNode {
     setTestResult(null);
   };
 
-  const validate = (draft: ProviderForm): boolean => {
-    const next: Record<string, string> = {};
-    if (!draft.name.trim()) next.name = 'Name is required.';
-    if (!draft.baseUrl.trim()) next.baseUrl = 'Base URL is required.';
-    else if (!/^https?:\/\//i.test(draft.baseUrl.trim())) next.baseUrl = 'Base URL must start with http:// or https://';
-    if (!editingId && !draft.apiKey.trim()) next.apiKey = 'API key is required.';
-    if (draft.priority.trim() !== '' && !Number.isFinite(Number(draft.priority))) next.priority = 'Priority must be a number.';
+  const validateDraft = (draft: ProviderForm): boolean => {
+    const next = validate(draft, editingId !== null);
     setErrors(next);
     return Object.keys(next).length === 0;
   };
@@ -157,7 +133,7 @@ export function ProvidersPage(): ReactNode {
     // WEB-4: a click plus Enter (or a double click) in one tick must not send two PATCHes.
     if (savingRef.current) return;
     if (!form) return;
-    if (!validate(form)) return;
+    if (!validateDraft(form)) return;
     savingRef.current = true;
     setSaving(true);
     try {
@@ -324,7 +300,7 @@ export function ProvidersPage(): ReactNode {
         ) : (
           sorted.map((provider, index) => {
             const total = provider.successCount + provider.failureCount;
-            const successRate = total > 0 ? provider.successCount / total : 1;
+            const successRate = successRateOf(provider.successCount, provider.failureCount);
             const isBusy = busy?.id === provider.id;
             const testBusy = isBusy && busy?.kind === 'test';
             return (
@@ -645,19 +621,4 @@ function ProviderStatusNote({
   );
   if (!cooldownUntil) return fallback;
   return <ProviderCooldown cooldownUntil={cooldownUntil} fallback={fallback} />;
-}
-
-/** Relative timestamp that advances on its own slow interval (C-10). */
-function RelativeTime({
-  ts,
-  intervalMs = 30_000,
-  fallback = '—',
-}: {
-  ts: number | null | undefined;
-  intervalMs?: number;
-  fallback?: string;
-}): ReactNode {
-  const now = useNow(intervalMs);
-  if (!ts) return <>{fallback}</>;
-  return <>{formatRelative(ts, now)}</>;
 }

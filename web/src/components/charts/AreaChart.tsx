@@ -87,8 +87,6 @@ export interface AreaChartProps {
   formatLabel?: (t: number) => string;
   primaryLabel?: string;
   secondaryLabel?: string;
-  className?: string;
-  emptyHint?: string;
 }
 
 /**
@@ -102,8 +100,6 @@ export function AreaChart({
   formatLabel,
   primaryLabel = 'Requests',
   secondaryLabel = 'Errors',
-  className = '',
-  emptyHint = 'No traffic in this window yet',
   bucketMs,
 }: AreaChartProps): ReactNode {
   const [containerRef, width] = useElementWidth<HTMLDivElement>();
@@ -220,9 +216,9 @@ export function AreaChart({
   const hovered = hover !== null ? series[hover] ?? null : null;
 
   return (
-    <div ref={containerRef} className={`relative w-full ${className}`} style={{ height }}>
+    <div ref={containerRef} className="relative w-full" style={{ height }}>
       {series.length === 0 ? (
-        <div className="flex h-full items-center justify-center text-[12.5px] t-subtle">{emptyHint}</div>
+        <div className="flex h-full items-center justify-center text-[12.5px] t-subtle">No traffic in this window yet</div>
       ) : (
         <svg
           width="100%"

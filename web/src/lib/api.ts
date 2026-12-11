@@ -26,6 +26,7 @@ import type {
   SyncResult,
   TestResult,
 } from './types';
+import { downloadBlob } from './download.js';
 
 export const ADMIN_BASE = '/admin/api';
 
@@ -313,9 +314,6 @@ export const api = {
     prune(days: number): Promise<{ removed: number }> {
       return request<{ removed: number }>('/logs/prune', { method: 'POST', body: { days } });
     },
-    exportUrl(format: 'json' | 'csv', query: LogQuery = {}): string {
-      return absolute('/logs/export', { ...logQueryParams(query), format });
-    },
     /**
      * Downloads the export for the current filter through `fetch` so the
      * `X-Export-Truncated` header is readable: exports are capped at 500 rows and
@@ -328,16 +326,7 @@ export const api = {
       if (!response.ok) throw errorFrom(await readBody(response), response.status);
       const blob = await response.blob();
       const filename = filenameFromDisposition(response.headers.get('content-disposition'), `opencode-router-logs.${format}`);
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      link.rel = 'noopener';
-      document.body.append(link);
-      link.click();
-      link.remove();
-      // Revoke on the next macrotask so Safari has started the download.
-      window.setTimeout(() => URL.revokeObjectURL(url), 4_000);
+      downloadBlob(blob, filename);
       return { truncated: response.headers.get('x-export-truncated') === 'true', filename };
     },
   },

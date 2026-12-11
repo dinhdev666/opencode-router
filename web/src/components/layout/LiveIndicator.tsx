@@ -14,7 +14,6 @@ export function LiveIndicator({
   requestsLast60s,
   stats,
   className = '',
-  showThroughput = true,
 }: {
   mode: RealtimeMode;
   activeRequests: number;
@@ -25,7 +24,6 @@ export function LiveIndicator({
    */
   stats?: LiveStats | null;
   className?: string;
-  showThroughput?: boolean;
 }): ReactNode {
   // A slow tick keeps the freshness verdict honest even when no new frames arrive.
   const now = useNow(FRESHNESS_TICK_MS);
@@ -63,7 +61,7 @@ export function LiveIndicator({
         <span className="num t-fg">{formatNumber(activeRequests)}</span>
         <span className="hidden sm:inline">active</span>
       </span>
-      {showThroughput && typeof requestsLast60s === 'number' ? (
+      {typeof requestsLast60s === 'number' ? (
         <span className="hidden text-[12px] t-subtle md:inline num" title="Requests recorded in the trailing 60 seconds">
           {formatNumber(requestsLast60s)}/min
         </span>

@@ -11,8 +11,6 @@ import {
 import { CircleCheck, CircleX, Info, TriangleAlert, X } from 'lucide-react';
 import { TOAST_LIFETIME, nextToasts, type ToastTone } from '../../lib/toast-policy';
 
-export type { ToastTone };
-
 interface ToastItem {
   id: number;
   tone: ToastTone;

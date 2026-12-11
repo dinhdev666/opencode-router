@@ -4,7 +4,6 @@ import { formatCompact } from '../../lib/format';
 export interface DonutSlice {
   label: string;
   value: number;
-  color?: string;
 }
 
 const FALLBACK_COLORS = ['var(--fg)', 'var(--fg-muted)', 'var(--fg-subtle)', 'var(--border-strong)', 'var(--ok)', 'var(--warn)'];
@@ -15,14 +14,12 @@ export function Donut({
   thickness = 16,
   centerLabel = 'Total',
   formatValue = formatCompact,
-  className = '',
 }: {
   slices: DonutSlice[];
   size?: number;
   thickness?: number;
   centerLabel?: string;
   formatValue?: (value: number) => string;
-  className?: string;
 }): ReactNode {
   const [active, setActive] = useState<number | null>(null);
 
@@ -43,7 +40,7 @@ export function Donut({
         dashArray: `${length} ${Math.max(0, circumference - length)}`,
         dashOffset: -offset,
         fraction,
-        color: slice.color ?? FALLBACK_COLORS[index % FALLBACK_COLORS.length]!,
+        color: FALLBACK_COLORS[index % FALLBACK_COLORS.length]!,
       };
       offset += length;
       return segment;
@@ -53,7 +50,7 @@ export function Donut({
   const highlighted = active !== null ? slices[active] ?? null : null;
 
   return (
-    <div className={`flex items-center gap-5 ${className}`}>
+    <div className="flex items-center gap-5">
       <div className="relative flex-none" style={{ width: size, height: size }}>
         <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} role="group" aria-label="Distribution">
           <circle

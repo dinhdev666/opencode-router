@@ -8,7 +8,6 @@ export function SectionCard({
   children,
   className = '',
   bodyClassName = 'p-4',
-  footer,
 }: {
   title?: ReactNode;
   description?: ReactNode;
@@ -17,7 +16,6 @@ export function SectionCard({
   children: ReactNode;
   className?: string;
   bodyClassName?: string;
-  footer?: ReactNode;
 }): ReactNode {
   return (
     <section className={`panel overflow-hidden ${className}`}>
@@ -34,12 +32,36 @@ export function SectionCard({
         </header>
       ) : null}
       <div className={bodyClassName}>{children}</div>
-      {footer ? (
-        <footer className="px-4 py-3" style={{ borderTop: '1px solid var(--border)' }}>
-          {footer}
-        </footer>
-      ) : null}
     </section>
+  );
+}
+
+/**
+ * One compact stat card in the summary strip above a table (Keys / Models). Extracted so
+ * the two pages cannot drift; `tone` swaps the label colour, `valueClassName` the value
+ * size, and `hint` adds a second line under it.
+ */
+export function StatTile({
+  label,
+  value,
+  tone,
+  valueClassName = 'text-[22px] font-semibold tracking-[-0.03em] num',
+  hint,
+}: {
+  label: ReactNode;
+  value: ReactNode;
+  tone?: string;
+  valueClassName?: string;
+  hint?: ReactNode;
+}): ReactNode {
+  return (
+    <div className="panel p-4">
+      <p className="text-[11px] font-medium uppercase tracking-[0.12em] t-subtle">{label}</p>
+      <p className={`mt-1.5 ${valueClassName}`} style={tone ? { color: tone } : undefined}>
+        {value}
+      </p>
+      {hint ? <p className="hint mt-0.5 truncate">{hint}</p> : null}
+    </div>
   );
 }
 

@@ -1,21 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Boxes,
-  Check,
   Cpu,
   Pencil,
   Plus,
   RefreshCw,
-  Search,
   Sparkles,
   Trash2,
   Zap,
 } from 'lucide-react';
-import { PageHeader, SectionCard } from '../components/ui/Card';
+import { PageHeader, SectionCard, StatTile } from '../components/ui/Card';
 import { Button, IconButton } from '../components/ui/Button';
 import { Pill, SourcePill } from '../components/ui/Badge';
-import { Checkbox, Field, Select, Switch, TextInput } from '../components/ui/Input';
-import { CopyableId, Pagination, SegmentedControl } from '../components/ui/misc';
+import { Checkbox, Field, SearchInput, Select, Switch, TextInput } from '../components/ui/Input';
+import { CopyableId, TablePagination, SegmentedControl, TogglePills } from '../components/ui/misc';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
 import { ConfirmDialog, Modal } from '../components/ui/Modal';
 import { SetupBanner } from '../components/SetupBanner';
@@ -24,6 +22,7 @@ import { useReadiness } from '../lib/readiness';
 import { api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useDebounced, useResource } from '../lib/hooks';
 import { isAllSelected, pruneSelection } from '../lib/selection';
+import { clientPage, paginationPageCount } from '../lib/pagination.js';
 import { reconcileEnabledOverrides } from '../lib/model-overrides';
 import {
   EMPTY_FORM,
@@ -98,12 +97,9 @@ export function ModelsPage(): ReactNode {
     });
   }, [models, debouncedSearch, enabledFilter, sourceFilter, enabledOverrides]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const totalPages = paginationPageCount(filtered.length, pageSize);
   const safePage = Math.min(page, totalPages);
-  const pageRows = useMemo(
-    () => filtered.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filtered, safePage, pageSize],
-  );
+  const pageRows = useMemo(() => clientPage(filtered, page, pageSize), [filtered, page, pageSize]);
   const enabledCount = models.filter((model) => enabledOverrides[model.id] ?? model.enabled).length;
 
   // A15: the override outlives the PATCH response; it is dropped only once a refreshed
@@ -339,27 +335,18 @@ export function ModelsPage(): ReactNode {
       {resource.error ? <ErrorNote className="mb-4" message={resource.error.message} onRetry={resource.refresh} /> : null}
 
       <div className="mb-4 grid gap-3 sm:grid-cols-3">
-        <div className="panel p-4">
-          <p className="text-[11px] font-medium uppercase tracking-[0.12em] t-subtle">Catalog size</p>
-          <p className="mt-1.5 text-[22px] font-semibold tracking-[-0.03em] t-fg num">{formatNumber(models.length)}</p>
-        </div>
-        <div className="panel p-4">
-          <p className="text-[11px] font-medium uppercase tracking-[0.12em] t-subtle">Enabled</p>
-          <p className="mt-1.5 text-[22px] font-semibold tracking-[-0.03em] num" style={{ color: 'var(--ok)' }}>
-            {formatNumber(enabledCount)}
-          </p>
-        </div>
-        <div className="panel p-4">
-          <p className="text-[11px] font-medium uppercase tracking-[0.12em] t-subtle">Last sync</p>
-          <p className="mt-1.5 text-[15px] font-medium t-fg num">
-            {resource.data?.syncedAt ? formatRelative(resource.data.syncedAt) : 'never'}
-          </p>
-          <p className="hint mt-0.5 truncate">
-            {providerOptions.find((provider) => provider.id === resource.data?.syncProviderId)?.name ??
-              resource.data?.syncProviderId ??
-              'no provider synced yet'}
-          </p>
-        </div>
+        <StatTile label="Catalog size" value={formatNumber(models.length)} />
+        <StatTile label="Enabled" value={formatNumber(enabledCount)} tone="var(--ok)" />
+        <StatTile
+          label="Last sync"
+          value={resource.data?.syncedAt ? formatRelative(resource.data.syncedAt) : 'never'}
+          valueClassName="text-[15px] font-medium t-fg num"
+          hint={
+            providerOptions.find((provider) => provider.id === resource.data?.syncProviderId)?.name ??
+            resource.data?.syncProviderId ??
+            'no provider synced yet'
+          }
+        />
       </div>
 
       <SectionCard
@@ -369,19 +356,16 @@ export function ModelsPage(): ReactNode {
         bodyClassName="p-0"
         action={
           <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2" style={{ color: 'var(--fg-subtle)' }} aria-hidden />
-              <TextInput
-                className="!w-52 !pl-8"
-                placeholder="Search models…"
-                value={search}
-                aria-label="Search models"
-                onChange={(event) => {
-                  setSearch(event.target.value);
-                  setPage(1);
-                }}
-              />
-            </div>
+            <SearchInput
+              className="!w-52"
+              placeholder="Search models…"
+              value={search}
+              aria-label="Search models"
+              onChange={(event) => {
+                setSearch(event.target.value);
+                setPage(1);
+              }}
+            />
             <SegmentedControl
               options={[
                 { value: 'all', label: 'All' },
@@ -552,18 +536,16 @@ export function ModelsPage(): ReactNode {
                 </tbody>
               </table>
             </div>
-            <div className="px-4 py-3" style={{ borderTop: '1px solid var(--border)' }}>
-              <Pagination
-                page={safePage}
-                pageSize={pageSize}
-                total={filtered.length}
-                onPageChange={setPage}
-                onPageSizeChange={(size) => {
-                  setPageSize(size);
-                  setPage(1);
-                }}
-              />
-            </div>
+            <TablePagination
+              page={safePage}
+              pageSize={pageSize}
+              total={filtered.length}
+              onPageChange={setPage}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setPage(1);
+              }}
+            />
           </>
         )}
       </SectionCard>
@@ -656,43 +638,21 @@ export function ModelsPage(): ReactNode {
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
                 <div>
                   <p className="text-[11.5px] font-medium t-muted">Input modalities</p>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {IO_MODALITIES.map((modality) => {
-                      const active = form.input.includes(modality);
-                      return (
-                        <button
-                          key={`input-${modality}`}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => setForm({ ...form, input: toggleValue(form.input, modality) })}
-                          className={`pill cursor-pointer ${active ? 'pill-accent' : ''}`}
-                        >
-                          {active ? <Check className="h-3 w-3" aria-hidden /> : null}
-                          {modality}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <TogglePills
+                    options={IO_MODALITIES}
+                    selected={form.input}
+                    onToggle={(modality) => setForm({ ...form, input: toggleValue(form.input, modality) })}
+                    keyPrefix="input"
+                  />
                 </div>
                 <div>
                   <p className="text-[11.5px] font-medium t-muted">Output modalities</p>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {IO_MODALITIES.map((modality) => {
-                      const active = form.output.includes(modality);
-                      return (
-                        <button
-                          key={`output-${modality}`}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => setForm({ ...form, output: toggleValue(form.output, modality) })}
-                          className={`pill cursor-pointer ${active ? 'pill-accent' : ''}`}
-                        >
-                          {active ? <Check className="h-3 w-3" aria-hidden /> : null}
-                          {modality}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <TogglePills
+                    options={IO_MODALITIES}
+                    selected={form.output}
+                    onToggle={(modality) => setForm({ ...form, output: toggleValue(form.output, modality) })}
+                    keyPrefix="output"
+                  />
                 </div>
               </div>
             </div>
@@ -709,23 +669,13 @@ export function ModelsPage(): ReactNode {
               {form.reasoningSupported ? (
                 <div className="mt-3">
                   <p className="text-[11.5px] font-medium t-muted">Supported efforts</p>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {EFFORT_LEVELS.map((effort) => {
-                      const active = form.efforts.includes(effort);
-                      return (
-                        <button
-                          key={effort}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => setForm(withEfforts(form, toggleValue(form.efforts, effort)))}
-                          className={`pill cursor-pointer ${active ? 'pill-accent' : ''}`}
-                        >
-                          {active ? <Check className="h-3 w-3" aria-hidden /> : null}
-                          {effort}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <TogglePills
+                    options={EFFORT_LEVELS}
+                    selected={form.efforts}
+                    onToggle={(effort) => setForm(withEfforts(form, toggleValue(form.efforts, effort)))}
+                    keyPrefix="effort"
+                    keyFor={(effort) => effort}
+                  />
                   {errors.efforts ? <p className="field-error mt-1.5">{errors.efforts}</p> : null}
                   <div className="mt-3">
                     <Field

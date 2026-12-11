@@ -1,23 +1,20 @@
 import { useMemo, useRef, useState, type ReactNode } from 'react';
-import { KeyRound, Pencil, Plus, RefreshCw, RotateCcw, Search, ShieldOff, Trash2, TriangleAlert } from 'lucide-react';
-import { PageHeader, SectionCard } from '../components/ui/Card';
+import { KeyRound, Pencil, Plus, RefreshCw, RotateCcw, ShieldOff, Trash2, TriangleAlert } from 'lucide-react';
+import { PageHeader, SectionCard, StatTile } from '../components/ui/Card';
 import { Button, IconButton } from '../components/ui/Button';
 import { EnabledPill, Pill } from '../components/ui/Badge';
-import { CopyButton, CopyableId, Pagination } from '../components/ui/misc';
+import { CopyButton, CopyableId, TablePagination } from '../components/ui/misc';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
 import { ConfirmDialog, Modal } from '../components/ui/Modal';
-import { Field, TextArea, TextInput } from '../components/ui/Input';
+import { Field, SearchInput, TextArea, TextInput } from '../components/ui/Input';
 import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useResource, useNow } from '../lib/hooks';
 import { formatNumber, formatRelative } from '../lib/format';
-import type { ApiKey, ApiKeyLimitsInput } from '../lib/types';
-
-/** C3: the server caps, mirrored so the form can fail fast with the same wording. */
-const MAX_RATE_LIMIT_RPM = 100_000;
-const MAX_ALLOWED_MODELS = 200;
-const MAX_ALLOWED_MODEL_CHARS = 200;
+import { clientPage, paginationPageCount } from '../lib/pagination.js';
+import { limitsFromFields, modelsToText } from '../lib/key-form.js';
+import type { ApiKey } from '../lib/types';
 
 type PendingAction =
   | { kind: 'revoke'; key: ApiKey }
@@ -25,67 +22,88 @@ type PendingAction =
   | { kind: 'delete'; key: ApiKey }
   | null;
 
-/** Splits the allowlist textarea into exact model ids (one per line, blank lines dropped). */
-function modelsFromText(value: string): string[] {
-  return value
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-}
-
-/** Renders the allowlist textarea for a key's stored list. */
-function modelsToText(models: readonly string[] | undefined): string {
-  return (models ?? []).join('\n');
-}
-
 /**
- * C3: parses the request budget. Kept per-field so a rejected rate limit is reported by the
- * rate-limit field alone instead of marking the whole form invalid.
+ * The three limit/identity fields of the **edit** modal. Defined in this file because
+ * `web-a11y.test.ts` pins the `error`/`invalid` wiring to `pages/Keys.tsx`.
+ *
+ * The create modal keeps its own inline block: the suite pins four error-slot literals that
+ * a single parameterised copy cannot reproduce verbatim — the create spelling
+ * (`error={rateLimitError}` / `error={modelsError}`) and the edit spelling
+ * (`error={editRateLimitError}` / `error={editModelsError}`) would both have to survive in
+ * one component, and the create block is the only place the former pair can live.
  */
-function parseRateLimitField(rateLimit: string): { rateLimitRpm: number } | { error: string } {
-  const raw = rateLimit.trim();
-  if (raw === '') return { rateLimitRpm: 0 };
-  if (!/^\d+$/.test(raw)) return { error: 'Requests per minute must be a whole number (0 = unlimited).' };
-  const rateLimitRpm = Number(raw);
-  if (rateLimitRpm > MAX_RATE_LIMIT_RPM) {
-    return { error: `Requests per minute must be between 0 and ${MAX_RATE_LIMIT_RPM}.` };
-  }
-  return { rateLimitRpm };
-}
-
-/** C3: parses the model allowlist; an empty list means every model. */
-function parseAllowedModelsField(modelsText: string): { allowedModels: string[] } | { error: string } {
-  const allowedModels = modelsFromText(modelsText);
-  if (allowedModels.length > MAX_ALLOWED_MODELS) {
-    return { error: `List at most ${MAX_ALLOWED_MODELS} model ids.` };
-  }
-  const tooLong = allowedModels.find((model) => model.length > MAX_ALLOWED_MODEL_CHARS);
-  if (tooLong !== undefined) {
-    return { error: `Every model id must be at most ${MAX_ALLOWED_MODEL_CHARS} characters.` };
-  }
-  return { allowedModels };
-}
-
-/**
- * C3: validates both limit fields for the create and edit forms and builds the API payload.
- * Reports an error per field so each `<Field>` binds its own description node (C-08).
- */
-function limitsFromFields(
-  rateLimit: string,
-  modelsText: string,
-): { limits: Required<ApiKeyLimitsInput>; errors: { rateLimit?: string; allowedModels?: string } } {
-  const rate = parseRateLimitField(rateLimit);
-  const models = parseAllowedModelsField(modelsText);
-  return {
-    limits: {
-      rateLimitRpm: 'error' in rate ? 0 : rate.rateLimitRpm,
-      allowedModels: 'error' in models ? [] : models.allowedModels,
-    },
-    errors: {
-      ...('error' in rate ? { rateLimit: rate.error } : {}),
-      ...('error' in models ? { allowedModels: models.error } : {}),
-    },
-  };
+function KeyFieldsForm({
+  nameId,
+  rateLimitId,
+  modelsId,
+  name,
+  rateLimit,
+  models,
+  editNameError,
+  editRateLimitError,
+  editModelsError,
+  onNameChange,
+  onRateLimitChange,
+  onModelsChange,
+}: {
+  nameId: string;
+  rateLimitId: string;
+  modelsId: string;
+  name: string;
+  rateLimit: string;
+  models: string;
+  editNameError: string | null;
+  editRateLimitError: string | null;
+  editModelsError: string | null;
+  onNameChange: (value: string) => void;
+  onRateLimitChange: (value: string) => void;
+  onModelsChange: (value: string) => void;
+}): ReactNode {
+  return (
+    <div className="space-y-4">
+      <Field label="Key name" htmlFor={nameId} required error={editNameError}>
+        <TextInput
+          id={nameId}
+          value={name}
+          autoFocus
+          invalid={Boolean(editNameError)}
+          onChange={(event) => onNameChange(event.target.value)}
+        />
+      </Field>
+      <Field
+        label="Request limit"
+        htmlFor={rateLimitId}
+        error={editRateLimitError}
+        hint="Requests per minute for this key. Leave empty for unlimited."
+      >
+        <TextInput
+          id={rateLimitId}
+          inputMode="numeric"
+          mono
+          value={rateLimit}
+          placeholder="0"
+          invalid={Boolean(editRateLimitError)}
+          onChange={(event) => onRateLimitChange(event.target.value)}
+        />
+      </Field>
+      <Field
+        label="Model allowlist"
+        htmlFor={modelsId}
+        error={editModelsError}
+        hint="One exact model id per line. Leave empty to allow every model."
+      >
+        <TextArea
+          id={modelsId}
+          rows={4}
+          mono
+          value={models}
+          placeholder={'opencode/flint-40b-free\nopencode/hy4-flash-free'}
+          invalid={Boolean(editModelsError)}
+          onChange={(event) => onModelsChange(event.target.value)}
+        />
+      </Field>
+    </div>
+  );
 }
 
 export function KeysPage(): ReactNode {
@@ -137,9 +155,9 @@ export function KeysPage(): ReactNode {
     );
   }, [keys, search]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const totalPages = paginationPageCount(filtered.length, pageSize);
   const safePage = Math.min(page, totalPages);
-  const pageRows = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const pageRows = clientPage(filtered, page, pageSize);
   const activeCount = keys.filter((key) => key.enabled && !key.revokedAt).length;
 
   const create = async (): Promise<void> => {
@@ -289,22 +307,12 @@ export function KeysPage(): ReactNode {
       {resource.error ? <ErrorNote className="mb-4" message={resource.error.message} onRetry={resource.refresh} /> : null}
 
       <div className="mb-4 grid gap-3 sm:grid-cols-3">
-        <div className="panel p-4">
-          <p className="text-[11px] font-medium uppercase tracking-[0.12em] t-subtle">Total keys</p>
-          <p className="mt-1.5 text-[22px] font-semibold tracking-[-0.03em] t-fg num">{formatNumber(keys.length)}</p>
-        </div>
-        <div className="panel p-4">
-          <p className="text-[11px] font-medium uppercase tracking-[0.12em] t-subtle">Active</p>
-          <p className="mt-1.5 text-[22px] font-semibold tracking-[-0.03em] num" style={{ color: 'var(--ok)' }}>
-            {formatNumber(activeCount)}
-          </p>
-        </div>
-        <div className="panel p-4">
-          <p className="text-[11px] font-medium uppercase tracking-[0.12em] t-subtle">Requests served</p>
-          <p className="mt-1.5 text-[22px] font-semibold tracking-[-0.03em] t-fg num">
-            {formatNumber(keys.reduce((sum, key) => sum + key.requestCount, 0))}
-          </p>
-        </div>
+        <StatTile label="Total keys" value={formatNumber(keys.length)} />
+        <StatTile label="Active" value={formatNumber(activeCount)} tone="var(--ok)" />
+        <StatTile
+          label="Requests served"
+          value={formatNumber(keys.reduce((sum, key) => sum + key.requestCount, 0))}
+        />
       </div>
 
       <SectionCard
@@ -312,19 +320,16 @@ export function KeysPage(): ReactNode {
         description={`${filtered.length} of ${keys.length} shown`}
         icon={<KeyRound className="h-4 w-4" aria-hidden />}
         action={
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2" style={{ color: 'var(--fg-subtle)' }} aria-hidden />
-            <TextInput
-              className="!w-56 !pl-8"
-              placeholder="Search name, prefix, id…"
-              value={search}
-              onChange={(event) => {
-                setSearch(event.target.value);
-                setPage(1);
-              }}
-              aria-label="Search keys"
-            />
-          </div>
+          <SearchInput
+            className="!w-56"
+            placeholder="Search name, prefix, id…"
+            value={search}
+            onChange={(event) => {
+              setSearch(event.target.value);
+              setPage(1);
+            }}
+            aria-label="Search keys"
+          />
         }
         bodyClassName="p-0"
       >
@@ -461,18 +466,16 @@ export function KeysPage(): ReactNode {
                 </tbody>
               </table>
             </div>
-            <div className="px-4 py-3" style={{ borderTop: '1px solid var(--border)' }}>
-              <Pagination
-                page={safePage}
-                pageSize={pageSize}
-                total={filtered.length}
-                onPageChange={setPage}
-                onPageSizeChange={(size) => {
-                  setPageSize(size);
-                  setPage(1);
-                }}
-              />
-            </div>
+            <TablePagination
+              page={safePage}
+              pageSize={pageSize}
+              total={filtered.length}
+              onPageChange={setPage}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setPage(1);
+              }}
+            />
           </>
         )}
       </SectionCard>
@@ -611,58 +614,29 @@ export function KeysPage(): ReactNode {
           </>
         }
       >
-        <div className="space-y-4">
-          <Field label="Key name" htmlFor="key-rename" required error={editNameError}>
-            <TextInput
-              id="key-rename"
-              value={editName}
-              autoFocus
-              invalid={Boolean(editNameError)}
-              onChange={(event) => {
-                setEditName(event.target.value);
-                setEditNameError(null);
-              }}
-            />
-          </Field>
-          <Field
-            label="Request limit"
-            htmlFor="key-edit-rate-limit"
-            error={editRateLimitError}
-            hint="Requests per minute for this key. Leave empty for unlimited."
-          >
-            <TextInput
-              id="key-edit-rate-limit"
-              inputMode="numeric"
-              mono
-              value={editRateLimit}
-              placeholder="0"
-              invalid={Boolean(editRateLimitError)}
-              onChange={(event) => {
-                setEditRateLimit(event.target.value);
-                setEditRateLimitError(null);
-              }}
-            />
-          </Field>
-          <Field
-            label="Model allowlist"
-            htmlFor="key-edit-models"
-            error={editModelsError}
-            hint="One exact model id per line. Leave empty to allow every model."
-          >
-            <TextArea
-              id="key-edit-models"
-              rows={4}
-              mono
-              value={editModels}
-              placeholder={'opencode/flint-40b-free\nopencode/hy4-flash-free'}
-              invalid={Boolean(editModelsError)}
-              onChange={(event) => {
-                setEditModels(event.target.value);
-                setEditModelsError(null);
-              }}
-            />
-          </Field>
-        </div>
+        <KeyFieldsForm
+          nameId="key-rename"
+          rateLimitId="key-edit-rate-limit"
+          modelsId="key-edit-models"
+          name={editName}
+          rateLimit={editRateLimit}
+          models={editModels}
+          editNameError={editNameError}
+          editRateLimitError={editRateLimitError}
+          editModelsError={editModelsError}
+          onNameChange={(value) => {
+            setEditName(value);
+            setEditNameError(null);
+          }}
+          onRateLimitChange={(value) => {
+            setEditRateLimit(value);
+            setEditRateLimitError(null);
+          }}
+          onModelsChange={(value) => {
+            setEditModels(value);
+            setEditModelsError(null);
+          }}
+        />
       </Modal>
 
       <ConfirmDialog

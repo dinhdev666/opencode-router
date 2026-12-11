@@ -48,3 +48,17 @@ export function paginationPageCount(
   }
   return Math.max(1, Math.ceil(total / pageSize));
 }
+
+/**
+ * The rows of `page` for a table that holds its whole result set in memory (Keys, Models).
+ *
+ * Identical arithmetic to the three inlined copies it replaces: the page count is
+ * `ceil(rows.length / pageSize)` floored at 1, the requested page is clamped into it, and
+ * the slice is `[(page - 1) * pageSize, page * pageSize)`. Clamping keeps a page that a
+ * filter just shrank from rendering an empty body.
+ */
+export function clientPage<T>(rows: readonly T[], page: number, pageSize: number): T[] {
+  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const safePage = Math.min(page, pageCount);
+  return rows.slice((safePage - 1) * pageSize, safePage * pageSize);
+}

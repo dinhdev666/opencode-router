@@ -28,7 +28,8 @@ import { SetupBanner } from '../components/SetupBanner';
 import { useReadiness, useRealtimeState } from '../lib/readiness';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { api } from '../lib/api';
-import { isSuccessRatePlaceholder, successRateValue } from '../lib/stats-view';
+import { isSuccessRatePlaceholder, successRateOf, successRateValue } from '../lib/stats-view';
+import { RelativeTime } from '../lib/relative-time.js';
 import { mergeSeries as mergeSeriesLib } from '../lib/overview-series';
 import { DEFAULT_LOG_FILTERS, logsHref, type LogFilters } from '../lib/log-filter';
 import {
@@ -37,7 +38,6 @@ import {
   formatDuration,
   formatNumber,
   formatPercent,
-  formatRelative,
   formatTokens,
   surfaceLabel,
 } from '../lib/format';
@@ -308,8 +308,7 @@ export function OverviewPage(): ReactNode {
           ) : (
             <ul className="space-y-1">
               {healthProviders.map((provider) => {
-                const total = provider.successCount + provider.failureCount;
-                const rate = total > 0 ? provider.successCount / total : 1;
+                const rate = successRateOf(provider.successCount, provider.failureCount);
                 return (
                   <li key={provider.id} className="rounded-lg px-2 py-2 transition-colors hover:bg-[var(--accent-soft)]">
                     <div className="flex items-center justify-between gap-2">
@@ -535,10 +534,4 @@ function ProviderHealthBadge({
     return <span className="pill pill-warn num">cooldown {formatCountdown(cooldownUntil, now)}</span>;
   }
   return <span className="text-[10.5px] t-subtle num">{formatPercent(successRate)} ok</span>;
-}
-
-/** Relative timestamp that advances on its own slow interval (C-10). */
-function RelativeTime({ ts, intervalMs = 30_000 }: { ts: number | null | undefined; intervalMs?: number }): ReactNode {
-  const now = useNow(intervalMs);
-  return <>{formatRelative(ts, now)}</>;
 }
