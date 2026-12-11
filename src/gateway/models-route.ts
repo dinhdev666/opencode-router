@@ -3,6 +3,7 @@ import type { IncomingHttpHeaders } from 'node:http';
 import type { AppContext } from '../core/context.js';
 import type { ModelRow, Surface } from '../types.js';
 import { ApiError } from '../util/errors.js';
+import { MAX_MODEL_ID_CHARS } from '../util/models.js';
 import { sendApiError } from './errors.js';
 import { recordRequestLog } from './logging.js';
 import { gatewayState } from './preauth.js';
@@ -145,6 +146,9 @@ export function registerModelsRoutes(app: FastifyInstance, ctx: AppContext): voi
   app.get('/v1/models/*', async (request: FastifyRequest, reply: FastifyReply) => {
     const params = request.params as { '*': string };
     const requestedId = (params['*'] ?? '').trim();
+    // B03: this id is persisted in `request_logs.model`, so an over-long path segment is
+    // clamped to the shared cap before it reaches the log (the lookup below is unaffected).
+    const loggedId = requestedId.slice(0, MAX_MODEL_ID_CHARS);
     const model = requestedId.length > 0 ? ctx.repo.getModel(requestedId) : null;
     // P11: a model outside the key's allowlist answers the same 404 as a missing or
     // disabled one, so the response never reveals that the model exists but is forbidden.
@@ -152,10 +156,10 @@ export function registerModelsRoutes(app: FastifyInstance, ctx: AppContext): voi
     if (!model || !model.enabled || !allowed) {
       const error = new ApiError(
         'not_found_error',
-        `The model "${requestedId}" does not exist or is not enabled. Add or enable it in the dashboard (Models tab).`,
+        `The model "${loggedId}" does not exist or is not enabled. Add or enable it in the dashboard (Models tab).`,
         { code: 'model_not_found', param: 'model' },
       );
-      finishModelsRequest(ctx, request, reply, { status: error.status, ok: false, model: requestedId, error });
+      finishModelsRequest(ctx, request, reply, { status: error.status, ok: false, model: loggedId, error });
       return;
     }
     finishModelsRequest(ctx, request, reply, { status: 200, ok: true, model: model.id });

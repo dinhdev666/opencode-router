@@ -28,3 +28,23 @@ export function pageSizeOptions(presets: ReadonlyArray<number>, pageSize: number
   if (usable.includes(pageSize)) return usable;
   return [...usable, pageSize].sort((a, b) => a - b);
 }
+
+/**
+ * Number of pages the widget may navigate to. Callers whose server caps the offset window
+ * (Logs) pass their own clamped count; without it the widget derived `ceil(total / pageSize)`
+ * from a raw total and offered pages the admin API can never serve.
+ *
+ * A finite override always wins over the total — it is the caller's authoritative bound. A
+ * malformed one is ignored rather than trusted, and the result is never below 1, so the
+ * control always renders a usable "page / count" and never disables every control.
+ */
+export function paginationPageCount(
+  total: number,
+  pageSize: number,
+  override?: number | null,
+): number {
+  if (override !== undefined && override !== null && Number.isFinite(override)) {
+    return Math.max(1, Math.floor(override));
+  }
+  return Math.max(1, Math.ceil(total / pageSize));
+}

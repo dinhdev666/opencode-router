@@ -48,6 +48,11 @@ function toForm(provider: Provider): ProviderForm {
   };
 }
 
+interface ProviderAction {
+  id: string;
+  kind: 'toggle' | 'test' | 'sync' | 'delete';
+}
+
 export function ProvidersPage(): ReactNode {
   useDocumentTitle('Providers · OpenCode Router');
   const toast = useToast();
@@ -60,12 +65,16 @@ export function ProvidersPage(): ReactNode {
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
   const [testing, setTesting] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState<ProviderAction | null>(null);
   const [pendingDelete, setPendingDelete] = useState<Provider | null>(null);
   /** WEB-4: in-flight ref so a same-tick double submit cannot PATCH/POST twice. */
   const savingRef = useRef(false);
-  /** A19: same-tick double dispatch guard for the row test/delete actions. */
-  const actionRef = useRef(false);
+  /**
+   * A19: same-tick double dispatch guard keyed by provider + action. A single boolean made
+   * an unrelated row action (e.g. Delete while Test runs) silently do nothing, while a
+   * per-row guard still rejects the second click that would re-send the same stale PATCH.
+   */
+  const actionRef = useRef<string | null>(null);
 
   const providers = resource.data?.providers ?? [];
   const sorted = useMemo(
@@ -193,23 +202,31 @@ export function ProvidersPage(): ReactNode {
   };
 
   const toggleEnabled = async (provider: Provider): Promise<void> => {
-    setBusy(provider.id);
+    // The render closure can hold a stale `provider.enabled` while a PATCH is in flight, so
+    // the next state is derived from the last confirmed payload (falling back to the row).
+    const confirmed = resource.data?.providers.find((row) => row.id === provider.id);
+    const current = confirmed ?? provider;
+    const next = !current.enabled;
+    if (actionRef.current === `toggle:${provider.id}`) return;
+    actionRef.current = `toggle:${provider.id}`;
+    setBusy({ id: provider.id, kind: 'toggle' });
     try {
-      await api.providers.update(provider.id, { enabled: !provider.enabled });
+      await api.providers.update(provider.id, { enabled: next });
       resource.refresh();
       refreshReadiness();
-      toast.success(provider.enabled ? 'Provider disabled' : 'Provider enabled', provider.name);
+      toast.success(next ? 'Provider enabled' : 'Provider disabled', current.name);
     } catch (cause) {
       toast.error('Update failed', extractErrorMessage(cause));
     } finally {
+      actionRef.current = null;
       setBusy(null);
     }
   };
 
   const testProvider = async (provider: Provider): Promise<void> => {
-    if (actionRef.current) return;
-    actionRef.current = true;
-    setBusy(provider.id);
+    if (actionRef.current === `test:${provider.id}`) return;
+    actionRef.current = `test:${provider.id}`;
+    setBusy({ id: provider.id, kind: 'test' });
     try {
       const result = await api.providers.test(provider.id);
       resource.refresh();
@@ -218,13 +235,15 @@ export function ProvidersPage(): ReactNode {
     } catch (cause) {
       toast.error('Test failed', extractErrorMessage(cause));
     } finally {
-      actionRef.current = false;
+      actionRef.current = null;
       setBusy(null);
     }
   };
 
   const syncModels = async (provider: Provider): Promise<void> => {
-    setBusy(provider.id);
+    if (actionRef.current === `sync:${provider.id}`) return;
+    actionRef.current = `sync:${provider.id}`;
+    setBusy({ id: provider.id, kind: 'sync' });
     try {
       const result = await api.providers.syncModels(provider.id);
       resource.refresh();
@@ -236,15 +255,16 @@ export function ProvidersPage(): ReactNode {
     } catch (cause) {
       toast.error('Sync failed', extractErrorMessage(cause));
     } finally {
+      actionRef.current = null;
       setBusy(null);
     }
   };
 
   const remove = async (): Promise<void> => {
-    if (actionRef.current) return;
     if (!pendingDelete) return;
-    actionRef.current = true;
-    setBusy(pendingDelete.id);
+    if (actionRef.current === `delete:${pendingDelete.id}`) return;
+    actionRef.current = `delete:${pendingDelete.id}`;
+    setBusy({ id: pendingDelete.id, kind: 'delete' });
     try {
       await api.providers.remove(pendingDelete.id);
       toast.success('Provider removed', pendingDelete.name);
@@ -254,7 +274,7 @@ export function ProvidersPage(): ReactNode {
     } catch (cause) {
       toast.error('Delete failed', extractErrorMessage(cause));
     } finally {
-      actionRef.current = false;
+      actionRef.current = null;
       setBusy(null);
     }
   };
@@ -305,7 +325,8 @@ export function ProvidersPage(): ReactNode {
           sorted.map((provider, index) => {
             const total = provider.successCount + provider.failureCount;
             const successRate = total > 0 ? provider.successCount / total : 1;
-            const isBusy = busy === provider.id;
+            const isBusy = busy?.id === provider.id;
+            const testBusy = isBusy && busy?.kind === 'test';
             return (
               <section
                 key={provider.id}
@@ -364,7 +385,8 @@ export function ProvidersPage(): ReactNode {
                     size="sm"
                     variant="secondary"
                     icon={<FlaskConical className="h-3.5 w-3.5" aria-hidden />}
-                    loading={isBusy}
+                    loading={testBusy}
+                    disabled={isBusy}
                     onClick={() => void testProvider(provider)}
                   >
                     Test
@@ -378,7 +400,13 @@ export function ProvidersPage(): ReactNode {
                   >
                     Sync models
                   </Button>
-                  <Button size="sm" variant="ghost" icon={<Pencil className="h-3.5 w-3.5" aria-hidden />} onClick={() => openEdit(provider)}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={<Pencil className="h-3.5 w-3.5" aria-hidden />}
+                    disabled={isBusy}
+                    onClick={() => openEdit(provider)}
+                  >
                     Edit
                   </Button>
                   <Button
@@ -393,6 +421,7 @@ export function ProvidersPage(): ReactNode {
                     label="Delete provider"
                     size="sm"
                     icon={<Trash2 className="h-3.5 w-3.5" />}
+                    disabled={isBusy}
                     onClick={() => setPendingDelete(provider)}
                   />
                 </footer>
@@ -571,7 +600,7 @@ export function ProvidersPage(): ReactNode {
           </>
         }
         confirmLabel="Delete provider"
-        loading={busy === pendingDelete?.id}
+        loading={busy?.kind === 'delete' && busy.id === pendingDelete?.id}
         onCancel={() => setPendingDelete(null)}
         onConfirm={() => void remove()}
       />

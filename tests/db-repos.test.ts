@@ -114,6 +114,35 @@ describe('repo: stats', () => {
     expect(stats.totals.p50LatencyMs).toBe(30);
     expect(stats.totals.p95LatencyMs).toBe(50);
   });
+
+  it('B02: aligns the window start to the bucket grid so the oldest bucket is whole', () => {
+    // The series `GROUP BY` buckets on `floor(ts / bucketMs) * bucketMs`. A raw
+    // `Date.now() - windowMs` start lands mid-bucket, so that bucket only aggregated its
+    // remainder: a log written *before* the window began still landed in the first bucket
+    // (it shares the bucket start) and the trailing-edge chart showed a phantom dip.
+    vi.useFakeTimers();
+    // Deliberately off-grid instant: 10:00:37 with a 60 s bucket, so the raw window start is
+    // 09:00:37 while the grid start is 09:00:00.
+    const now = 1_700_000_000_000 + 37_000;
+    vi.setSystemTime(now);
+    const windowMs = 3_600_000;
+    const bucketMs = 60_000;
+    const gridStart = Math.floor((now - windowMs) / bucketMs) * bucketMs;
+    // Inside the window.
+    db.repo.insertLog(makeLog({ id: 'in-window', ts: now - 30_000 }));
+    // 20 s before the raw window start, but inside the aligned oldest bucket.
+    db.repo.insertLog(makeLog({ id: 'in-aligned-bucket', ts: now - windowMs - 20_000 }));
+    // 20 s before the aligned bucket starts: outside the real window entirely.
+    db.repo.insertLog(makeLog({ id: 'out-of-window', ts: gridStart - 20_000 }));
+
+    const stats = db.repo.statsOverview(windowMs, bucketMs, 0);
+    expect(stats.totals.requests).toBe(2);
+    expect(stats.series.map((point) => point.requests)).toEqual([1, 1]);
+    expect(stats.series[0]!.t).toBe(gridStart);
+    expect(stats.series.every((point) => point.t % bucketMs === 0)).toBe(true);
+    // The whole point: the series and the totals describe the same window.
+    expect(stats.series.reduce((sum, point) => sum + point.requests, 0)).toBe(stats.totals.requests);
+  });
 });
 
 describe('repo: recentCounts (A10)', () => {
@@ -576,6 +605,29 @@ describe('repo: provider failure cooldown (GW-15)', () => {
     db.repo.recordProviderFailure('net', null, 'unreachable', 60_000);
     expect(db.repo.getProvider('net')?.status).toBe('error');
     expect(db.repo.getProvider('net')?.cooldownUntil).toBeGreaterThan(Date.now());
+  });
+
+  it('B13: clears only a lapsed cooldown, never a fresh one written while a probe ran', () => {
+    db.repo.createProvider({ id: 'p13', name: 'p13', baseUrl: 'http://x/v1', apiKey: 'k' });
+    // A lapsed cooldown: the recovery probe's target.
+    db.repo.recordProviderFailure('p13', 429, 'slow down', -1_000);
+    const lapsed = db.repo.getProvider('p13')!;
+    expect(lapsed.cooldownUntil).not.toBeNull();
+    expect(lapsed.cooldownUntil!).toBeLessThanOrEqual(Date.now());
+    expect(db.repo.clearLapsedProviderCooldown('p13')).toBe(true);
+    expect(db.repo.getProvider('p13')).toMatchObject({ status: 'ok', cooldownUntil: null, lastError: null });
+    // A second clear is a no-op (nothing lapsed is left), so no duplicate event can be emitted.
+    expect(db.repo.clearLapsedProviderCooldown('p13')).toBe(false);
+
+    // The race the fix closes: the probe started while the cooldown was lapsed, then a real
+    // client failure wrote a *newer* deadline. The conditional clear must leave it alone.
+    db.repo.recordProviderFailure('p13', 429, 'slow down', 60_000);
+    const fresh = db.repo.getProvider('p13')!;
+    expect(db.repo.clearLapsedProviderCooldown('p13')).toBe(false);
+    expect(db.repo.getProvider('p13')).toMatchObject({
+      cooldownUntil: fresh.cooldownUntil,
+      lastError: 'slow down',
+    });
   });
 });
 

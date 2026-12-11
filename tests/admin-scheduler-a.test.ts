@@ -54,11 +54,14 @@ interface FakeRepo {
   providers: ProviderRow[];
   settings: Record<string, string>;
   updates: Array<{ id: string; patch: Record<string, unknown> }>;
+  /** B13: ids whose lapsed cooldown the recovery probe actually cleared. */
+  cleared: string[];
   getBool(key: string): boolean;
   getInt(key: string, fallback: number): number;
   listProviders(): ProviderRow[];
   purgeExpiredSessions(): void;
   updateProvider(id: string, patch: Record<string, unknown>): void;
+  clearLapsedProviderCooldown(id: string): boolean;
 }
 
 interface FakeHarness {
@@ -74,6 +77,7 @@ function makeHarness(providers: ProviderRow[], settings: Record<string, string> 
     providers,
     settings: stored,
     updates: [],
+    cleared: [],
     getBool(key) {
       return stored[key] === 'true';
     },
@@ -89,6 +93,14 @@ function makeHarness(providers: ProviderRow[], settings: Record<string, string> 
       repo.updates.push({ id, patch });
       const row = repo.providers.find((candidate) => candidate.id === id);
       if (row) Object.assign(row, patch);
+    },
+    // B13: the scheduler clears a lapsed cooldown through this conditional write.
+    clearLapsedProviderCooldown(id) {
+      const row = repo.providers.find((candidate) => candidate.id === id);
+      if (!row || row.cooldownUntil === null || row.cooldownUntil > Date.now()) return false;
+      repo.cleared.push(id);
+      Object.assign(row, { cooldownUntil: null, status: 'ok' });
+      return true;
     },
   };
   const ctx = {
@@ -134,8 +146,8 @@ describe('A3 recovery selection', () => {
     await vi.advanceTimersByTimeAsync(5_000);
 
     expect(sync.probes.map((probe) => probe.providerId)).toEqual(['error-expired', 'cooldown-expired']);
-    // A successful probe clears the cooldown and reports the recovery.
-    expect(harness.repo.updates.map((update) => update.id)).toEqual(['error-expired', 'cooldown-expired']);
+    // A successful probe clears the (lapsed) cooldown and reports the recovery.
+    expect(harness.repo.cleared).toEqual(['error-expired', 'cooldown-expired']);
     expect(harness.emitted).toEqual(['error-expired', 'cooldown-expired']);
   });
 
@@ -146,7 +158,8 @@ describe('A3 recovery selection', () => {
 
     await vi.advanceTimersByTimeAsync(5_000);
 
-    expect(harness.repo.updates).toEqual([{ id: 'p1', patch: { cooldownUntil: null, status: 'ok' } }]);
+    expect(harness.repo.cleared).toEqual(['p1']);
+    expect(harness.repo.providers[0]).toMatchObject({ status: 'ok', cooldownUntil: null });
   });
 });
 

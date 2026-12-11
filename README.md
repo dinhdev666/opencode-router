@@ -90,6 +90,8 @@ pnpm start            # http://127.0.0.1:20125
 # development
 pnpm dev              # API with watch mode (port 20125)
 pnpm dev:web          # dashboard dev server (proxies /admin and /v1)
+                      # the proxy target defaults to http://127.0.0.1:20125; override it with
+                      # OKR_API_TARGET (e.g. OKR_API_TARGET=http://127.0.0.1:20126 pnpm dev:web)
 
 # before opening a pull request
 pnpm verify           # typecheck → unit tests → docs drift → env-template parity → checker self-tests → commit lint → build → dist smoke → e2e
@@ -121,6 +123,12 @@ enabled provider, one enabled model *and* one API key exist (the dashboard shows
 | `WEB_DIST_DIR` | `<repo>/web/dist` | Directory served as the dashboard build |
 | `PUBLIC_URL` | unset | Optional absolute public base URL of this deployment |
 | `NODE_ENV` | unset | Read by `src/server.ts`: `production` selects the production server behaviour (set by the runner, not by `config.ts`) |
+| `OKR_API_TARGET` | `http://127.0.0.1:20125` | Development only: read by `web/vite.config.ts` as the dev/preview proxy target |
+
+`OKR_API_TARGET` is a **development** knob, not a server variable: only `pnpm dev:web` (Vite's dev and preview
+proxy) reads it, `src/**` never does, so it is deliberately absent from `.env.example` and from
+`docs/SPEC.md`'s runtime env table. Set it when the API runs somewhere other than `http://127.0.0.1:20125`,
+for example `OKR_API_TARGET=http://127.0.0.1:20126 pnpm dev:web`.
 
 [.env.example](.env.example) is the same list as a copy-paste template. Copy it to `.env` in the
 repository root — `pnpm dev` and `pnpm start` load that file automatically at boot (Node's built-in
@@ -145,14 +153,15 @@ the runtime layer keeps only production dependencies and runs as the unprivilege
 docker build -t opencode-router:dev .
 
 # SQLite + signing secret persist in the named volume; 20125 is the gateway port
+# The mapping is published on loopback only — see "Exposure" below.
 docker run -d --name opencode-router \
-  -p 20125:20125 \
+  -p 127.0.0.1:20125:20125 \
   -v opencode-router-data:/data \
   -e DASHBOARD_PASSWORD='change-me' \
   opencode-router:dev
 ```
 
-Or use the bundled stack: `docker compose up -d --build` (`docker-compose.yml` publishes `20125:20125`, keeps
+Or use the bundled stack: `docker compose up -d --build` (`docker-compose.yml` publishes `127.0.0.1:20125:20125`, keeps
 `/data` in the `router-data` volume, sets `restart: unless-stopped` and declares the health check). See
 `docker compose config` for the optional `DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY` and `PUBLIC_URL`
 knobs; `docker compose down` keeps the volume, `docker compose down -v` deletes it.
@@ -194,7 +203,7 @@ Docker Hub actually boots.
 Then run the published image instead of building locally:
 
 ```bash
-docker run -d --name opencode-router -p 20125:20125 \
+docker run -d --name opencode-router -p 127.0.0.1:20125:20125 \
   -v opencode-router-data:/data \
   -e DASHBOARD_PASSWORD='change-me' \
   <namespace>/opencode-router:latest
@@ -348,7 +357,7 @@ contradicting documented default, bad commit type, uppercase description, traili
 `BREAKING CHANGE:` footer, empty range, unknown `--single` sha, tooling-prefixed PR title) to be rejected. CI
 runs them, so a silently disabled check cannot pass. `--self-test-invert <case>` flips one case on purpose and
 must exit non-zero — that proves the self-test can fail; a misspelled case name fails and lists the valid names.
-Every self-test additionally enforces a fixture floor (docs 19, env 7, commits 11 cases) and that each expected
+Every self-test additionally enforces a fixture floor (docs 20, env 7, commits 11 cases) and that each expected
 case registered and ran, so an emptied or truncated fixture list fails instead of passing vacuously.
 
 ### Scripts reference

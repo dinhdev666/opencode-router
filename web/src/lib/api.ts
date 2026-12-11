@@ -154,6 +154,33 @@ function absolute(path: string, query?: Record<string, QueryValue>): string {
   return `${ADMIN_BASE}${path}${buildQuery(query)}`;
 }
 
+/** `request()` deliberately lets abort errors through; the export paths must do the same. */
+function rethrowAbort(cause: unknown): void {
+  if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+}
+
+/**
+ * Shared fetch for the download surfaces (`logs.exportFile`, `settings.exportSnapshot`).
+ * They cannot go through `request()` — the response body/headers are read directly — but
+ * they must keep the same contracts: the 401 redirect honours the suspension guard, and an
+ * abort rejects with the original `AbortError` instead of a synthetic `ApiError`.
+ */
+async function fetchExport(path: string, init: RequestInit): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(absolute(path), { credentials: 'include', ...init });
+  } catch (cause) {
+    rethrowAbort(cause);
+    throw new ApiError(
+      cause instanceof Error ? `Network error: ${cause.message}` : 'Network error reaching the gateway',
+      0,
+      'network_error',
+    );
+  }
+  if (response.status === 401) redirectUnauthorized();
+  return response;
+}
+
 export const api = {
   /* ---------------------------------------------------------------- auth */
   login(password: string): Promise<LoginResponse> {
@@ -295,20 +322,9 @@ export const api = {
      * an `<a download>` navigation can never see that.
      */
     async exportFile(format: 'json' | 'csv', query: LogQuery = {}): Promise<LogExportResult> {
-      let response: Response;
-      try {
-        response = await fetch(absolute('/logs/export', { ...logQueryParams(query), format }), {
-          credentials: 'include',
-          headers: { accept: format === 'csv' ? 'text/csv' : 'application/json' },
-        });
-      } catch (cause) {
-        throw new ApiError(
-          cause instanceof Error ? `Network error: ${cause.message}` : 'Network error reaching the gateway',
-          0,
-          'network_error',
-        );
-      }
-      if (response.status === 401) redirectUnauthorized();
+      const response = await fetchExport(`/logs/export${buildQuery({ ...logQueryParams(query), format })}`, {
+        headers: { accept: format === 'csv' ? 'text/csv' : 'application/json' },
+      });
       if (!response.ok) throw errorFrom(await readBody(response), response.status);
       const blob = await response.blob();
       const filename = filenameFromDisposition(response.headers.get('content-disposition'), `opencode-router-logs.${format}`);
@@ -360,22 +376,11 @@ export const api = {
      * untouched and must never be logged.
      */
     async exportSnapshot(password: string): Promise<{ snapshot: unknown; filename: string }> {
-      let response: Response;
-      try {
-        response = await fetch(absolute('/settings/export'), {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({ password }),
-        });
-      } catch (cause) {
-        throw new ApiError(
-          cause instanceof Error ? `Network error: ${cause.message}` : 'Network error reaching the gateway',
-          0,
-          'network_error',
-        );
-      }
-      if (response.status === 401) redirectUnauthorized();
+      const response = await fetchExport('/settings/export', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ password }),
+      });
       const payload = await readBody(response);
       if (!response.ok) throw errorFrom(payload, response.status);
       return {

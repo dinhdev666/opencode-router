@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { formatCountdown, formatDuration, formatUptime, surfaceLabel } from '../web/src/lib/format.js';
-import { pageSizeOptions } from '../web/src/lib/pagination.js';
+import { pageSizeOptions, paginationPageCount } from '../web/src/lib/pagination.js';
 import { isResourceLoading } from '../web/src/lib/resource-state.js';
 
 /**
@@ -102,6 +102,26 @@ describe('WEB-5 page-size options', () => {
     expect(miscSource).toContain('const sizes = pageSizeOptions(pageSizes, pageSize);');
     expect(miscSource).toContain('{sizes.map((size) => (');
   });
+
+  it('WEB-5: an explicit page count wins so a capped server window is not advertised', () => {
+    // P07: Logs clamps its page to the server's offset ceiling; without the override the
+    // widget recomputed `ceil(total / pageSize)` and offered unreachable pages.
+    expect(miscSource).toContain('const pageCount = paginationPageCount(total, pageSize, pageCountOverride);');
+    expect(paginationPageCount(1_000, 25, 40)).toBe(40);
+    // Every other caller keeps the total-derived default.
+    expect(paginationPageCount(1_000, 25)).toBe(40);
+    expect(paginationPageCount(0, 25)).toBe(1);
+    expect(paginationPageCount(25, 25)).toBe(1);
+    expect(paginationPageCount(1_000_000, 25, 40_001)).toBe(40_001);
+    // A malformed or absent override is ignored, never collapsing the widget below one page.
+    expect(paginationPageCount(100, 25, 0)).toBe(1);
+    expect(paginationPageCount(100, 25, -3)).toBe(1);
+    expect(paginationPageCount(100, 25, 2.5)).toBe(2);
+    expect(paginationPageCount(100, 25, Number.NaN)).toBe(4);
+    expect(paginationPageCount(100, 25, Number.POSITIVE_INFINITY)).toBe(4);
+    expect(paginationPageCount(100, 25, null)).toBe(4);
+    expect(paginationPageCount(100, 25, undefined)).toBe(4);
+  });
 });
 
 describe('WEB-2 resource loading flag', () => {
@@ -126,6 +146,16 @@ describe('WEB-2 resource loading flag', () => {
     // The old ref-based "first load ever" decision must be gone, or a re-enabled
     // resource would still expose `loading: false` while it refetches.
     expect(hooksSource).not.toContain('loadedOnce');
+  });
+
+  it('WEB-2: the poll cadence lives in a ref, so changing it never reloads the resource', () => {
+    // Item 4: Overview flips `pollMs` with the realtime mode; the load effect must stay
+    // keyed on `deps`/`nonce` while the timer reads the cadence through `pollRef`.
+    expect(hooksSource).toContain('const pollRef = useRef(pollMs);');
+    expect(hooksSource).toContain('pollRef.current = pollMs;');
+    expect(hooksSource).toContain('const intervalMs = pollRef.current;');
+    expect(hooksSource).toContain('window.setInterval(() => setNonce((value) => value + 1), intervalMs);');
+    expect(hooksSource).toContain('}, [enabled, nonce, ...deps]);');
   });
 });
 

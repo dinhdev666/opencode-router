@@ -267,7 +267,10 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    (`502 upstream_redirect`, single attempt, provider cooled down, the provider key is never replayed).
 8. Retry with the next provider when the attempt fails with a retryable status (`isRetryableStatus`: `408`,
    `409`, `425`, `429`, every `5xx` including `529`) or a network/timeout `ApiError`, up to `max_retries`
-   attempts total.
+   attempts total. `request_timeout_ms` bounds **each** attempt (and, on the streaming path, the whole
+   streamed body of that attempt), so the worst-case wall clock of one client request is
+   `max_retries × request_timeout_ms` plus the body reads: an operator who needs a hard ceiling lowers one
+   of those two settings.
    A timed-out provider is logged as a real attempt, put into cooldown and failed over like any other
    retryable failure; the aggregated `504 upstream_timeout` is only returned after every candidate is
    exhausted, and the log row/attempts are attributed to the provider that timed out. Any terminal
@@ -1005,13 +1008,15 @@ and is unaffected.
   `node scripts/check-commit-messages.mjs --self-test`
   prove the gates still reject deliberately broken fixtures, and **negative results are a failure**: if a
   checker stops reporting a real problem, the self-test fails rather than passing. Each self-test also
-  enforces a floor on its fixture list (docs 19, env 7, commits 11 cases) and that every expected case name
+  enforces a floor on its fixture list (docs 20, env 7, commits 11 cases) and that every expected case name
   actually registered and ran, so an emptied or truncated list fails loudly instead of reporting "passed
   (0 fixture(s))". `--self-test-invert <case>`
   flips one case's expectation and must therefore exit non-zero with `[inverted expectation]`; an unknown case
   name fails and prints the valid names instead of silently passing. `check-docs` reads the documented
   `TRUST_PROXY` default from the exported `TRUST_PROXY_DEFAULT` in `src/config.ts` instead of guessing it from
-  the source text.
+  the source text, and unwraps a default wrapped in a call (`resolve(process.env.DATA_DIR ?? './data')`) so the
+  `DATA_DIR` row is compared too — the trailing `)` used to make the literal unparsable and left that documented
+  default silently unchecked.
   `node scripts/check-commit-messages.mjs <base> <head> [<pr-title>]` lints Conventional Commits, supports
   `--single <sha>` for a one-commit range and fails on an explicitly supplied but empty range; the ignore-list
   for tooling-generated subjects (`fixup!`, `squash!`, `amend!`, `Revert "…"`, `Initial commit`) applies to
@@ -1074,7 +1079,8 @@ and is unaffected.
   database and the persisted signing secret live under `DATA_DIR`.
 - `HEALTHCHECK` runs `node -e fetch('http://127.0.0.1:' + PORT + '/health')` every 30 s (5 s timeout, 20 s
   start period, 3 retries) and requires HTTP 200 with `"status":"ok"`.
-- `docker-compose.yml` defines one service (`router`) with host mapping `20125:20125`, the named volume
+- `docker-compose.yml` defines one service (`router`) with host mapping `127.0.0.1:20125:20125` (loopback
+  only, matching the README "Exposure" guidance and every documented `docker run` example), the named volume
   `router-data` mounted at `/data`, `restart: unless-stopped`, the same healthcheck, and documented optional
   environment variables (`DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY`, `PUBLIC_URL`,
   `PROVIDER_ALLOW_PRIVATE_HOSTS`).

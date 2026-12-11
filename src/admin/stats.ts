@@ -13,6 +13,7 @@ import {
   buildHealth,
   queryInt,
   queryOf,
+  rejectRepeatedQuery,
   sanitizeSettings,
   settingTimestamp,
   activeKeyCount,
@@ -106,6 +107,8 @@ function cachedOverview(ctx: AppContext, key: string, config: WindowConfig, acti
 }
 
 function windowFrom(request: FastifyRequest): { key: string; config: WindowConfig } {
+  // O04: `?window=6h&window=1h` used to fall back to the default window silently.
+  rejectRepeatedQuery(request, ['window']);
   const requested = (queryOf(request).window as string | undefined) ?? '1h';
   if (Object.prototype.hasOwnProperty.call(STATS_WINDOWS, requested)) {
     return { key: requested, config: STATS_WINDOWS[requested]! };
