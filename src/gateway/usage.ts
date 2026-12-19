@@ -54,7 +54,7 @@ export function usageFromPayload(value: unknown): Partial<Usage> {
   return out;
 }
 
-export function mergePartialUsage(base: Partial<Usage>, patch: Partial<Usage>): Partial<Usage> {
+function mergePartialUsage(base: Partial<Usage>, patch: Partial<Usage>): Partial<Usage> {
   return { ...base, ...patch };
 }
 

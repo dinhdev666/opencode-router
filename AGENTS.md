@@ -39,7 +39,7 @@ React 19 + Tailwind CSS 4. Default port **20125**.
 ```bash
 pnpm install               # install dependencies (Node 22+, pnpm 10+; see .nvmrc)
 pnpm dev                   # API with watch (port 20125, serves web/dist)
-pnpm dev:web               # dashboard dev server (proxies /admin and /v1)
+pnpm dev:web               # dashboard dev server (proxies /admin, /v1 and /health)
 pnpm verify                # one local gate mirroring CI (typecheck → test → check:docs → check:env-example → self-tests → lint:commits → build → smoke → test:e2e)
 pnpm verify --fast         # same gate without build + test:e2e (pre-commit loop; `smoke` prints SKIP without dist/)
 pnpm typecheck             # server + web + tests/scripts type checks (tsconfig.test.json)
@@ -96,7 +96,7 @@ Every knob read by a script (this list is complete; defaults in parentheses):
 | `scripts/e2e.ts` | `E2E_MOCK_A_PORT` (20196) | Mock upstream A port |
 | `scripts/e2e.ts` | `E2E_MOCK_B_PORT` (20195) | Mock upstream B port |
 | `scripts/e2e.ts` | `E2E_ALT_PORT` | Fixed port for the auxiliary SSRF/brute-force server (default: a free ephemeral port) |
-| `scripts/e2e-http.ts` | `E2E_REQUEST_TIMEOUT_MS` (30000) | Per-request deadline applied to every e2e HTTP call (`scripts/e2e.ts`) |
+| `scripts/lib/e2e-http.ts` | `E2E_REQUEST_TIMEOUT_MS` (30000) | Per-request deadline applied to every e2e HTTP call (`scripts/e2e.ts`) |
 | `scripts/mock-upstream.ts` | `MOCK_PORT` (20196) | Mock upstream port (`pnpm mock`) |
 | `scripts/mock-upstream.ts` | `MOCK_NAME` (`mock`) | Provider/model name the mock advertises |
 | `scripts/mock-upstream.ts` | `MOCK_KEY` (`sk-dummy-123`) | API key the mock expects |
@@ -108,7 +108,7 @@ Every knob read by a script (this list is complete; defaults in parentheses):
 | `scripts/live-check.ts` | `LIVE_REQUEST_TIMEOUT_MS` (60000) | Per-request deadline for the live check |
 | `scripts/screenshots.ts` | `CHROME_PATH` | Chrome/Chromium binary (default: the macOS Chrome path) |
 | `scripts/checks/check-commit-messages.mjs` | `PR_TITLE` (unset) | PR title linted alongside the commits (set by CI from `github.event.pull_request.title`) |
-| `web/vite.config.ts` | `OKR_API_TARGET` (`http://127.0.0.1:20125`) | Dev/preview proxy target for `/admin`, `/v1` and `/health` (`pnpm dev:web`); never read by `src/**`, so it is not a server env var and is absent from `.env.example` |
+| `web/vite.config.ts` | `OKR_API_TARGET` (`http://127.0.0.1:20125`) | Dev proxy target for `/admin`, `/v1` and `/health`; preview proxies `/admin` and `/v1` (`pnpm dev:web`). Never read by `src/**`, so it is not a server env var and is absent from `.env.example` |
 
 `scripts/screenshots.ts` flags: `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193),
 `--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` (fail instead of skipping when
@@ -127,10 +127,11 @@ Before opening a PR run `pnpm verify` (or at least
 | `src/db/` | SQLite schema, repositories (`repos.ts` is the only DB access layer) |
 | `src/core/` | app context, event bus, first-run seeding |
 | `src/util/` | crypto, errors, upstream fetch, SSE, model normalization |
-| `src/gateway/` | `/v1/*` auth, rotation, pass-through proxy, `/v1/models` |
+| `src/gateway/` | `/v1/*` auth, rotation, pass-through proxy (`proxy.ts`, `payload-rewrite.ts`, `model-affinity.ts`), `/v1/models` |
 | `src/admin/` | `/admin/api/*` (auth, providers, models, keys, logs, settings), scheduler |
 | `web/` | React 19 + Tailwind dashboard (Vite root, builds to `web/dist`) |
-| `scripts/` | harnesses (`e2e.ts`, `e2e-http.ts`, `live-check.ts`, `mock-upstream.ts`, `screenshots.ts`, `smoke-dist.ts`), the `verify.ts` gate |
+| `scripts/` | harnesses (`e2e.ts`, `live-check.ts`, `mock-upstream.ts`, `screenshots.ts`, `smoke-dist.ts`), the `verify.ts` gate |
+| `scripts/lib/` | shared harness/checker helpers (`e2e-http.ts`, `harness.ts`, `self-test.ts`) |
 | `scripts/checks/` | the enforcement checkers: doc drift (`check-docs.ts`), `.env.example` parity (`check-env-example.ts`), commit messages (`check-commit-messages.mjs`) |
 | `tests/` | vitest unit tests grouped by area (`admin/`, `gateway/`, `web/`, `db/`, `util/`, `core/`, `repo/`); shared fixtures in `helpers.ts`, shared harnesses in `support/` |
 | `docs/` | `SPEC.md` (contract), `API.md` (gateway reference), screenshots |

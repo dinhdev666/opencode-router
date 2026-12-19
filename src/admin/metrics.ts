@@ -20,18 +20,18 @@ export const METRICS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
 /** Trailing window every aggregate gauge describes. */
 export const METRICS_WINDOW_MS = 3_600_000;
 /** Bucket size for the window scan; the dashboard's 1h window uses the same value. */
-export const METRICS_BUCKET_MS = 60_000;
+const METRICS_BUCKET_MS = 60_000;
 /** Trailing window for the exact `*_last_60s` gauges (independent of the bucket size). */
-export const METRICS_TRAILING_MS = 60_000;
+const METRICS_TRAILING_MS = 60_000;
 /**
  * O01: how long one rendered exposition is reused. `statsOverview` sorts the window's
  * latencies, and `/admin/api/stats` already shields the identical work behind a 2 s TTL; a
  * 15 s scrape interval must not pay that cost per scrape (or per scraper). Short enough that
  * the process gauges (`active_requests`, `uptime_seconds`) stay visibly live.
  */
-export const METRICS_CACHE_TTL_MS = 2_000;
+const METRICS_CACHE_TTL_MS = 2_000;
 
-export interface MetricSample {
+interface MetricSample {
   labels?: Record<string, string>;
   value: number;
 }
@@ -54,6 +54,11 @@ function renderLabels(labels: Record<string, string> | undefined): string {
   const entries = Object.entries(labels ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   if (entries.length === 0) return '';
   return `{${entries.map(([name, value]) => `${name}="${escapeLabelValue(value)}"`).join(',')}}`;
+}
+
+/** Stable provider-series order for the exposition. */
+function byProviderId(a: { providerId: string }, b: { providerId: string }): number {
+  return a.providerId < b.providerId ? -1 : a.providerId > b.providerId ? 1 : 0;
 }
 
 /** One `# HELP` / `# TYPE` block plus its samples, with stable ordering. */
@@ -277,7 +282,7 @@ function buildPrometheusMetrics(ctx: AppContext, now: number): string {
     'gauge',
     `Requests served by the provider in the trailing ${METRICS_WINDOW_MS / 1000}s.`,
     [...overview.byProvider]
-      .sort((a, b) => (a.providerId < b.providerId ? -1 : a.providerId > b.providerId ? 1 : 0))
+      .sort(byProviderId)
       .map((entry) => ({
         labels: { provider: entry.providerId, name: entry.providerName },
         value: entry.requests,
@@ -289,7 +294,7 @@ function buildPrometheusMetrics(ctx: AppContext, now: number): string {
     'gauge',
     `Mean upstream latency per provider in the trailing ${METRICS_WINDOW_MS / 1000}s.`,
     [...overview.byProvider]
-      .sort((a, b) => (a.providerId < b.providerId ? -1 : a.providerId > b.providerId ? 1 : 0))
+      .sort(byProviderId)
       .map((entry) => ({
         labels: { provider: entry.providerId, name: entry.providerName },
         value: entry.avgLatencyMs,

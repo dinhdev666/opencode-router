@@ -4,7 +4,7 @@
  * rendered. Pure so eviction can be unit tested in the node vitest environment.
  */
 
-export const MAX_VISIBLE_TOASTS = 4;
+const MAX_VISIBLE_TOASTS = 4;
 
 export type ToastTone = 'success' | 'error' | 'info' | 'warning';
 

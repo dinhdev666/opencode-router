@@ -19,7 +19,7 @@ import {
   keyRateLimitFrom,
 } from './util.js';
 
-export interface ApiKeyView {
+interface ApiKeyView {
   id: string;
   name: string;
   prefix: string;
@@ -35,7 +35,7 @@ export interface ApiKeyView {
   allowedModels: string[];
 }
 
-export function apiKeyView(row: ApiKeyRow): ApiKeyView {
+function apiKeyView(row: ApiKeyRow): ApiKeyView {
   return {
     id: row.id,
     name: row.name,

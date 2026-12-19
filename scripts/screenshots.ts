@@ -4,6 +4,7 @@ import { access, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { HARNESS_PINNED_ENV, stopChild, waitForHttpOk } from './lib/harness.js';
 
 /**
  * Visual verification harness: boots OpenCode Router with seeded demo data (mocked
@@ -114,19 +115,6 @@ export async function ensureChrome(chromePath: string, strict: boolean): Promise
   return 'skip';
 }
 
-async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      if ((await fetch(url)).ok) return;
-    } catch {
-      /* retry */
-    }
-    await new Promise((resolve) => setTimeout(resolve, 150));
-  }
-  throw new Error(`${url} not ready`);
-}
-
 /**
  * Hermetic child environment.
  *
@@ -136,11 +124,7 @@ async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {
  * `TRUST_PROXY`, or change the signing secret behind the seeded dashboard session.
  * Pinning the documented values keeps a screenshot run reproducible on any checkout.
  */
-export const SHOTS_PINNED_ENV: Readonly<Record<string, string>> = {
-  DASHBOARD_PASSWORD: '123456',
-  TRUST_PROXY: 'false',
-  ROUTER_SECRET: '',
-};
+export const SHOTS_PINNED_ENV: Readonly<Record<string, string>> = HARNESS_PINNED_ENV;
 
 function startProcess(command: string, commandArgs: string[], env: Record<string, string>): ChildProcess {
   const child = spawn(command, commandArgs, {
@@ -151,14 +135,6 @@ function startProcess(command: string, commandArgs: string[], env: Record<string
   child.stdout?.on('data', () => undefined);
   child.stderr?.on('data', () => undefined);
   return child;
-}
-
-async function stop(child: ChildProcess | null): Promise<void> {
-  if (!child || child.exitCode !== null) return;
-  child.kill('SIGTERM');
-  const deadline = Date.now() + 4000;
-  while (child.exitCode === null && Date.now() < deadline) await new Promise((r) => setTimeout(r, 80));
-  if (child.exitCode === null) child.kill('SIGKILL');
 }
 
 /* ------------------------------------------------------------------ admin seed */
@@ -291,8 +267,8 @@ async function main(): Promise<void> {
       PROVIDER_ALLOW_PRIVATE_HOSTS: 'true',
     });
     children.push(mock, server);
-    await waitFor(`http://127.0.0.1:${MOCK_PORT}/__stats`);
-    await waitFor(`${BASE}/health`);
+    await waitForHttpOk(`http://127.0.0.1:${MOCK_PORT}/__stats`);
+    await waitForHttpOk(`${BASE}/health`);
 
     /* seed demo data */
     const login = await admin('/login', { body: { password: '123456' } });
@@ -454,8 +430,8 @@ async function main(): Promise<void> {
     }
   } finally {
     cdp?.close();
-    await stop(chrome);
-    for (const child of children.reverse()) await stop(child);
+    await stopChild(chrome);
+    for (const child of children.reverse()) await stopChild(child);
     rmSync(profile, { recursive: true, force: true });
     rmSync(dataDir, { recursive: true, force: true });
   }

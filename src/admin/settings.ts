@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { setDashboardPassword, verifyDashboardPassword } from '../core/seed.js';
+import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from '../db/repos.js';
 import { randomHex } from '../util/crypto.js';
 import {
   ADMIN_CREDENTIAL_BODY_LIMIT,
@@ -27,7 +28,6 @@ import {
   clearTransferAttempts,
   recordTransferFailure,
 } from './transfer.js';
-import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from './sync.js';
 
 function settingsView(ctx: AppContext): { settings: Record<string, string | boolean>; passwordSet: boolean } {
   return sanitizeSettings(ctx.repo.allSettings());

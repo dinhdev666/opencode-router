@@ -15,7 +15,7 @@ export interface ShutdownHost {
 }
 
 /** How long to let in-flight requests finish before force-closing their sockets. */
-export const SHUTDOWN_DRAIN_MS = 10_000;
+const SHUTDOWN_DRAIN_MS = 10_000;
 
 export interface ShutdownOptions {
   timeoutMs?: number;

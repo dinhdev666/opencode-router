@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { e2eFetch, optionalPortFromEnv, portFromEnv, setE2ePhase } from './e2e-http.js';
+import { e2eFetch, optionalPortFromEnv, portFromEnv, setE2ePhase } from './lib/e2e-http.js';
+import { HARNESS_PINNED_ENV, stopChild } from './lib/harness.js';
 
 /**
  * Full end-to-end acceptance test for OpenCode Router.
@@ -62,11 +63,7 @@ interface CheckResult {
  * secret_from_env` (which would break the checks that exercise rotation). Individual
  * spawns still override the entries they need (`withAltServer` flips `TRUST_PROXY`).
  */
-export const E2E_PINNED_ENV: Readonly<Record<string, string>> = {
-  DASHBOARD_PASSWORD: '123456',
-  TRUST_PROXY: 'false',
-  ROUTER_SECRET: '',
-};
+export const E2E_PINNED_ENV: Readonly<Record<string, string>> = HARNESS_PINNED_ENV;
 
 const results: CheckResult[] = [];
 let cookie = '';
@@ -437,16 +434,6 @@ function startMock(port: number, name: string): ChildProcess {
   });
 }
 
-async function stop(child: ChildProcess | null): Promise<void> {
-  if (!child || child.exitCode !== null) return;
-  child.kill('SIGTERM');
-  const deadline = Date.now() + 4000;
-  while (child.exitCode === null && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 80));
-  }
-  if (child.exitCode === null) child.kill('SIGKILL');
-}
-
 async function mockControl(port: number, body: Record<string, unknown>): Promise<void> {
   await e2eFetch(`http://127.0.0.1:${port}/__control`, {
     method: 'POST',
@@ -492,7 +479,7 @@ async function withAltServer(env: Record<string, string>, fn: (base: string) => 
     await waitForReady(`${base}/health`, child, `alt server on ${port}`);
     await fn(base);
   } finally {
-    await stop(child);
+    await stopChild(child);
     harness.children.splice(harness.children.indexOf(child), 1);
     harness.extraDirs.splice(harness.extraDirs.indexOf(altDataDir), 1);
     rmSync(altDataDir, { recursive: true, force: true });
@@ -527,7 +514,7 @@ async function expectBootFailure(
       resolve(exitCode);
     });
   });
-  await stop(child);
+  await stopChild(child);
   harness.children.splice(harness.children.indexOf(child), 1);
   harness.extraDirs.splice(harness.extraDirs.indexOf(dir), 1);
   rmSync(dir, { recursive: true, force: true });
@@ -936,7 +923,7 @@ function createTeardown(state: HarnessState): () => Promise<void> {
   return (): Promise<void> => {
     running ??= (async (): Promise<void> => {
       if (state.recorder) await state.recorder.close().catch(() => undefined);
-      for (const child of [...state.children].reverse()) await stop(child).catch(() => undefined);
+      for (const child of [...state.children].reverse()) await stopChild(child).catch(() => undefined);
       state.children.length = 0;
       for (const dir of state.extraDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
       if (state.dataDir.length > 0) rmSync(state.dataDir, { recursive: true, force: true });
@@ -3459,7 +3446,7 @@ async function main(): Promise<void> {
           assert(servedAfter === servedBefore, `the guarded sync reached the network (${servedBefore} → ${servedAfter})`);
           detail = `both sync paths → 400 invalid_request, mock served ${servedBefore}→${servedAfter}`;
         } finally {
-          await stop(alt);
+          await stopChild(alt);
         }
       } finally {
         await adminJson(`/providers/${legacyId}`, { method: 'DELETE' }).catch(() => undefined);

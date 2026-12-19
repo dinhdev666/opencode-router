@@ -22,7 +22,7 @@ function systemTheme(): Theme {
   }
 }
 
-export function getTheme(): Theme {
+function getTheme(): Theme {
   return readStored() ?? systemTheme();
 }
 
@@ -59,7 +59,7 @@ function apply(theme: Theme, persist: boolean): void {
 }
 
 /** Applies an explicit user choice and remembers it. */
-export function applyTheme(theme: Theme): void {
+function applyTheme(theme: Theme): void {
   apply(theme, true);
 }
 

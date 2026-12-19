@@ -8,7 +8,7 @@ import { verifyDashboardPassword } from '../core/seed.js';
 import { ADMIN_CREDENTIAL_BODY_LIMIT, ADMIN_VERSION, HttpError, asString, assertPasswordLength, audit, clientIp, jsonBody, userAgent } from './util.js';
 import { clearSessionCookie, createSession, resolveSession, setSessionCookie } from './session.js';
 
-export const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 export const LOGIN_MAX_ATTEMPTS = 10;
 /**
  * FEAT-08/AD-21: process-wide failure cap. It stays well above the per-IP cap so a
@@ -28,7 +28,7 @@ interface AttemptRecord {
 const attempts = new Map<string, AttemptRecord>();
 let globalAttempts: AttemptRecord = { count: 0, firstAt: 0 };
 
-export const PUBLIC_ADMIN_ROUTES = new Set([
+const PUBLIC_ADMIN_ROUTES = new Set([
   'POST /admin/api/login',
   'POST /admin/api/logout',
   'GET /admin/api/session',
@@ -78,14 +78,14 @@ export function resetSessionTouchThrottle(): void {
   sessionTouchTimes.clear();
 }
 
-export function normalizeAdminPath(url: string): string {
+function normalizeAdminPath(url: string): string {
   const withoutQuery = url.split('?')[0] ?? url;
   const withoutHash = withoutQuery.split('#')[0] ?? withoutQuery;
   if (withoutHash.length > 1 && withoutHash.endsWith('/')) return withoutHash.replace(/\/+$/, '');
   return withoutHash;
 }
 
-export function isPublicAdminRoute(method: string, url: string): boolean {
+function isPublicAdminRoute(method: string, url: string): boolean {
   return PUBLIC_ADMIN_ROUTES.has(`${method.toUpperCase()} ${normalizeAdminPath(url)}`);
 }
 
@@ -151,7 +151,7 @@ function pruneAttempts(): void {
  * A missing `Origin` (curl, the e2e suite, same-origin `fetch` without the header) is
  * allowed; this guard is a veto, never an authentication bypass.
  */
-export function isCrossSiteRequest(ctx: AppContext, request: FastifyRequest): boolean {
+function isCrossSiteRequest(ctx: AppContext, request: FastifyRequest): boolean {
   const fetchSite = request.headers['sec-fetch-site'];
   const site = Array.isArray(fetchSite) ? fetchSite[0] : fetchSite;
   if (typeof site === 'string' && site.trim().toLowerCase() === 'cross-site') return true;

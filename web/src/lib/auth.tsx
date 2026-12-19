@@ -18,7 +18,6 @@ import {
 } from './auth-state';
 import type { SessionResponse } from './types';
 
-export type { AuthStatus } from './auth-state';
 
 /** P08: a stalled boot probe must not pin the dashboard on the boot screen forever. */
 const SESSION_PROBE_TIMEOUT_MS = 8_000;

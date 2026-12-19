@@ -89,7 +89,7 @@ pnpm start            # http://127.0.0.1:20125
 
 # development
 pnpm dev              # API with watch mode (port 20125)
-pnpm dev:web          # dashboard dev server (proxies /admin and /v1)
+pnpm dev:web          # dashboard dev server (proxies /admin, /v1 and /health)
                       # the proxy target defaults to http://127.0.0.1:20125; override it with
                       # OKR_API_TARGET (e.g. OKR_API_TARGET=http://127.0.0.1:20126 pnpm dev:web)
 
@@ -122,7 +122,7 @@ enabled provider, one enabled model *and* one API key exist (the dashboard shows
 | `METRICS_TOKEN` | unset | Bearer token for the Prometheus `GET /metrics` endpoint; unset = the endpoint answers `404` |
 | `WEB_DIST_DIR` | `<repo>/web/dist` | Directory served as the dashboard build |
 | `PUBLIC_URL` | unset | Optional absolute public base URL of this deployment |
-| `NODE_ENV` | unset | Read by `src/server.ts`: `production` selects the production server behaviour (set by the runner, not by `config.ts`) |
+| `NODE_ENV` | `development` | Read by `src/server.ts`: `production` disables the pretty logger and keeps JSON logs (set by the runner, not by `config.ts`) |
 | `OKR_API_TARGET` | `http://127.0.0.1:20125` | Development only: read by `web/vite.config.ts` as the dev/preview proxy target |
 
 `OKR_API_TARGET` is a **development** knob, not a server variable: only `pnpm dev:web` (Vite's dev and preview
@@ -162,9 +162,10 @@ docker run -d --name opencode-router \
 ```
 
 Or use the bundled stack: `docker compose up -d --build` (`docker-compose.yml` publishes `127.0.0.1:20125:20125`, keeps
-`/data` in the `router-data` volume, sets `restart: unless-stopped` and declares the health check). See
-`docker compose config` for the optional `DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY` and `PUBLIC_URL`
-knobs; `docker compose down` keeps the volume, `docker compose down -v` deletes it.
+`/data` in the `router-data` volume, sets `restart: unless-stopped` and declares the health check). See the
+commented optional environment variables in `docker-compose.yml` (`DASHBOARD_PASSWORD`, `ROUTER_SECRET`,
+`TRUST_PROXY`, `PUBLIC_URL`, `PROVIDER_ALLOW_PRIVATE_HOSTS`, `GATEWAY_CORS_ORIGINS`, `METRICS_TOKEN`);
+`docker compose down` keeps the volume, `docker compose down -v` deletes it.
 
 ### Release images (Docker Hub)
 
@@ -308,13 +309,14 @@ src/
   core/             context, event bus, first-run seeding
   db/               sqlite schema, migrations, repositories
   util/             crypto, errors, upstream fetch, SSE, model normalization
-  gateway/          API-key auth, rotation, pass-through proxy, /v1/models
+  gateway/          API-key auth, rotation, pass-through proxy (payload rewrite, model affinity), /v1/models
   admin/            dashboard API (auth, providers, models, keys, logs, settings), scheduler
 web/                React 19 + Tailwind 4 dashboard (Vite)
 tests/              vitest unit tests, grouped by area (admin, gateway, web, db, util, core, repo)
   support/          shared mock-upstream and app-boot harnesses
   helpers.ts        shared test config/db fixtures
 scripts/            e2e, live check, mock upstream, screenshots, dist smoke, verify gate
+scripts/lib/        shared harness/checker helpers (HTTP deadline, process lifecycle, self-test guardrails)
 scripts/checks/     doc-drift, .env.example parity and commit-message enforcement
 ```
 
@@ -326,7 +328,7 @@ pnpm verify --fast          # same gate without build + test:e2e (pre-commit loo
 pnpm typecheck              # server + dashboard + tests/scripts type checks
 pnpm test                   # vitest unit suite (crypto, repos, stats, SSE, normalization, tooling)
 pnpm check:docs             # doc drift: env vars, routes, settings, .env.example and documented defaults
-pnpm check:env-example      # .env.example ↔ src/config.ts parity only
+pnpm check:env-example      # .env.example ↔ src/config.ts parity + documented-default comparison
 pnpm test:e2e               # boots a real server + mock providers; full acceptance suite
 pnpm test:live              # smoke-tests a real provider (skips when it answers 429)
 pnpm build                  # dist/ + web/dist/

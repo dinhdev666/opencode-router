@@ -10,7 +10,7 @@ import {
   modelAffinitySize,
   rememberModelOwner,
   resetModelAffinity,
-} from '../../src/gateway/proxy.js';
+} from '../../src/gateway/model-affinity.js';
 import { resetRotationCursor } from '../../src/gateway/rotation.js';
 import { createTestDb, type TestDb } from '../helpers.js';
 import { buildGatewayApp, chatBody, gatewayFetch as fetchGateway, seedProvider } from '../support/gateway-app.js';

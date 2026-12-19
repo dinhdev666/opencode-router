@@ -29,7 +29,7 @@ export function rememberInlineScriptHashes(html: string): void {
  * style origins; the inline theme script is authorised by its hash; the data: allowance
  * covers the CSS noise texture in `web/src/styles.css`.
  */
-export function contentSecurityPolicy(): string {
+function contentSecurityPolicy(): string {
   return [
     "default-src 'self'",
     `script-src ${["'self'", ...inlineScriptHashes].join(' ')}`,

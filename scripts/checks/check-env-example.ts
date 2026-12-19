@@ -33,6 +33,15 @@ import {
   collectDocumentedDefaults,
   collectEnvVarUsage,
 } from './check-docs.js';
+import {
+  expectationFailure,
+  invertCaseFromArgv,
+  isSelfTestInvocation,
+  reportSelfTest,
+  selfTestRegistrationFailures,
+  skippedCaseFailures,
+  unknownInvertFailure,
+} from '../lib/self-test.js';
 
 const ROOT = resolve(process.cwd());
 export const ENV_EXAMPLE_FILE = '.env.example';
@@ -251,17 +260,10 @@ export const MIN_ENV_SELF_TEST_CASES = 7;
 
 /** B1: why a fixture list is unable to fail the checker (empty, too small, missing names). */
 export function envSelfTestRegistrationFailures(fixtures: readonly { name: string }[]): string[] {
-  const failures: string[] = [];
-  if (fixtures.length < MIN_ENV_SELF_TEST_CASES) {
-    failures.push(
-      fixtures.length === 0
-        ? `no fixtures were registered; the self-test would pass vacuously (expected at least ${MIN_ENV_SELF_TEST_CASES})`
-        : `only ${fixtures.length} fixture(s) registered; at least ${MIN_ENV_SELF_TEST_CASES} are required or the self-test passes vacuously`,
-    );
-  }
-  const missing = ENV_SELF_TEST_CASE_NAMES.filter((name) => !fixtures.some((fixture) => fixture.name === name));
-  if (missing.length > 0) failures.push(`expected case(s) did not run: ${missing.join(', ')}`);
-  return failures;
+  return selfTestRegistrationFailures(fixtures, {
+    minimum: MIN_ENV_SELF_TEST_CASES,
+    expectedNames: ENV_SELF_TEST_CASE_NAMES,
+  });
 }
 
 /**
@@ -277,12 +279,9 @@ export function runSelfTest(options: EnvSelfTestOptions = {}): { failures: strin
   // B1: an empty or truncated fixture list used to exit 0 while enforcing nothing.
   failures.push(...envSelfTestRegistrationFailures(fixtures));
   // T5: an unknown case name used to invert nothing and still exit 0.
-  if (options.invertCase !== undefined && !fixtures.some((fixture) => fixture.name === options.invertCase)) {
-    failures.push(
-      `unknown --self-test-invert fixture "${options.invertCase}"; valid fixture(s): ${fixtures
-        .map((fixture) => fixture.name)
-        .join(', ')}`,
-    );
+  const unknownInvert = unknownInvertFailure(fixtures, options.invertCase);
+  if (unknownInvert !== null) {
+    failures.push(unknownInvert);
     return { failures, cases: fixtures.length };
   }
   const executed = new Set<string>();
@@ -307,30 +306,21 @@ export function runSelfTest(options: EnvSelfTestOptions = {}): { failures: strin
     }
     const inverted = options.invertCase === applied.name;
     const expectedClean = inverted ? !applied.expectClean : applied.expectClean;
-    if (clean !== expectedClean) {
-      failures.push(
-        `${applied.name}: expected ${expectedClean ? 'no drift' : 'drift'}, got ${clean ? 'no drift' : 'drift'}${inverted ? ' [inverted expectation]' : ''}`,
-      );
-    }
+    const failure = expectationFailure({
+      name: applied.name,
+      expectedClean,
+      clean,
+      invertCase: options.invertCase,
+    });
+    if (failure !== null) failures.push(failure);
   }
-  // B1: a registered fixture that never reaches the loop is a silent gap, not a pass.
-  const skipped = fixtures.filter((fixture) => !executed.has(fixture.name)).map((fixture) => fixture.name);
-  if (skipped.length > 0) failures.push(`registered case(s) did not run: ${skipped.join(', ')}`);
+  failures.push(...skippedCaseFailures(fixtures, executed));
   return { failures, cases: fixtures.length };
 }
 
 function main(): void {
-  if (process.argv.includes('--self-test') || process.argv.includes('--self-test-invert')) {
-    const invertIndex = process.argv.indexOf('--self-test-invert');
-    const invertCase = invertIndex >= 0 ? (process.argv[invertIndex + 1] ?? '') : undefined;
-    const { failures, cases } = runSelfTest({ invertCase });
-    for (const failure of failures) console.error(`FAIL  ${failure}`);
-    if (failures.length === 0) {
-      console.log(`check-env-example self-test passed (${cases} fixture(s)).`);
-      return;
-    }
-    console.error(`check-env-example self-test failed: ${failures.length} of ${cases} fixture(s) behaved unexpectedly.`);
-    process.exitCode = 1;
+  if (isSelfTestInvocation()) {
+    reportSelfTest('check-env-example', runSelfTest({ invertCase: invertCaseFromArgv() }));
     return;
   }
 

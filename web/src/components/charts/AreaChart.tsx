@@ -3,7 +3,7 @@ import { formatAxisTime, formatCompact } from '../../lib/format';
 import { nearestSeriesIndex } from '../../lib/series';
 import { summariseSeries } from '../../lib/chart-summary';
 
-export interface AreaPoint {
+interface AreaPoint {
   t: number;
   value: number;
   secondary?: number;

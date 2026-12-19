@@ -1012,7 +1012,7 @@ interface RetentionDialogProps {
  * action that only enables once the operator types the confirmation phrase, so a
  * mis-click in the old dialog can no longer wipe the audit trail.
  */
-export function RetentionDialog({
+function RetentionDialog({
   open,
   pruneDays,
   onPruneDaysChange,

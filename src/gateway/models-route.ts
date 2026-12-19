@@ -18,14 +18,14 @@ const MODELS_SURFACE: Surface = 'chat';
  * `models.list()`, and expects the Anthropic model object plus pagination envelope.
  * The OpenAI shape stays the default when the header is absent.
  */
-export function isAnthropicModelsRequest(headers: IncomingHttpHeaders): boolean {
+function isAnthropicModelsRequest(headers: IncomingHttpHeaders): boolean {
   const version = headers['anthropic-version'];
   if (typeof version === 'string') return version.trim().length > 0;
   if (Array.isArray(version)) return version.some((value) => typeof value === 'string' && value.trim().length > 0);
   return false;
 }
 
-export function toAnthropicModelObject(model: ModelRow): Record<string, unknown> {
+function toAnthropicModelObject(model: ModelRow): Record<string, unknown> {
   return {
     type: 'model',
     id: model.id,
@@ -46,7 +46,7 @@ function anthropicModelsEnvelope(models: ModelRow[]): Record<string, unknown> {
   return { data, first_id: firstId, last_id: lastId, has_more: false, has_next_page: false };
 }
 
-export function toModelObject(model: ModelRow): Record<string, unknown> {
+function toModelObject(model: ModelRow): Record<string, unknown> {
   return {
     id: model.id,
     object: 'model',

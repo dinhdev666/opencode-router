@@ -34,7 +34,7 @@ declare module 'fastify' {
 }
 
 /** Creates the request state and runs mandatory gateway authentication. */
-export function createPreAuthHook(ctx: AppContext) {
+function createPreAuthHook(ctx: AppContext) {
   return async function gatewayPreAuth(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     const state: GatewayRequestState = {
       requestId: uuid(),

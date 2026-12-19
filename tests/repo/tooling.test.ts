@@ -58,7 +58,7 @@ import {
   optionalPortFromEnv,
   portFromEnv,
   setE2ePhase,
-} from '../../scripts/e2e-http.js';
+} from '../../scripts/lib/e2e-http.js';
 import {
   E2E_PINNED_ENV,
   MIN_E2E_CHECKS,

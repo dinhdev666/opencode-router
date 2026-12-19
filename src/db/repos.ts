@@ -68,8 +68,8 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
 
 /**
  * Bookkeeping keys the admin model-sync path writes outside `DEFAULT_SETTINGS`. They are
- * declared here (and re-exported by `src/admin/sync.ts`) so the boot-time settings cleanup
- * in `src/core/seed.ts` can share the exact names without importing the admin layer.
+ * declared here so the boot-time settings cleanup in `src/core/seed.ts` and the admin
+ * routes can share the exact names without importing the admin layer from core.
  */
 export const SETTING_MODELS_SYNCED_AT = 'models_synced_at';
 export const SETTING_MODELS_SYNC_PROVIDER_ID = 'models_sync_provider_id';

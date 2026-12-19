@@ -7,7 +7,14 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { verifyDashboardPassword } from '../core/seed.js';
-import { DEFAULT_SETTINGS, KNOWN_SETTING_KEYS, type SnapshotCounts, type SnapshotData } from '../db/repos.js';
+import {
+  DEFAULT_SETTINGS,
+  KNOWN_SETTING_KEYS,
+  SETTING_MODELS_SYNC_PROVIDER_ID,
+  SETTING_MODELS_SYNCED_AT,
+  type SnapshotCounts,
+  type SnapshotData,
+} from '../db/repos.js';
 import type {
   ApiKeyRow,
   ModelCapabilities,
@@ -16,7 +23,6 @@ import type {
   ProviderRow,
   ProviderStatus,
 } from '../types.js';
-import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from './sync.js';
 import { isValidScryptHash } from '../util/crypto.js';
 import { resetRotationCursor } from '../gateway/rotation.js';
 import { clearHeartbeatMemo, clearStatsCache } from './stats.js';
@@ -56,18 +62,18 @@ export const SNAPSHOT_VERSION = 1;
  * Configuration-only payloads stay small (thousands of models fit in a few MiB), so the
  * import route caps the body well below the global media-friendly `BODY_LIMIT`.
  */
-export const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
+const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
 
-export const MAX_SNAPSHOT_PROVIDERS = 500;
-export const MAX_SNAPSHOT_MODELS = 20_000;
-export const MAX_SNAPSHOT_KEYS = 1_000;
+const MAX_SNAPSHOT_PROVIDERS = 500;
+const MAX_SNAPSHOT_MODELS = 20_000;
+const MAX_SNAPSHOT_KEYS = 1_000;
 
 /**
  * Settings the admin API persists on its own (model-sync bookkeeping). They are not part
  * of `DEFAULT_SETTINGS`, but `allSettings()` exports them, so a restore must accept them
  * instead of rejecting its own file.
  */
-export const INTERNAL_SETTING_KEYS: ReadonlySet<string> = new Set([
+const INTERNAL_SETTING_KEYS: ReadonlySet<string> = new Set([
   SETTING_MODELS_SYNCED_AT,
   SETTING_MODELS_SYNC_PROVIDER_ID,
 ]);
@@ -79,14 +85,14 @@ export const INTERNAL_SETTING_KEYS: ReadonlySet<string> = new Set([
  */
 const RAW_SETTING_KEYS: ReadonlySet<string> = new Set(['dashboard_password_hash', ...INTERNAL_SETTING_KEYS]);
 
-export const PROVIDER_STATUSES: ReadonlySet<ProviderStatus> = new Set<ProviderStatus>([
+const PROVIDER_STATUSES: ReadonlySet<ProviderStatus> = new Set<ProviderStatus>([
   'unknown',
   'ok',
   'error',
   'cooldown',
 ]);
 
-export interface SettingsSnapshot {
+interface SettingsSnapshot {
   kind: string;
   version: number;
   exportedAt: number;
@@ -335,7 +341,7 @@ function parseApiKeys(value: unknown): ApiKeyRow[] {
 }
 
 /** Validates a whole snapshot document; throws `HttpError(400)` on the first problem. */
-export function parseSnapshot(ctx: AppContext, raw: unknown): SnapshotData {
+function parseSnapshot(ctx: AppContext, raw: unknown): SnapshotData {
   if (!isRecord(raw)) fail(400, 'invalid_request', 'data must be an object');
   if (raw.kind !== SNAPSHOT_KIND) {
     fail(400, 'invalid_request', `data.kind must be "${SNAPSHOT_KIND}"`);
@@ -352,7 +358,7 @@ export function parseSnapshot(ctx: AppContext, raw: unknown): SnapshotData {
   };
 }
 
-export function buildSnapshot(ctx: AppContext): SettingsSnapshot {
+function buildSnapshot(ctx: AppContext): SettingsSnapshot {
   const stored = ctx.repo.allSettings();
   const settings: Record<string, string> = {};
   // P05: export only keys this build knows (`DEFAULT_SETTINGS` + the internal sync keys). A
@@ -406,7 +412,7 @@ function pruneTransferAttempts(now: number): void {
 }
 
 /** Seconds to wait, or 0 when another attempt is allowed. */
-export function transferRateLimit(sessionId: string | null, now: number): number {
+function transferRateLimit(sessionId: string | null, now: number): number {
   if (sessionId === null) return 0;
   const record = transferAttempts.get(sessionId);
   if (!record || now - record.firstAt >= TRANSFER_WINDOW_MS) {

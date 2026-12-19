@@ -8,7 +8,7 @@
 import type { RequestLog } from './types.js';
 
 export type LogSortKey = 'ts' | 'status' | 'latencyMs' | 'totalTokens';
-export type LogSortDirection = 'asc' | 'desc';
+type LogSortDirection = 'asc' | 'desc';
 
 export interface LogSort {
   key: LogSortKey;

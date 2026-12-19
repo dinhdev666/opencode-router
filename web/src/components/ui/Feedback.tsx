@@ -2,7 +2,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import { TriangleAlert } from 'lucide-react';
 import { Button } from './Button';
 
-export function Skeleton({ className = '', style }: { className?: string; style?: CSSProperties }): ReactNode {
+function Skeleton({ className = '', style }: { className?: string; style?: CSSProperties }): ReactNode {
   return <span className={`skeleton block ${className}`} style={style} aria-hidden />;
 }
 

@@ -16,7 +16,7 @@ import {
 } from '../util/upstream.js';
 import { HttpError, assertPublicProviderUrl, audit } from './util.js';
 
-export const SYNC_TIMEOUT_MS = 20_000;
+const SYNC_TIMEOUT_MS = 20_000;
 
 /**
  * A4: the admin probe buffers `GET /models`, so it needs the same kind of cap the
@@ -25,12 +25,8 @@ export const SYNC_TIMEOUT_MS = 20_000;
  */
 export const DEFAULT_PROBE_MAX_BYTES = 8 * 1024 * 1024;
 
-// The two bookkeeping keys are owned by `src/db/repos.ts` (the boot cleanup in
-// `src/core/seed.ts` shares the same names); re-exported here for the existing admin imports.
-export { SETTING_MODELS_SYNCED_AT, SETTING_MODELS_SYNC_PROVIDER_ID };
-
 /** Effective probe body cap: the configured upstream cap when set, else 8 MiB. */
-export function probeBodyMaxBytes(configured: number | null | undefined): number {
+function probeBodyMaxBytes(configured: number | null | undefined): number {
   return typeof configured === 'number' && Number.isFinite(configured) && configured > 0
     ? configured
     : DEFAULT_PROBE_MAX_BYTES;
@@ -75,7 +71,7 @@ export interface SyncResult {
 }
 
 /** Client-safe warning for an upstream 2xx body that is not a model list. */
-export const UNRECOGNIZED_CATALOG_WARNING =
+const UNRECOGNIZED_CATALOG_WARNING =
   'Upstream returned no recognizable model list; the synced catalog was left unchanged';
 
 /**
@@ -94,12 +90,12 @@ function locateModels(payload: unknown): { models: NormalizedModel[]; located: b
 }
 
 /** Client-facing probe failure message — deliberately generic (no body echo). */
-export function probeFailureMessage(status: number): string {
+function probeFailureMessage(status: number): string {
   return status > 0 ? `Upstream request failed (HTTP ${status})` : 'Upstream request failed';
 }
 
 /** Client-facing sync failure message — same policy as `probeFailureMessage`. */
-export function syncFailureMessage(providerName: string): string {
+function syncFailureMessage(providerName: string): string {
   return `Upstream request failed while syncing models for provider "${providerName}"`;
 }
 
@@ -223,7 +219,7 @@ export async function probeProvider(
  * Mirrors `Repo.recordProviderFailure` for the emitted SSE state: retryable /
  * rate-limit statuses cool the provider down, everything else is a hard error.
  */
-export function failureState(status: number): 'cooldown' | 'error' {
+function failureState(status: number): 'cooldown' | 'error' {
   return status === 429 || status === 503 || status === 529 || (status >= 500 && status < 600)
     ? 'cooldown'
     : 'error';
@@ -269,7 +265,7 @@ export function probeMaxBytes(ctx: AppContext): number {
  * must not record (or log) the same failure again. Carrying the measured numbers in
  * the error lets `syncAllEnabledProviders` report the real latency and log once.
  */
-export class SyncProbeFailure extends Error {
+class SyncProbeFailure extends Error {
   readonly providerId: string;
   /** Upstream HTTP status, or 0 for a network/timeout failure. */
   readonly status: number;
@@ -331,7 +327,7 @@ export async function probeAndRecord(
  * neither re-attributed nor deleted, so two providers reporting the same model id
  * cannot steal it from each other (see SPEC §3 sync semantics).
  */
-export async function syncProviderModels(ctx: AppContext, provider: ProviderRow): Promise<SyncResult> {
+async function syncProviderModels(ctx: AppContext, provider: ProviderRow): Promise<SyncResult> {
   // AD-03: sync reaches the network exactly like a probe, so the SSRF guard applies
   // here too (a legacy row may predate the guard, the scheduler calls this directly).
   assertPublicProviderUrl(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
@@ -431,7 +427,7 @@ export async function syncProviderModels(ctx: AppContext, provider: ProviderRow)
 /* ------------------------------------------------------ multi-provider sync (AD-17) */
 
 /** Per-provider outcome of `syncAllEnabledProviders`. */
-export interface ProviderSyncOutcome {
+interface ProviderSyncOutcome {
   providerId: string;
   providerName: string;
   ok: boolean;
@@ -452,7 +448,7 @@ export interface SyncAllResult extends SyncResult {
 }
 
 /** Two concurrent upstream round-trips keep a big catalog calm without serializing it. */
-export const SYNC_ALL_CONCURRENCY = 2;
+const SYNC_ALL_CONCURRENCY = 2;
 
 /**
  * AD-17: `runModelSync`/`maybeSync` used to sync only the first enabled provider, so
@@ -494,14 +490,7 @@ export async function syncAllEnabledProviders(
         // Parity with the single-provider sync route: a healthy round-trip refreshes
         // the provider's health counters, and an unrecognized catalog does not.
         if (result.warning === undefined) {
-          ctx.repo.recordProviderSuccess(provider.id, result.latencyMs);
-          ctx.events.emitProvider({
-            providerId: provider.id,
-            state: 'ok',
-            status: 200,
-            message: null,
-            ts: Date.now(),
-          });
+          recordProbeSuccess(ctx, provider.id, result.latencyMs, 200);
         }
       } catch (error) {
         // The SSRF guard raises an authored HttpError (client-safe); every other

@@ -18,7 +18,7 @@ export function msUntilNextLocalMidnight(now: number): number {
 }
 
 /** Outcome of the post-sweep `PRAGMA wal_checkpoint(TRUNCATE)`. */
-export type WalCheckpointOutcome =
+type WalCheckpointOutcome =
   /** The WAL was fully checkpointed and truncated. */
   | 'truncated'
   /** A reader/writer kept the checkpoint from completing; the WAL stays as it was. */
