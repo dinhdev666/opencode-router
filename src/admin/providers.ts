@@ -4,6 +4,7 @@
  */
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
+import { SETTING_MODELS_SYNC_PROVIDER_ID } from '../db/repos.js';
 import type { ProviderRow } from '../types.js';
 import {
   HttpError,
@@ -21,7 +22,6 @@ import {
   providerNameFrom,
 } from './util.js';
 import {
-  SETTING_MODELS_SYNC_PROVIDER_ID,
   probeAndRecord,
   probeMaxBytes,
   probeProvider,
@@ -29,7 +29,7 @@ import {
   runProviderSyncRoute,
 } from './sync.js';
 
-export interface ProviderView {
+interface ProviderView {
   id: string;
   name: string;
   baseUrl: string;
@@ -48,7 +48,7 @@ export interface ProviderView {
   updatedAt: number;
 }
 
-export function providerView(provider: ProviderRow): ProviderView {
+function providerView(provider: ProviderRow): ProviderView {
   return {
     id: provider.id,
     name: provider.name,

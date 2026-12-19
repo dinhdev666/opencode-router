@@ -5,7 +5,11 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { getActiveRequests } from '../core/context.js';
-import type { StatsOverview } from '../db/repos.js';
+import {
+  SETTING_MODELS_SYNC_PROVIDER_ID,
+  SETTING_MODELS_SYNCED_AT,
+  type StatsOverview,
+} from '../db/repos.js';
 import type { SessionRow } from '../types.js';
 import { formatSseJson } from '../util/sse.js';
 import {
@@ -19,14 +23,13 @@ import {
   activeKeyCount,
 } from './util.js';
 import { buildDiagnostics } from './diagnostics.js';
-import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from './sync.js';
 
 interface WindowConfig {
   windowMs: number;
   bucketMs: number;
 }
 
-export const STATS_WINDOWS: Record<string, WindowConfig> = {
+const STATS_WINDOWS: Record<string, WindowConfig> = {
   '1h': { windowMs: 3_600_000, bucketMs: 60_000 },
   '6h': { windowMs: 21_600_000, bucketMs: 300_000 },
   '24h': { windowMs: 86_400_000, bucketMs: 600_000 },

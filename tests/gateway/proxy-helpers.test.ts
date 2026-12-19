@@ -4,17 +4,19 @@ import {
   MAX_UPSTREAM_RESPONSE_BYTES,
   bodyReadFailureStatus,
   forwardedResponseHeaders,
-  nextBoundary,
   parseRetryAfter,
   parseUpstreamResponseMaxBytes,
   preBodyWriteFailureStatus,
   retryAfterSeconds,
-  rewriteSseFrame,
   sanitizeHeaderValue,
   smallestCooldownUntil,
+} from '../../src/gateway/proxy.js';
+import {
+  nextBoundary,
+  rewriteSseFrame,
   stripTopLevelXOpencode,
   stripXOpencode,
-} from '../../src/gateway/proxy.js';
+} from '../../src/gateway/payload-rewrite.js';
 import { provider } from '../helpers.js';
 
 describe('stripXOpencode', () => {

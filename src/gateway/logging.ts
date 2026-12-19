@@ -22,7 +22,7 @@ export function emitRequestStart(ctx: AppContext, event: RequestStartEvent): voi
   guardedEmit(ctx, 'request:start', () => ctx.events.emitRequestStart(event));
 }
 
-export function emitRequestEnd(ctx: AppContext, event: RequestEndEvent): void {
+function emitRequestEnd(ctx: AppContext, event: RequestEndEvent): void {
   guardedEmit(ctx, 'request:end', () => ctx.events.emitRequestEnd(event));
 }
 

@@ -2,7 +2,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import { AnimatedNumber } from './AnimatedNumber';
 import { Sparkline } from './charts/Sparkline';
 
-export type KpiTone = 'neutral' | 'ok' | 'warn' | 'err';
+type KpiTone = 'neutral' | 'ok' | 'warn' | 'err';
 
 const toneColor: Record<KpiTone, string> = {
   neutral: 'var(--fg)',

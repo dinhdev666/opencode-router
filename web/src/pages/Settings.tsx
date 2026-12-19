@@ -137,7 +137,7 @@ function parseDiagnostics(payload: unknown): DiagnosticsPayload | null {
   };
 }
 
-/** Local byte formatter: this page must not depend on lib exports another stream may prune. */
+/** Local byte formatter for diagnostics storage figures. */
 function formatBytesLocal(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes)) return '—';
   if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -184,7 +184,7 @@ function ResetFieldButton({
   );
 }
 
-/** Saves the export as a local file; the blob is revoked once the browser starts the download. */
+/** Saves the export as a local file through the shared delayed-revocation download helper. */
 function downloadSnapshotFile(text: string, filename: string): void {
   downloadBlob(new Blob([text], { type: 'application/json' }), filename);
 }

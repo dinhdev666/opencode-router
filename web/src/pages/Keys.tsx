@@ -24,7 +24,7 @@ type PendingAction =
 
 /**
  * The three limit/identity fields of the **edit** modal. Defined in this file because
- * `web-a11y.test.ts` pins the `error`/`invalid` wiring to `pages/Keys.tsx`.
+ * `tests/web/a11y.test.ts` pins the `error`/`invalid` wiring to `pages/Keys.tsx`.
  *
  * The create modal keeps its own inline block: the suite pins four error-slot literals that
  * a single parameterised copy cannot reproduce verbatim — the create spelling

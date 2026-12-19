@@ -5,7 +5,7 @@ import { IconButton } from './Button';
 import { useDialogFocus, type DialogInitialFocus } from '../../lib/useDialogFocus';
 import { acquireBodyScrollLock } from '../../lib/scroll-lock';
 
-export type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
+type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
 
 const widthFor: Record<ModalSize, string> = {
   sm: '26rem',

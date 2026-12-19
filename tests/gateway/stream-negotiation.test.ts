@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { EventBus } from '../../src/core/events.js';
-import { learnedModelOwner, resetModelAffinity } from '../../src/gateway/proxy.js';
+import { learnedModelOwner, resetModelAffinity } from '../../src/gateway/model-affinity.js';
 import { createTestDb, type TestDb } from '../helpers.js';
 import { buildGatewayApp, chatBody, gatewayFetch as fetchGateway, seedProvider } from '../support/gateway-app.js';
 import { closeAllUpstreams, jsonResponse, sseStreamResponse, startUpstream, waitFor } from '../support/upstream.js';

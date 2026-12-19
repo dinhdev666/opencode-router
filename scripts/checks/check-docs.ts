@@ -28,6 +28,15 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkEnvExampleParity, loadEnvExample } from './check-env-example.js';
+import {
+  expectationFailure,
+  invertCaseFromArgv,
+  isSelfTestInvocation,
+  reportSelfTest,
+  selfTestRegistrationFailures,
+  skippedCaseFailures,
+  unknownInvertFailure,
+} from '../lib/self-test.js';
 
 const ROOT = resolve(process.cwd());
 export const DOC_FILES = ['docs/SPEC.md', 'docs/API.md'];
@@ -834,17 +843,10 @@ export const MIN_DOC_SELF_TEST_CASES = 20;
 
 /** B1: why a fixture list is unable to fail the checker (empty, too small, missing names). */
 export function docSelfTestRegistrationFailures(fixtures: readonly { name: string }[]): string[] {
-  const failures: string[] = [];
-  if (fixtures.length < MIN_DOC_SELF_TEST_CASES) {
-    failures.push(
-      fixtures.length === 0
-        ? `no fixtures were registered; the self-test would pass vacuously (expected at least ${MIN_DOC_SELF_TEST_CASES})`
-        : `only ${fixtures.length} fixture(s) registered; at least ${MIN_DOC_SELF_TEST_CASES} are required or the self-test passes vacuously`,
-    );
-  }
-  const missing = DOC_SELF_TEST_CASE_NAMES.filter((name) => !fixtures.some((fixture) => fixture.name === name));
-  if (missing.length > 0) failures.push(`expected case(s) did not run: ${missing.join(', ')}`);
-  return failures;
+  return selfTestRegistrationFailures(fixtures, {
+    minimum: MIN_DOC_SELF_TEST_CASES,
+    expectedNames: DOC_SELF_TEST_CASE_NAMES,
+  });
 }
 
 /**
@@ -869,12 +871,9 @@ export function runSelfTest(
   failures.push(...docSelfTestRegistrationFailures(fixtures));
   // T5: an unknown case name used to invert nothing and still exit 0, so a typo in CI
   // (or in these docs) silently disabled the proof that the checker can fail.
-  if (options.invertCase !== undefined && !fixtures.some((fixture) => fixture.name === options.invertCase)) {
-    failures.push(
-      `unknown --self-test-invert fixture "${options.invertCase}"; valid fixture(s): ${fixtures
-        .map((fixture) => fixture.name)
-        .join(', ')}`,
-    );
+  const unknownInvert = unknownInvertFailure(fixtures, options.invertCase);
+  if (unknownInvert !== null) {
+    failures.push(unknownInvert);
     return { failures, cases: fixtures.length };
   }
   const executed = new Set<string>();
@@ -888,36 +887,27 @@ export function runSelfTest(
       const { findings } = runCheck(root);
       const clean = findings.length === 0;
       const expectedClean = options.invertCase === applied.name ? !applied.expectClean : applied.expectClean;
-      if (clean !== expectedClean) {
-        const detail = findings.map((finding) => `${finding.group}: ${finding.message}`).join('; ');
-        failures.push(
-          `${applied.name}: expected ${expectedClean ? 'no drift' : 'drift'}, got ${clean ? 'no drift' : detail}${options.invertCase === applied.name ? ' [inverted expectation]' : ''}`,
-        );
-      }
+      const failure = expectationFailure({
+        name: applied.name,
+        expectedClean,
+        clean,
+        invertCase: options.invertCase,
+        actualDetail: findings.map((finding) => `${finding.group}: ${finding.message}`).join('; '),
+      });
+      if (failure !== null) failures.push(failure);
     } catch (error) {
       failures.push(`${fixture.name}: threw ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   }
-  // B1: a registered fixture that never reaches the loop is a silent gap, not a pass.
-  const skipped = fixtures.filter((fixture) => !executed.has(fixture.name)).map((fixture) => fixture.name);
-  if (skipped.length > 0) failures.push(`registered case(s) did not run: ${skipped.join(', ')}`);
+  failures.push(...skippedCaseFailures(fixtures, executed));
   return { failures, cases: fixtures.length };
 }
 
 function main(): void {
-  if (process.argv.includes('--self-test') || process.argv.includes('--self-test-invert')) {
-    const invertIndex = process.argv.indexOf('--self-test-invert');
-    const invertCase = invertIndex >= 0 ? (process.argv[invertIndex + 1] ?? '') : undefined;
-    const { failures, cases } = runSelfTest({ invertCase });
-    for (const failure of failures) console.error(`FAIL  ${failure}`);
-    if (failures.length === 0) {
-      console.log(`check-docs self-test passed (${cases} fixture(s)).`);
-      return;
-    }
-    console.error(`check-docs self-test failed: ${failures.length} of ${cases} fixture(s) behaved unexpectedly.`);
-    process.exitCode = 1;
+  if (isSelfTestInvocation()) {
+    reportSelfTest('check-docs', runSelfTest({ invertCase: invertCaseFromArgv() }));
     return;
   }
 

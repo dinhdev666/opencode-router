@@ -3,6 +3,7 @@
  */
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
+import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from '../db/repos.js';
 import type { ModelRow } from '../types.js';
 import {
   HttpError,
@@ -20,14 +21,12 @@ import {
   stringList,
 } from './util.js';
 import {
-  SETTING_MODELS_SYNC_PROVIDER_ID,
-  SETTING_MODELS_SYNCED_AT,
   runProviderSyncRoute,
   syncAllEnabledProviders,
 } from './sync.js';
 
 /** AD-05: the global body limit is 128 MB, so the id list needs its own cap. */
-export const MAX_BULK_MODEL_IDS = 1_000;
+const MAX_BULK_MODEL_IDS = 1_000;
 
 function loadModel(ctx: AppContext, id: string): ModelRow {
   const model = ctx.repo.getModel(id);

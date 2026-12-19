@@ -89,7 +89,7 @@ export function asInt(value: unknown): number | null {
  * AD-12: like `asInt` but refuses to round. Imported snapshot numbers are applied
  * verbatim, so `contextLength: 1.9` must be a `400` instead of silently becoming `1`.
  */
-export function asStrictInt(value: unknown): number | null {
+function asStrictInt(value: unknown): number | null {
   if (typeof value === 'number') return Number.isInteger(value) ? value : null;
   if (typeof value === 'string' && value.trim().length > 0) {
     const parsed = Number(value);
@@ -120,16 +120,16 @@ export function strictInt(value: unknown, field: string, fallback: number): numb
 
 /* --------------------------------------------------------- settings validation */
 
-export const BOOL_SETTINGS: ReadonlySet<string> = new Set(['auto_sync_models', 'model_allow_unknown']);
+const BOOL_SETTINGS: ReadonlySet<string> = new Set(['auto_sync_models', 'model_allow_unknown']);
 
-export interface IntSetting {
+interface IntSetting {
   min: number;
   max: number;
   /** When set, values below it are only valid as exactly `0` (an "off" sentinel). */
   zeroOrMin?: number;
 }
 
-export const INT_SETTINGS: Record<string, IntSetting> = {
+const INT_SETTINGS: Record<string, IntSetting> = {
   max_retries: { min: 1, max: 10 },
   provider_cooldown_ms: { min: 0, max: 3_600_000 },
   request_timeout_ms: { min: 1_000, max: 3_600_000 },
@@ -142,7 +142,7 @@ export const INT_SETTINGS: Record<string, IntSetting> = {
   upstream_response_max_bytes: { min: 0, max: 1_073_741_824, zeroOrMin: 1_024 },
 };
 
-export const ROTATION_STRATEGIES: ReadonlySet<string> = new Set(['round-robin', 'priority', 'random']);
+const ROTATION_STRATEGIES: ReadonlySet<string> = new Set(['round-robin', 'priority', 'random']);
 
 /**
  * AD-06: validate every entry *before* anything is written, then apply the whole
@@ -206,7 +206,7 @@ export function stringList(value: unknown): string[] | null {
   return out;
 }
 
-export function requireString(value: unknown, field: string): string {
+function requireString(value: unknown, field: string): string {
   const parsed = asString(value);
   if (!parsed) fail(400, 'invalid_request', `${field} is required`);
   return parsed;
@@ -221,13 +221,13 @@ export function requireString(value: unknown, field: string): string {
  * by both paths.
  */
 export const MAX_PROVIDER_ID_CHARS = 64;
-export const MAX_PROVIDER_NAME_CHARS = 120;
-export const MAX_PROVIDER_PRIORITY = 10_000;
+const MAX_PROVIDER_NAME_CHARS = 120;
+const MAX_PROVIDER_PRIORITY = 10_000;
 export const MAX_PROVIDER_BASE_URL_CHARS = 2_000;
-export const MAX_MODEL_NAME_CHARS = 200;
-export const MAX_KEY_NAME_CHARS = 120;
+const MAX_MODEL_NAME_CHARS = 200;
+const MAX_KEY_NAME_CHARS = 120;
 
-export function assertMaxChars(value: string, field: string, max: number): void {
+function assertMaxChars(value: string, field: string, max: number): void {
   if (value.length > max) {
     fail(400, 'invalid_request', `${field} must be at most ${max} characters`);
   }
@@ -290,11 +290,11 @@ export function keyNameFrom(value: unknown, field = 'name'): string {
 /* ------------------------------------------------- C3 per-key request limits */
 
 /** C3: requests per minute a single gateway key may issue; `0` means unlimited. */
-export const MAX_KEY_RATE_LIMIT_RPM = 100_000;
+const MAX_KEY_RATE_LIMIT_RPM = 100_000;
 /** C3: most model ids one key's allowlist may carry (the column is JSON in one row). */
-export const MAX_KEY_ALLOWED_MODELS = 200;
+const MAX_KEY_ALLOWED_MODELS = 200;
 /** C3: longest single model id accepted in an allowlist. */
-export const MAX_KEY_ALLOWED_MODEL_CHARS = 200;
+const MAX_KEY_ALLOWED_MODEL_CHARS = 200;
 
 /**
  * Parses an optional request budget. `undefined` means "the field was omitted"; an explicit
@@ -408,7 +408,7 @@ export function optionalInt(value: unknown, field: string): number | null {
  * Without a bound a 400-digit `?since=` parsed to `Infinity` and silently returned
  * an empty page instead of a `400`.
  */
-export const MAX_TIMESTAMP_MS = 253_402_300_799_999;
+const MAX_TIMESTAMP_MS = 253_402_300_799_999;
 
 export function asTimestamp(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
@@ -437,7 +437,7 @@ export function queryTimestamp(value: unknown, field: string): number | null {
   return parsed;
 }
 
-/** Like `requireInt`, but rejects fractional values instead of truncating them. */
+/** Like `asInt`, but rejects fractional values instead of truncating them. */
 export function queryInt(value: unknown, field: string, min: number, max: number): number {
   const parsed =
     typeof value === 'number'
@@ -559,7 +559,6 @@ export function assertPublicProviderUrl(rawUrl: string, allowPrivate: boolean): 
     host = new URL(rawUrl).hostname;
   } catch {
     fail(400, 'invalid_request', 'baseUrl must be a valid URL');
-    return;
   }
   if (allowPrivate) return;
   // AD-01: `new URL('http://localhost./').hostname` keeps the trailing dot, which
@@ -614,7 +613,6 @@ export function httpBaseUrl(value: unknown): string {
     parsed = new URL(url);
   } catch {
     fail(400, 'invalid_request', 'baseUrl must be a valid URL');
-    return '';
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     fail(400, 'invalid_request', 'baseUrl must start with http:// or https://');
@@ -631,7 +629,7 @@ export function httpBaseUrl(value: unknown): string {
  * AD-08: never expose the stored provider key. Short keys are fully masked and
  * long keys reveal at most 4 characters in total (`sk-123456` used to leak 8 of 9).
  */
-export const MASKED_KEY_MIN_LENGTH = 12;
+const MASKED_KEY_MIN_LENGTH = 12;
 
 export function maskApiKey(key: string | null | undefined): string {
   if (!key) return '';
@@ -695,7 +693,7 @@ export function sanitizeSettings(settings: Record<string, string>): {
  * actor column and the client IP is appended to the detail; both stay absent
  * (actor `dashboard`) for callers without a request.
  */
-export function auditActor(request: FastifyRequest | null | undefined): string {
+function auditActor(request: FastifyRequest | null | undefined): string {
   const sessionId = request?.adminSession?.id;
   if (sessionId) return `session:${sessionId}`;
   return 'dashboard';
@@ -719,7 +717,7 @@ export function audit(
   }
 }
 
-export interface ProviderHealthEntry {
+interface ProviderHealthEntry {
   id: string;
   name: string;
   status: ProviderStatus;
@@ -806,14 +804,14 @@ export function settingTimestamp(ctx: AppContext, key: string): number | null {
 }
 
 /** AD-23: maximum accepted `/logs?search=` length (the query is a full table scan). */
-export const MAX_LOG_SEARCH_LENGTH = 200;
+const MAX_LOG_SEARCH_LENGTH = 200;
 
 /**
  * Every `request_logs.surface` value the admin API accepts as a filter. Kept next to the
  * parser (not only in the type) so an added gateway surface cannot be filtered out of the
  * dashboard by accident: the `Surface` union and this list change together.
  */
-export const SURFACE_VALUES: readonly Surface[] = ['chat', 'responses', 'messages', 'embeddings'];
+const SURFACE_VALUES: readonly Surface[] = ['chat', 'responses', 'messages', 'embeddings'];
 
 export function parseLogQuery(request: FastifyRequest): LogQuery {
   // O04: reject a repeated parameter instead of silently ignoring it (the scalar parsers

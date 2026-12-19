@@ -3,7 +3,7 @@ import type { AppContext } from '../core/context.js';
 import type { ApiKeyRow } from '../types.js';
 import { ApiError } from '../util/errors.js';
 
-export const NO_API_KEY_MESSAGE =
+const NO_API_KEY_MESSAGE =
   'No gateway API key configured. Create one in the dashboard (API Keys tab).';
 
 /**
@@ -11,7 +11,7 @@ export const NO_API_KEY_MESSAGE =
  * audit trail is `request_logs`, so one `UPDATE api_keys` per key per 30 s is enough
  * for the hot path (same idea as the admin session touch throttle).
  */
-export const API_KEY_TOUCH_INTERVAL_MS = 30_000;
+const API_KEY_TOUCH_INTERVAL_MS = 30_000;
 /** Upper bound on tracked key ids; elapsed entries are dropped once it is exceeded. */
 const API_KEY_TOUCH_CACHE_MAX = 4_096;
 const lastTouchedAt = new Map<string, number>();

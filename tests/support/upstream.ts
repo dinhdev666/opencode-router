@@ -10,14 +10,14 @@ import type { AddressInfo } from 'node:net';
  * keeps the exact wire behaviour it had before.
  */
 
-export interface MockRequest {
+interface MockRequest {
   url: string;
   headers: IncomingMessage['headers'];
   body: Buffer;
 }
 
 /** Recorded request when the suite asked for `captureBodyAs: 'string'`. */
-export interface TextMockRequest {
+interface TextMockRequest {
   url: string;
   headers: IncomingMessage['headers'];
   body: string;

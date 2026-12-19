@@ -79,11 +79,20 @@ function redirectUnauthorized(): void {
   unauthorizedHandler?.();
 }
 
-export function buildQuery(query?: Record<string, QueryValue>): string {
-  if (!query) return '';
-  const params = new URLSearchParams();
+/** Drops absent/empty query values; shared by URL building and log-export params. */
+function compactQueryRecord(query: object): Record<string, QueryValue> {
+  const params: Record<string, QueryValue> = {};
   for (const [key, value] of Object.entries(query)) {
     if (value === undefined || value === null || value === '') continue;
+    params[key] = value as QueryValue;
+  }
+  return params;
+}
+
+function buildQuery(query?: Record<string, QueryValue>): string {
+  if (!query) return '';
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(compactQueryRecord(query))) {
     params.set(key, String(value));
   }
   const encoded = params.toString();
@@ -419,11 +428,6 @@ export function eventStreamUrl(): string {
 }
 
 /** Flattens the log filter into a query record, dropping empty values. */
-export function logQueryParams(query: LogQuery): Record<string, QueryValue> {
-  const params: Record<string, QueryValue> = {};
-  for (const [key, value] of Object.entries(query)) {
-    if (value === undefined || value === null || value === '') continue;
-    params[key] = value as QueryValue;
-  }
-  return params;
+function logQueryParams(query: LogQuery): Record<string, QueryValue> {
+  return compactQueryRecord(query);
 }

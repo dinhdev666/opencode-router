@@ -229,7 +229,7 @@ jobs:
       - name: Validate docker-compose.yml
         # A real compose parser runs here (a daemon is available on this runner), so a
         # file Docker Compose rejects fails the job instead of only being checked by the
-        # text assertions in tests/docker.test.ts.
+        # text assertions in tests/repo/docker.test.ts.
         run: docker compose config -q
 
       - name: Build image

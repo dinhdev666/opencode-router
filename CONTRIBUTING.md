@@ -8,7 +8,8 @@ coding standards, the commit-message convention enforced by CI, and the pull-req
 Requirements:
 
 - Node.js **≥ 22.13** (the gateway uses the built-in `node:sqlite` module without an experimental flag;
-  `.nvmrc` pins the CI major, and the `Lint & test` job runs the suite on the 22.13 floor and on Node 24)
+  `.nvmrc` pins the CI major, the required `Lint & test` job runs the suite on the 22.13 floor, and a
+  separate informational `Node 24 checks` job runs the same gate on Node 24)
 - pnpm **10+** (the repo pins `pnpm@10.18.0` through `packageManager`; CI uses pnpm 10)
 - A reachable OpenAI/Anthropic-compatible provider for manual testing (optional — the
   e2e suite ships deterministic mock upstreams)
@@ -25,7 +26,7 @@ For day-to-day work:
 
 ```bash
 pnpm dev        # API with watch mode
-pnpm dev:web    # dashboard dev server, proxies /admin and /v1 to :20125
+pnpm dev:web    # dashboard dev server, proxies /admin, /v1 and /health to :20125
 ```
 
 Default dashboard password is `123456` (change it in Settings → Security).

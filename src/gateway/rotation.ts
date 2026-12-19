@@ -21,7 +21,7 @@ export function resetRotationCursor(value = 0): void {
   cursor = value;
 }
 
-export function enabledProviders(providers: ProviderRow[]): ProviderRow[] {
+function enabledProviders(providers: ProviderRow[]): ProviderRow[] {
   return providers.filter((provider) => provider.enabled);
 }
 

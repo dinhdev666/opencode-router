@@ -6,8 +6,8 @@
 
 export type Surface = 'chat' | 'responses' | 'messages' | 'embeddings';
 export type StatsWindow = '1h' | '6h' | '24h' | '7d' | '30d';
-export type ProviderStatus = 'unknown' | 'ok' | 'error' | 'cooldown';
-export type ModelSource = 'sync' | 'manual';
+type ProviderStatus = 'unknown' | 'ok' | 'error' | 'cooldown';
+type ModelSource = 'sync' | 'manual';
 
 export const STATS_WINDOWS: StatsWindow[] = ['1h', '6h', '24h', '7d', '30d'];
 
@@ -171,7 +171,7 @@ export interface StatsSeriesPoint {
   tokens: number;
 }
 
-export interface StatsTotals {
+interface StatsTotals {
   requests: number;
   ok: number;
   errors: number;
@@ -188,7 +188,7 @@ export interface StatsTotals {
   avgTtfbMs: number;
 }
 
-export interface ProviderHealth {
+interface ProviderHealth {
   id: string;
   name: string;
   status: ProviderStatus;
@@ -201,7 +201,7 @@ export interface ProviderHealth {
   lastCheckedAt: number | null;
 }
 
-export interface StatsHealth {
+interface StatsHealth {
   /** `down` is emitted when no enabled provider exists; `degraded` when every enabled one is failing. */
   status: StatsHealthStatus;
   activeRequests: number;
@@ -210,7 +210,7 @@ export interface StatsHealth {
   keysActive: number;
 }
 
-export type StatsHealthStatus = ProviderStatus | 'ok' | 'degraded' | 'down';
+type StatsHealthStatus = ProviderStatus | 'ok' | 'degraded' | 'down';
 
 export interface StatsResponse {
   window: StatsWindow;
@@ -271,7 +271,7 @@ export function settingsValues(view: SettingsView | null | undefined): SettingsV
   return values;
 }
 
-export interface ServerCounts {
+interface ServerCounts {
   providers?: number;
   models?: number;
   modelsEnabled?: number;

@@ -4,7 +4,7 @@
  * secret) must never be reported as copied when neither path actually wrote it.
  */
 
-export interface ClipboardWriter {
+interface ClipboardWriter {
   writeText: (text: string) => Promise<void>;
 }
 

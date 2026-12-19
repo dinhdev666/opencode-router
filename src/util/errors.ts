@@ -73,7 +73,7 @@ export class ApiError extends Error {
   }
 }
 
-export function errorTypeForStatus(status: number): ErrorType {
+function errorTypeForStatus(status: number): ErrorType {
   if (status === 400 || status === 422) return 'invalid_request_error';
   if (status === 401) return 'authentication_error';
   if (status === 403) return 'permission_error';

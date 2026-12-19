@@ -15,7 +15,7 @@
 #   DOCKERHUB_NAMESPACE  publish into an organisation namespace instead of the account
 #                        (defaults to DOCKERHUB_USERNAME)
 #
-# `docs/SPEC.md` §5/§6 document this pipeline and `tests/docker.test.ts` asserts its wiring.
+# `docs/SPEC.md` §5/§6 document this pipeline and `tests/repo/docker.test.ts` asserts its wiring.
 name: Publish image
 
 on:

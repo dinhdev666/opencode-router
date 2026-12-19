@@ -22,7 +22,7 @@ import type { AppContext } from '../core/context.js';
 export const CORS_PREFLIGHT_MAX_AGE_SECONDS = 600;
 
 /** Methods the gateway actually serves; the browser enforces the intersection. */
-export const CORS_ALLOWED_METHODS = 'GET, HEAD, POST, OPTIONS';
+const CORS_ALLOWED_METHODS = 'GET, HEAD, POST, OPTIONS';
 
 /** Fallback allow-headers when a preflight does not name any (non-SDK tooling). */
 export const CORS_DEFAULT_ALLOWED_HEADERS = 'authorization, content-type, x-api-key';
@@ -47,7 +47,7 @@ const MAX_REQUESTED_HEADERS = 32;
 const HEADER_TOKEN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 
 /** True when CORS is configured at all. */
-export function corsEnabled(origins: readonly string[]): boolean {
+function corsEnabled(origins: readonly string[]): boolean {
   return origins.length > 0;
 }
 
@@ -92,7 +92,7 @@ export function mergeVary(existing: string | number | string[] | undefined, valu
  * non-hijacked `/v1/*` answer. Returns nothing when CORS is off or the origin is not
  * allowlisted, so a disallowed/absent origin behaves exactly as before this feature.
  */
-export function applyCorsResponseHeaders(
+function applyCorsResponseHeaders(
   reply: FastifyReply,
   origins: readonly string[],
   request: FastifyRequest,

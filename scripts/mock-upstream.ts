@@ -73,21 +73,25 @@ interface Control {
   total: number;
 }
 
-const control: Control = {
-  failAfter: null,
-  alwaysStatus: null,
-  delayMs: 0,
-  retryAfterSeconds: null,
-  frameDelayMs: 0,
-  fidelityFrames: false,
-  omitUsage: false,
-  chatStreamXOpencode: false,
-  frameTerminator: '\n\n',
-  streamNoBody: false,
-  streamEmpty200: false,
-  served: 0,
-  total: 0,
-};
+function freshControl(): Control {
+  return {
+    failAfter: null,
+    alwaysStatus: null,
+    delayMs: 0,
+    retryAfterSeconds: null,
+    frameDelayMs: 0,
+    fidelityFrames: false,
+    omitUsage: false,
+    chatStreamXOpencode: false,
+    frameTerminator: '\n\n',
+    streamNoBody: false,
+    streamEmpty200: false,
+    served: 0,
+    total: 0,
+  };
+}
+
+const control: Control = freshControl();
 /** Most recent `anthropic-version` the upstream received, echoed by `/__stats` (B4). */
 let lastAnthropicVersion: string | null = null;
 /** Cap for the diagnostic list: `/__control` only ever returns the last 5 entries. */
@@ -136,6 +140,22 @@ function sse(res: ServerResponse, event: string | null, data: unknown): void {
   // D-16: the terminator is configurable so the e2e suite can exercise the gateway's
   // mixed-line-ending frame scanner (`\r\n\n`, `\n\r\n`, `\r\r`).
   res.write(`${lines.join('\n')}${control.frameTerminator}`);
+}
+
+/** A chat-completion chunk with the mock's fixed identity and a fresh timestamp. */
+function chatChunk(
+  model: string,
+  choices: Array<Record<string, unknown>>,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    id: 'chatcmpl-mock',
+    object: 'chat.completion.chunk',
+    created: Date.now(),
+    model,
+    choices,
+    ...extra,
+  };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -286,38 +306,13 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
     const call = { id: 'call_mock_1', type: 'function', function: { name, arguments: args } };
     if (stream) {
       sseStart(res);
-      sse(res, null, {
-        id: 'chatcmpl-mock',
-        object: 'chat.completion.chunk',
-        created: Date.now(),
-        model,
-        choices: [{ index: 0, delta: { role: 'assistant', content: null }, finish_reason: null }],
-      });
-      sse(res, null, {
-        id: 'chatcmpl-mock',
-        object: 'chat.completion.chunk',
-        created: Date.now(),
-        model,
-        choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...call }] }, finish_reason: null }],
-      });
-      sse(res, null, {
-        id: 'chatcmpl-mock',
-        object: 'chat.completion.chunk',
-        created: Date.now(),
-        model,
-        choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
-      });
+      sse(res, null, chatChunk(model, [{ index: 0, delta: { role: 'assistant', content: null }, finish_reason: null }]));
+      sse(res, null, chatChunk(model, [{ index: 0, delta: { tool_calls: [{ index: 0, ...call }] }, finish_reason: null }]));
+      sse(res, null, chatChunk(model, [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]));
       // Real providers only report usage when the client asked for it; the e2e suite
       // asserts the gateway's include_usage injection through this branch.
       if (includeUsage && !control.omitUsage) {
-        sse(res, null, {
-          id: 'chatcmpl-mock',
-          object: 'chat.completion.chunk',
-          created: Date.now(),
-          model,
-          choices: [],
-          usage: { prompt_tokens: 9, completion_tokens: 8, total_tokens: 17 },
-        });
+        sse(res, null, chatChunk(model, [], { usage: { prompt_tokens: 9, completion_tokens: 8, total_tokens: 17 } }));
       }
       sse(res, null, '[DONE]');
       res.end();
@@ -346,50 +341,29 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
       res.write(Buffer.from([0xef, 0xbb, 0xbf]));
       res.write(Buffer.from([0x3a, 0x20, 0x80, 0x0a, 0x0a]));
     }
-    const firstChunk: Record<string, unknown> = {
-      id: 'chatcmpl-mock',
-      object: 'chat.completion.chunk',
-      created: Date.now(),
-      model,
-      choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
-    };
+    const firstChunk = chatChunk(model, [
+      { index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null },
+    ]);
     // e2e: provider-internal metadata injected into a live SSE frame must be stripped.
     if (control.chatStreamXOpencode) firstChunk.x_opencode = { session_id: 'ses_mock_stream_should_be_stripped' };
     sse(res, null, firstChunk);
     if (reasoning) {
       if (control.frameDelayMs > 0) await sleep(control.frameDelayMs);
-      sse(res, null, {
-        id: 'chatcmpl-mock',
-        object: 'chat.completion.chunk',
-        created: Date.now(),
-        model,
-        choices: [{ index: 0, delta: { reasoning_content: 'thinking about it' }, finish_reason: null }],
-      });
+      sse(
+        res,
+        null,
+        chatChunk(model, [
+          { index: 0, delta: { reasoning_content: 'thinking about it' }, finish_reason: null },
+        ]),
+      );
     }
     for (const word of reply.split(' ')) {
       if (control.frameDelayMs > 0) await sleep(control.frameDelayMs);
-      sse(res, null, {
-        id: 'chatcmpl-mock',
-        object: 'chat.completion.chunk',
-        created: Date.now(),
-        model,
-        choices: [{ index: 0, delta: { content: `${word} ` }, finish_reason: null }],
-      });
+      sse(res, null, chatChunk(model, [{ index: 0, delta: { content: `${word} ` }, finish_reason: null }]));
     }
-    sse(res, null, {
-      id: 'chatcmpl-mock',
-      object: 'chat.completion.chunk',
-      created: Date.now(),
-      model,
-      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-    });
+    sse(res, null, chatChunk(model, [{ index: 0, delta: {}, finish_reason: 'stop' }]));
     if (includeUsage && !control.omitUsage) {
-      sse(res, null, {
-        id: 'chatcmpl-mock',
-        object: 'chat.completion.chunk',
-        created: Date.now(),
-        model,
-        choices: [],
+      sse(res, null, chatChunk(model, [], {
         usage: {
           prompt_tokens: usage.promptTokens,
           completion_tokens: usage.completionTokens,
@@ -397,7 +371,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
           completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
           prompt_tokens_details: { cached_tokens: 3 },
         },
-      });
+      }));
     }
     sse(res, null, '[DONE]');
     res.end();
@@ -663,19 +637,7 @@ const server = createServer(async (req, res) => {
     if (path === '/__control') {
       const body = JSON.parse((await readBody(req)) || '{}') as Partial<Control> & { reset?: boolean };
       if (body.reset) {
-        control.served = 0;
-        control.total = 0;
-        control.failAfter = null;
-        control.alwaysStatus = null;
-        control.delayMs = 0;
-        control.retryAfterSeconds = null;
-        control.frameDelayMs = 0;
-        control.fidelityFrames = false;
-        control.omitUsage = false;
-        control.chatStreamXOpencode = false;
-        control.frameTerminator = '\n\n';
-        control.streamNoBody = false;
-        control.streamEmpty200 = false;
+        Object.assign(control, freshControl());
         lastAnthropicVersion = null;
         // T18: a reset is a clean slate, so the credential-failure view must not be stale.
         authFailures.length = 0;

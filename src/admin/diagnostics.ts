@@ -13,9 +13,9 @@ import { SCHEMA_VERSION } from '../db/schema.js';
 import { ADMIN_VERSION } from './util.js';
 import { getSchedulerStatus, type SchedulerStatus } from './scheduler.js';
 
-export type DiagnosticStatus = 'ok' | 'warn' | 'fail';
+type DiagnosticStatus = 'ok' | 'warn' | 'fail';
 
-export interface DiagnosticCheck {
+interface DiagnosticCheck {
   id: string;
   status: DiagnosticStatus;
   detail: string;
@@ -37,7 +37,7 @@ export interface DiagnosticsReport {
 }
 
 /** Schema generation this build understands, mirrored by `PRAGMA user_version`. */
-export const EXPECTED_SCHEMA_USER_VERSION = SCHEMA_VERSION;
+const EXPECTED_SCHEMA_USER_VERSION = SCHEMA_VERSION;
 /** Tables a usable database must have; a missing one means a partial/foreign file. */
 const REQUIRED_TABLES = [
   'settings',
@@ -50,7 +50,7 @@ const REQUIRED_TABLES = [
   'audit_logs',
 ] as const;
 /** Tolerated difference between the wall clock and the newest recorded timestamp. */
-export const CLOCK_SKEW_TOLERANCE_MS = 60_000;
+const CLOCK_SKEW_TOLERANCE_MS = 60_000;
 
 function queryNumber(ctx: AppContext, sql: string): number | null {
   try {

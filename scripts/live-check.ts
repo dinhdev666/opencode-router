@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { HARNESS_PINNED_ENV, stopChild, waitForHttpOk } from './lib/harness.js';
 
 /**
  * Live smoke test against a real provider endpoint (default: the reference provider).
@@ -81,19 +82,6 @@ async function check(name: string, fn: () => Promise<string | void>): Promise<vo
   }
 }
 
-async function waitFor(url: string, timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      if ((await liveFetch(url)).ok) return;
-    } catch {
-      /* retry */
-    }
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  throw new Error(`${url} not ready`);
-}
-
 async function admin(path: string, options: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<Response> {
   const headers: Record<string, string> = {};
   if (options.body !== undefined) headers['content-type'] = 'application/json';
@@ -152,14 +140,6 @@ export function extractSessionCookie(response: Response, label = 'login'): strin
   return cookie;
 }
 
-async function stop(child: ChildProcess | null): Promise<void> {
-  if (!child || child.exitCode !== null) return;
-  child.kill('SIGTERM');
-  const deadline = Date.now() + 4000;
-  while (child.exitCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 80));
-  if (child.exitCode === null) child.kill('SIGKILL');
-}
-
 /**
  * Hermetic child environment.
  *
@@ -169,11 +149,7 @@ async function stop(child: ChildProcess | null): Promise<void> {
  * `TRUST_PROXY`, or make `rotate-secret` answer `409 secret_from_env`. Pinning the
  * documented values keeps the live check reproducible on any checkout.
  */
-export const LIVE_PINNED_ENV: Readonly<Record<string, string>> = {
-  DASHBOARD_PASSWORD: '123456',
-  TRUST_PROXY: 'false',
-  ROUTER_SECRET: '',
-};
+export const LIVE_PINNED_ENV: Readonly<Record<string, string>> = HARNESS_PINNED_ENV;
 
 async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), 'okr-live-'));
@@ -194,7 +170,7 @@ async function main(): Promise<void> {
     });
     server.stdout?.on('data', () => undefined);
     server.stderr?.on('data', () => undefined);
-    await waitFor(`${BASE}/health`);
+    await waitForHttpOk(`${BASE}/health`, { pollMs: 200, probe: liveFetch });
 
     const login = await admin('/login', { body: { password: '123456' }, auth: false });
     cookie = extractSessionCookie(login);
@@ -332,7 +308,7 @@ async function main(): Promise<void> {
       return `${body.data.length} models`;
     });
   } finally {
-    await stop(server);
+    await stopChild(server);
     rmSync(dataDir, { recursive: true, force: true });
   }
 

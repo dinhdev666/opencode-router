@@ -8,12 +8,12 @@
 
 import { MAX_PAGE_SIZE } from './pagination.js';
 
-export const LOG_SURFACES = ['all', 'chat', 'responses', 'messages', 'embeddings'] as const;
-export const LOG_OK_FILTERS = ['all', 'ok', 'error'] as const;
-export const LOG_STREAM_FILTERS = ['all', 'stream', 'buffered'] as const;
-export const LOG_RANGE_FILTERS = ['any', '15m', '1h', '24h', '7d'] as const;
+const LOG_SURFACES = ['all', 'chat', 'responses', 'messages', 'embeddings'] as const;
+const LOG_OK_FILTERS = ['all', 'ok', 'error'] as const;
+const LOG_STREAM_FILTERS = ['all', 'stream', 'buffered'] as const;
+const LOG_RANGE_FILTERS = ['any', '15m', '1h', '24h', '7d'] as const;
 /** Time column rendering: relative ("3m ago") or the absolute timestamp. */
-export const LOG_TIME_MODES = ['relative', 'absolute'] as const;
+const LOG_TIME_MODES = ['relative', 'absolute'] as const;
 
 export type LogSurfaceFilter = (typeof LOG_SURFACES)[number];
 export type LogOkFilter = (typeof LOG_OK_FILTERS)[number];

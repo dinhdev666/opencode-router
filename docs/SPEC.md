@@ -888,8 +888,8 @@ server-side session gate first.
   (`border-white/10` dark, `border-black/5` light), layered depth shadows, inner top highlight.
 - Ambient background: fixed radial gradient mesh + fine noise/grid overlay, slow drift animation.
 - Typography: Inter Variable; tabular-nums for all numbers; tight tracking on headings; clear hierarchy.
-- Motion: 150–250ms ease transitions, hover lift on cards, animated number counters, skeleton shimmer,
-  staggered list entrance. Respect `prefers-reduced-motion`.
+- Motion: 150–250ms ease transitions, hover lift on cards, animated number counters, skeleton shimmer.
+  Respect `prefers-reduced-motion`.
 - Light/dark toggle persisted in `localStorage` (`okr-theme`), default dark, applied via `.dark` class on
   `<html>`; Tailwind v4 dark variant wired with `@custom-variant dark (&:where(.dark, .dark *))`.
 - Custom SVG charts (area/line/donut/bars) — no chart dependency. Gradient fills, hover tooltips.
@@ -1046,7 +1046,7 @@ and is unaffected.
   against a throw-away volume, asserting `/health` returns `"status":"ok"` and `/dashboard` answers `302` to
   `/login`, then removes the container, volume and image.
 - Publishes on a version tag: `.github/workflows/publish.yml` runs on `v*.*.*` tag pushes (plus a manual
-  `workflow_dispatch` that takes an existing tag, the platforms and an `allow_unmerged` override). The
+  `workflow_dispatch` that takes an existing tag and an `allow_unmerged` override). The
   resolver fails a tag without the `v` prefix, one that is not strict `v<major>.<minor>.<patch>[-prerelease]`
   (build metadata is rejected too: `+` is not a legal Docker tag character) and one whose commit is not an
   ancestor of `origin/main` (untested by the main-branch gate). The target platforms are fixed at workflow
@@ -1086,7 +1086,8 @@ and is unaffected.
   only, matching the README "Exposure" guidance and every documented `docker run` example), the named volume
   `router-data` mounted at `/data`, `restart: unless-stopped`, the same healthcheck, and documented optional
   environment variables (`DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY`, `PUBLIC_URL`,
-  `PROVIDER_ALLOW_PRIVATE_HOSTS`).
+  `PROVIDER_ALLOW_PRIVATE_HOSTS`, `GATEWAY_CORS_ORIGINS`, `METRICS_TOKEN`); `NODE_ENV` is pinned to
+  `production`.
 - `.dockerignore` keeps the build context minimal and secret-free: `node_modules`, `dist`, `web/dist`, `data`,
   `tmp`, `.git`, `.env*` (except `.env.example`), database files, logs, coverage and docs are never sent to the
   daemon.

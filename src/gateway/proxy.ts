@@ -17,12 +17,14 @@ import { forwardHeaders } from './forward-headers.js';
 import { sendApiError } from './errors.js';
 import { emitProvider, newAttempt, recordRequestLog } from './logging.js';
 import { normalizeBody } from './normalize.js';
+import { learnedModelOwner, rememberModelOwner } from './model-affinity.js';
+import { nextBoundary, rewriteSseFrame, stripXOpencodeText } from './payload-rewrite.js';
 import { gatewayState } from './preauth.js';
 import { orderProviders, parseRotationStrategy } from './rotation.js';
 import { securityHeaders } from './security-headers.js';
 import { emptyUsage, extractUsageFromFrame, extractUsageFromJson, mergeUsage } from './usage.js';
 
-export interface ProxyRoute {
+interface ProxyRoute {
   url: string;
   surface: Surface;
   upstreamPath: string;
@@ -118,7 +120,7 @@ export function parseRetryAfter(value: string | null, now = Date.now()): ParsedR
 /** `upstream_response_max_bytes` maximum (1 GiB); `0` disables the cap. */
 export const MAX_UPSTREAM_RESPONSE_BYTES = 1_073_741_824;
 /** Smallest meaningful non-zero cap (1 KiB); smaller values are ignored. */
-export const MIN_UPSTREAM_RESPONSE_BYTES = 1_024;
+const MIN_UPSTREAM_RESPONSE_BYTES = 1_024;
 
 /**
  * A-06: parses the `upstream_response_max_bytes` setting. `0` (the default) means
@@ -650,6 +652,27 @@ async function runAttempt(
         error: new ApiError('connection_error', 'Client aborted the request.', { code: 'client_aborted' }),
       };
     }
+    const persistTerminalFailure = (failure: ApiError): void => {
+      ctx.repo.insertAttempt(
+        newAttempt({
+          requestId: options.requestId,
+          providerId: provider.id,
+          providerName: provider.name,
+          attempt: options.attempt,
+          status: null,
+          ok: false,
+          errorCode: failure.code ?? failure.type,
+          errorMessage: failure.message,
+          latencyMs,
+        }),
+      );
+      ctx.repo.recordProviderFailure(provider.id, null, failure.message, options.cooldownMs);
+      emitProviderTransition(ctx, provider, {
+        state: 'error',
+        status: null,
+        message: failure.message,
+      });
+    };
     if (isTimeoutReason(abortReason)) {
       const timeoutError =
         error instanceof ApiError
@@ -660,25 +683,7 @@ async function runAttempt(
       // GW-02: a timed-out attempt is an ordinary failed attempt: it gets its
       // `request_attempts` row, a provider cooldown and a provider event, so the
       // provider is not retried first on the next request.
-      ctx.repo.insertAttempt(
-        newAttempt({
-          requestId: options.requestId,
-          providerId: provider.id,
-          providerName: provider.name,
-          attempt: options.attempt,
-          status: null,
-          ok: false,
-          errorCode: timeoutError.code ?? timeoutError.type,
-          errorMessage: timeoutError.message,
-          latencyMs,
-        }),
-      );
-      ctx.repo.recordProviderFailure(provider.id, null, timeoutError.message, options.cooldownMs);
-      emitProviderTransition(ctx, provider, {
-        state: 'error',
-        status: null,
-        message: timeoutError.message,
-      });
+      persistTerminalFailure(timeoutError);
       return { kind: 'abort', latencyMs, timedOut: true, error: timeoutError };
     }
     const apiError =
@@ -689,116 +694,12 @@ async function runAttempt(
             // Defence in depth (A-05/A-10): a runtime message must never carry the key.
             scrubSecrets(error instanceof Error ? error.message : String(error), [provider.apiKey]),
           );
-    ctx.repo.insertAttempt(
-      newAttempt({
-        requestId: options.requestId,
-        providerId: provider.id,
-        providerName: provider.name,
-        attempt: options.attempt,
-        status: null,
-        ok: false,
-        errorCode: apiError.code ?? apiError.type,
-        errorMessage: apiError.message,
-        latencyMs,
-      }),
-    );
-    ctx.repo.recordProviderFailure(provider.id, null, apiError.message, options.cooldownMs);
-    emitProviderTransition(ctx, provider, {
-      state: 'error',
-      status: null,
-      message: apiError.message,
-    });
+    persistTerminalFailure(apiError);
     return { kind: 'retry', status: null, error: apiError, latencyMs };
   }
 }
 
 /* ---------------------------------------------------------------- passthrough */
-
-/**
- * Removes provider-internal `x_opencode` keys from a parsed payload: at its top
- * level and inside the known event wrappers (`response`, `message`) that the
- * Responses / Messages SSE surfaces use. Returns the input untouched when there
- * is nothing to strip so byte-faithful forwarding is preserved.
- */
-export function stripXOpencode(value: unknown): unknown {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-  const record = value as Record<string, unknown>;
-  let changed = false;
-  const out: Record<string, unknown> = { ...record };
-  if ('x_opencode' in out) {
-    delete out.x_opencode;
-    changed = true;
-  }
-  for (const wrapper of ['response', 'message']) {
-    const nested = out[wrapper];
-    if (
-      nested &&
-      typeof nested === 'object' &&
-      !Array.isArray(nested) &&
-      'x_opencode' in (nested as Record<string, unknown>)
-    ) {
-      const nestedCopy = { ...(nested as Record<string, unknown>) };
-      delete nestedCopy.x_opencode;
-      out[wrapper] = nestedCopy;
-      changed = true;
-    }
-  }
-  return changed ? out : value;
-}
-
-/**
- * A-06: string form of `stripTopLevelXOpencode`. The caller decodes the body once and
- * reuses the returned text for the usage parse instead of decoding it twice.
- */
-export function stripXOpencodeText(text: string): { text: string; changed: boolean } {
-  if (!text.includes('x_opencode')) return { text, changed: false };
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    const stripped = stripXOpencode(parsed);
-    if (stripped !== parsed) return { text: JSON.stringify(stripped), changed: true };
-  } catch {
-    /* not JSON, forward untouched */
-  }
-  return { text, changed: false };
-}
-
-/** Removes provider-internal `x_opencode` keys, keeping all other bytes when possible. */
-export function stripTopLevelXOpencode(buffer: Buffer): Buffer {
-  const result = stripXOpencodeText(buffer.toString('utf8'));
-  return result.changed ? Buffer.from(result.text, 'utf8') : buffer;
-}
-
-/**
- * A-07: rewrites a single SSE frame only when it carries a provider `x_opencode` key.
- * Every `data:` line of the frame is joined (SSE semantics) before parsing, and a
- * change is re-emitted as one canonical `data:` line; an untouched frame is returned
- * byte-identical so invalid UTF-8 / BOMs are never re-encoded.
- */
-export function rewriteSseFrame(frame: string): string {
-  if (!frame.includes('x_opencode')) return frame;
-  // SSE allows LF, CRLF and bare CR line endings; `nextBoundary` accepts all of them
-  // as terminators, so detection must split on all of them too (G2). Splitting keeps
-  // the line count, so the untouched-frame path still returns the original bytes.
-  const lines = frame.split(/\r\n|\r|\n/);
-  const dataIndexes: number[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    if (lines[index]!.startsWith('data:')) dataIndexes.push(index);
-  }
-  if (dataIndexes.length === 0) return frame;
-  const payload = dataIndexes.map((index) => lines[index]!.slice(5).replace(/^ /, '')).join('\n');
-  if (!payload.startsWith('{')) return frame;
-  try {
-    const parsed = JSON.parse(payload) as unknown;
-    const stripped = stripXOpencode(parsed);
-    if (stripped === parsed) return frame;
-    lines[dataIndexes[0]!] = `data: ${JSON.stringify(stripped)}`;
-    // Drop the remaining data lines; a single canonical line stands for the frame.
-    for (let index = dataIndexes.length - 1; index >= 1; index -= 1) lines.splice(dataIndexes[index]!, 1);
-    return lines.join('\n');
-  } catch {
-    return frame;
-  }
-}
 
 /**
  * Forwards one completed frame. The original bytes are written untouched; the
@@ -817,39 +718,6 @@ function writeFrame(reply: FastifyReply, frame: Buffer, delimiter: Buffer): bool
   } catch {
     return false;
   }
-}
-
-/**
- * A-07: returns the byte range of the earliest SSE frame terminator. All separators
- * Node streams may emit are recognized (`\r\n\r\n`, `\n\n`, `\r\n\n`, `\n\r\n`, `\r\r`),
- * so a provider using a mixed line ending no longer stalls until the idle timeout.
- */
-export function nextBoundary(buffer: Buffer): { index: number; length: number } | null {
-  let index = 0;
-  while (index < buffer.length) {
-    // Jump between candidate line-ending bytes so large frames are not scanned byte
-    // by byte in JS (the buffers can be up to the SSE frame cap).
-    const lf = buffer.indexOf(0x0a, index);
-    const cr = buffer.indexOf(0x0d, index);
-    if (lf === -1 && cr === -1) return null;
-    index = cr === -1 ? lf : lf === -1 ? cr : Math.min(lf, cr);
-    const byte = buffer[index]!;
-    const second = buffer[index + 1];
-    if (byte === 0x0a) {
-      // \n\n / \n\r\n
-      if (second === 0x0a) return { index, length: 2 };
-      if (second === 0x0d && buffer[index + 2] === 0x0a) return { index, length: 3 };
-    } else {
-      // \r\r / \r\n\r\n / \r\n\n
-      if (second === 0x0d) return { index, length: 2 };
-      if (second === 0x0a) {
-        if (buffer[index + 2] === 0x0d && buffer[index + 3] === 0x0a) return { index, length: 4 };
-        if (buffer[index + 2] === 0x0a) return { index, length: 3 };
-      }
-    }
-    index += 1;
-  }
-  return null;
 }
 
 /**
@@ -1400,75 +1268,6 @@ function tooLargeOutcome(ttfbMs: number | null, maxBytes: number): SurfaceOutcom
     errorCode: 'upstream_response_too_large',
     errorMessage: `Upstream response exceeds the configured upstream_response_max_bytes limit (${maxBytes} bytes).`,
   };
-}
-
-/* --------------------------------------------------------------- G3 model affinity */
-
-/**
- * G3: how long a learned `model -> owner` affinity is trusted. Long enough that one
- * rotation mismatch is not re-paid for every request in a burst, short enough that a
- * re-synced catalog (or a model that moved to another provider) is re-learned quickly.
- */
-export const MODEL_OWNER_AFFINITY_TTL_MS = 10 * 60 * 1000;
-/** G3: hard cap on learned entries, so a long-running process cannot grow the map unbounded. */
-export const MODEL_OWNER_AFFINITY_MAX_ENTRIES = 500;
-
-interface ModelAffinityEntry {
-  providerId: string;
-  expiresAt: number;
-}
-
-/**
- * G3: `modelId -> owning providerId` learned from an observed 404 mismatch. A synced
- * catalog is normally shared by every interchangeable provider account, so owner-first
- * ordering must not be applied up front: that would pin every synced model to the
- * syncing provider and silently disable round-robin. Only a provider that answered 404
- * for a synced model proves the owner preference is needed, and only then is it learned.
- */
-const modelAffinity = new Map<string, ModelAffinityEntry>();
-
-/** Learned owner for `modelId`, or null when it was never learned or has expired. */
-export function learnedModelOwner(modelId: string, now = Date.now()): string | null {
-  const entry = modelAffinity.get(modelId);
-  if (entry === undefined) return null;
-  if (entry.expiresAt <= now) {
-    modelAffinity.delete(modelId);
-    return null;
-  }
-  return entry.providerId;
-}
-
-/**
- * Remembers the owner for `modelId` for one TTL. Expired entries are pruned on every
- * write and the map is capped, so neither a busy process nor an idle one keeps stale
- * state around.
- */
-export function rememberModelOwner(modelId: string, providerId: string, now = Date.now()): void {
-  for (const [key, entry] of modelAffinity) {
-    if (entry.expiresAt <= now) modelAffinity.delete(key);
-  }
-  // Deleting before setting refreshes the insertion position, so the cap below evicts
-  // the least recently learned entry rather than a warm one.
-  modelAffinity.delete(modelId);
-  modelAffinity.set(modelId, { providerId, expiresAt: now + MODEL_OWNER_AFFINITY_TTL_MS });
-  while (modelAffinity.size > MODEL_OWNER_AFFINITY_MAX_ENTRIES) {
-    const oldest = modelAffinity.keys().next();
-    if (oldest.done === true) break;
-    modelAffinity.delete(oldest.value);
-  }
-}
-
-/** Test seam: drops every learned affinity entry. */
-export function resetModelAffinity(): void {
-  modelAffinity.clear();
-}
-
-/** Test seam: tracked entry count after pruning whatever already expired. */
-export function modelAffinitySize(now = Date.now()): number {
-  for (const [key, entry] of modelAffinity) {
-    if (entry.expiresAt <= now) modelAffinity.delete(key);
-  }
-  return modelAffinity.size;
 }
 
 /* -------------------------------------------------------------------- handler */

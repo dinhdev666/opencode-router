@@ -20,7 +20,7 @@ export function joinUrl(baseUrl: string, path: string): string {
  * A-10: a provider key with CR/LF/NUL would be smuggled into a header value; strip
  * those characters before the credential is used.
  */
-export function sanitizeCredential(value: string): string {
+function sanitizeCredential(value: string): string {
   return value.replace(/[\r\n\0]/g, '');
 }
 
@@ -28,7 +28,7 @@ export function sanitizeCredential(value: string): string {
  * Header values Node accepts: horizontal tab plus ASCII 0x20-0x7E and Latin-1
  * 0x80-0xFF. Anything else makes `fetch` throw with the raw value in the message.
  */
-export function isValidHeaderValue(value: string): boolean {
+function isValidHeaderValue(value: string): boolean {
   return !/[^\t\x20-\x7E\x80-\xFF]/.test(value);
 }
 
@@ -94,7 +94,7 @@ export interface UpstreamResponse {
  * credentialed URL with the full URL in its message, so redacting only the URL the
  * gateway composes is not enough (GW-12).
  */
-export function redactMessage(message: string, url: string): string {
+function redactMessage(message: string, url: string): string {
   let out = message.split(url).join(redactUrl(url));
   out = out.replace(/(\/\/)[^/@\s]+@/g, '$1');
   out = out.replace(

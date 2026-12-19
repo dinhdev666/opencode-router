@@ -12,7 +12,7 @@ const MAX_ALLOWED_MODELS = 200;
 const MAX_ALLOWED_MODEL_CHARS = 200;
 
 /** Splits the allowlist textarea into exact model ids (one per line, blank lines dropped). */
-export function modelsFromText(value: string): string[] {
+function modelsFromText(value: string): string[] {
   return value
     .split('\n')
     .map((line) => line.trim())
@@ -28,7 +28,7 @@ export function modelsToText(models: readonly string[] | undefined): string {
  * C3: parses the request budget. Kept per-field so a rejected rate limit is reported by the
  * rate-limit field alone instead of marking the whole form invalid.
  */
-export function parseRateLimitField(rateLimit: string): { rateLimitRpm: number } | { error: string } {
+function parseRateLimitField(rateLimit: string): { rateLimitRpm: number } | { error: string } {
   const raw = rateLimit.trim();
   if (raw === '') return { rateLimitRpm: 0 };
   if (!/^\d+$/.test(raw)) return { error: 'Requests per minute must be a whole number (0 = unlimited).' };
@@ -40,7 +40,7 @@ export function parseRateLimitField(rateLimit: string): { rateLimitRpm: number }
 }
 
 /** C3: parses the model allowlist; an empty list means every model. */
-export function parseAllowedModelsField(modelsText: string): { allowedModels: string[] } | { error: string } {
+function parseAllowedModelsField(modelsText: string): { allowedModels: string[] } | { error: string } {
   const allowedModels = modelsFromText(modelsText);
   if (allowedModels.length > MAX_ALLOWED_MODELS) {
     return { error: `List at most ${MAX_ALLOWED_MODELS} model ids.` };
