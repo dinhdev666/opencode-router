@@ -33,4 +33,37 @@ describe('SseParser line endings (G7)', () => {
     expect(messages[0]!.event).toBe('message');
     expect(messages[0]!.data).toBe('{"a":1}');
   });
+
+  it('detects CRLF and bare-CR frame boundaries incrementally across chunks', () => {
+    const parser = new SseParser();
+    expect(parser.push('event: message\r\ndata: {"a":1}\r')).toEqual([]);
+    const crlf = parser.push('\n\r\n');
+    expect(crlf).toHaveLength(1);
+    expect(crlf[0]!.event).toBe('message');
+    expect(crlf[0]!.data).toBe('{"a":1}');
+    expect(crlf[0]!.raw).toBe('event: message\r\ndata: {"a":1}');
+
+    expect(parser.push('data: one\rdata: two\r')).toEqual([]);
+    const cr = parser.push('\r');
+    expect(cr).toHaveLength(1);
+    expect(cr[0]!.data).toBe('one\ntwo');
+    expect(cr[0]!.raw).toBe('data: one\rdata: two');
+  });
+
+  it('flush preserves the original buffered frame as raw', () => {
+    const parser = new SseParser();
+    expect(parser.push('data: tail\r\n')).toEqual([]);
+    const flushed = parser.flush();
+    expect(flushed).toHaveLength(1);
+    expect(flushed[0]!.data).toBe('tail');
+    expect(flushed[0]!.raw).toBe('data: tail\r\n');
+  });
+
+  it('parses a BOM-prefixed first frame without altering its raw text', () => {
+    const parser = new SseParser();
+    const messages = parser.push('\uFEFFdata: {"usage":{"prompt_tokens":5}}\n\n');
+    expect(messages).toHaveLength(1);
+    expect(messages[0]!.data).toBe('{"usage":{"prompt_tokens":5}}');
+    expect(messages[0]!.raw).toBe('\uFEFFdata: {"usage":{"prompt_tokens":5}}');
+  });
 });

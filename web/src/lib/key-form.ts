@@ -24,6 +24,24 @@ export function modelsToText(models: readonly string[] | undefined): string {
   return (models ?? []).join('\n');
 }
 
+/** Formats an epoch timestamp for a `<input type="datetime-local">` value. */
+export function dateTimeLocalValue(timestamp: number | null | undefined): string {
+  if (timestamp === null || timestamp === undefined || !Number.isFinite(timestamp)) return '';
+  const date = new Date(timestamp);
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** Parses an optional local expiry input; empty clears the expiry. */
+export function expiryFromInput(value: string, now = Date.now()): { expiresAt: number | null } | { error: string } {
+  const raw = value.trim();
+  if (raw === '') return { expiresAt: null };
+  const expiresAt = new Date(raw).getTime();
+  if (!Number.isFinite(expiresAt)) return { error: 'Enter a valid expiry date and time.' };
+  if (expiresAt <= now) return { error: 'Expiry must be in the future.' };
+  return { expiresAt };
+}
+
 /**
  * C3: parses the request budget. Kept per-field so a rejected rate limit is reported by the
  * rate-limit field alone instead of marking the whole form invalid.
@@ -59,17 +77,25 @@ function parseAllowedModelsField(modelsText: string): { allowedModels: string[] 
 export function limitsFromFields(
   rateLimit: string,
   modelsText: string,
-): { limits: Required<ApiKeyLimitsInput>; errors: { rateLimit?: string; allowedModels?: string } } {
+  expiresAtInput = '',
+  now = Date.now(),
+): {
+  limits: Required<Pick<ApiKeyLimitsInput, 'rateLimitRpm' | 'allowedModels' | 'expiresAt'>>;
+  errors: { rateLimit?: string; allowedModels?: string; expiresAt?: string };
+} {
   const rate = parseRateLimitField(rateLimit);
   const models = parseAllowedModelsField(modelsText);
+  const expiry = expiryFromInput(expiresAtInput, now);
   return {
     limits: {
       rateLimitRpm: 'error' in rate ? 0 : rate.rateLimitRpm,
       allowedModels: 'error' in models ? [] : models.allowedModels,
+      expiresAt: 'error' in expiry ? null : expiry.expiresAt,
     },
     errors: {
       ...('error' in rate ? { rateLimit: rate.error } : {}),
       ...('error' in models ? { allowedModels: models.error } : {}),
+      ...('error' in expiry ? { expiresAt: expiry.error } : {}),
     },
   };
 }

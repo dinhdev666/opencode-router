@@ -3,7 +3,16 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HARNESS_PINNED_ENV, stopChild, waitForHttpOk } from './lib/harness.js';
+import {
+  HARNESS_PINNED_ENV,
+  HARNESS_WEB_DIST_DIR,
+  harnessChildEnv,
+  harnessRepoPath,
+  harnessTsxImport,
+  stopChild,
+  waitForHttpOk,
+} from './lib/harness.js';
+import { portFromEnv } from './lib/e2e-http.js';
 
 /**
  * Live smoke test against a real provider endpoint (default: the reference provider).
@@ -18,7 +27,7 @@ import { HARNESS_PINNED_ENV, stopChild, waitForHttpOk } from './lib/harness.js';
  *      LIVE_REQUEST_TIMEOUT_MS (60000, per-request deadline)
  */
 
-const PORT = Number(process.env.LIVE_PORT ?? 20194);
+const PORT = portFromEnv('LIVE_PORT', 20194);
 const BASE = `http://127.0.0.1:${PORT}`;
 const UPSTREAM = process.env.LIVE_UPSTREAM ?? process.env.E2E_UPSTREAM ?? 'http://127.0.0.1:20123/v1';
 const UPSTREAM_KEY = process.env.LIVE_KEY ?? process.env.E2E_UPSTREAM_KEY ?? 'sk-dummy-123';
@@ -146,8 +155,10 @@ export function extractSessionCookie(response: Response, label = 'login'): strin
  * `src/index.ts` loads `<cwd>/.env` unconditionally and a real environment variable wins
  * over that file, so an inherited `.env` (the file the README tells contributors to
  * create) could change the login password, make `request.ip` attacker-controlled through
- * `TRUST_PROXY`, or make `rotate-secret` answer `409 secret_from_env`. Pinning the
- * documented values keeps the live check reproducible on any checkout.
+ * `TRUST_PROXY`, or make `rotate-secret` answer `409 secret_from_env`. The server is
+ * spawned from the throw-away data dir (no repository `.env` is found) with every
+ * documented server env key sanitized before these pinned values and the harness's own
+ * overrides are applied, so the live check is reproducible on any checkout (B-24).
  */
 export const LIVE_PINNED_ENV: Readonly<Record<string, string>> = HARNESS_PINNED_ENV;
 
@@ -156,16 +167,19 @@ async function main(): Promise<void> {
   let server: ChildProcess | null = null;
   try {
     console.log(`\nOpenCode Router live check — ${UPSTREAM} via ${BASE}\n`);
-    server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        ...LIVE_PINNED_ENV,
+    server = spawn(process.execPath, ['--import', harnessTsxImport(), harnessRepoPath('src/index.ts')], {
+      // Isolated cwd: `loadDotEnv()` must not pick up the repository `.env` (B-24).
+      cwd: dataDir,
+      env: harnessChildEnv({
         PORT: String(PORT),
         HOST: '127.0.0.1',
         DATA_DIR: dataDir,
+        WEB_DIST_DIR: HARNESS_WEB_DIST_DIR,
         LOG_LEVEL: 'warn',
-      },
+        // The default LIVE_UPSTREAM is loopback (http://127.0.0.1:20123/v1); the live
+        // harness deliberately allows a local provider, independent of the repo `.env`.
+        PROVIDER_ALLOW_PRIVATE_HOSTS: 'true',
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     server.stdout?.on('data', () => undefined);

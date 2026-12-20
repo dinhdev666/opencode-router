@@ -36,3 +36,27 @@ export function nextToasts<T extends ToastLike>(
     evicted: all.slice(0, overflow).map((toast) => toast.id),
   };
 }
+
+/**
+ * I-06: hover and keyboard focus pause a toast independently. Leaving with the mouse must
+ * not restart the timer while focus is still inside the toast (and vice versa).
+ */
+export interface ToastInteractionState {
+  hovered: boolean;
+  focused: boolean;
+}
+
+export type ToastInteractionSource = 'hover' | 'focus';
+
+export function nextToastInteraction(
+  state: ToastInteractionState,
+  source: ToastInteractionSource,
+  active: boolean,
+): ToastInteractionState {
+  if (source === 'hover') return state.hovered === active ? state : { ...state, hovered: active };
+  return state.focused === active ? state : { ...state, focused: active };
+}
+
+export function isToastPaused(state: ToastInteractionState): boolean {
+  return state.hovered || state.focused;
+}

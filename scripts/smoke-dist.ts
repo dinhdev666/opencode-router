@@ -24,6 +24,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { harnessChildEnv } from './lib/harness.js';
 
 const ROOT = resolve(process.cwd());
 /** Where `pnpm build` writes the compiled entry point. */
@@ -79,7 +80,7 @@ function locationPath(location: string | null, port: number): string | null {
  * Returns `skipped` (never `failed`) when there is no build to test.
  */
 export async function runSmokeDist(options: SmokeOptions = {}): Promise<SmokeResult> {
-  const root = options.root ?? ROOT;
+  const root = resolve(options.root ?? ROOT);
   const entry = join(root, DEFAULT_ENTRY);
   const log = options.onLog ?? ((line: string): void => console.log(line));
   if (!existsSync(entry)) {
@@ -95,16 +96,17 @@ export async function runSmokeDist(options: SmokeOptions = {}): Promise<SmokeRes
   const port = await freeLoopbackPort();
   const base = `http://127.0.0.1:${port}`;
   const child = spawn(process.execPath, [entry], {
-    cwd: root,
-    env: {
-      ...process.env,
+    // B-24: boot from the throw-away data dir so `<cwd>/.env` is never the repository's,
+    // and strip inherited server env keys before applying the smoke test's own values.
+    cwd: dataDir,
+    env: harnessChildEnv({
       PORT: String(port),
       HOST: '127.0.0.1',
       DATA_DIR: dataDir,
       WEB_DIST_DIR: join(root, 'web', 'dist'),
       LOG_LEVEL: 'warn',
       NODE_ENV: 'production',
-    },
+    }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const output: string[] = [];

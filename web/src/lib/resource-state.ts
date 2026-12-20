@@ -43,3 +43,14 @@ export function isResourceStale(
 export function isResourceLoading(loading: boolean, refreshing: boolean, hasData: boolean): boolean {
   return loading || (refreshing && !hasData);
 }
+
+/**
+ * B-23: an error belongs to the dependency list that produced it. Without this a failed
+ * detail fetch for row A stayed visible while row B's request was still in flight.
+ */
+export function isResourceErrorCurrent(
+  errorDeps: ReadonlyArray<unknown> | null,
+  currentDeps: ReadonlyArray<unknown>,
+): boolean {
+  return errorDeps !== null && sameDeps(errorDeps, currentDeps);
+}

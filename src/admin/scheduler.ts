@@ -119,10 +119,23 @@ export function startScheduler(ctx: AppContext): () => void {
       runtime.lastSyncAt = now;
       // AD-17: sync every enabled provider, not just the first one in the list.
       const result = await syncAllEnabledProviders(ctx);
-      runtime.lastSyncError = null;
+      // B-30: `syncAllEnabledProviders` resolves even when every provider failed, so a
+      // blanket null here made diagnostics report a healthy scheduler after total
+      // upstream failure. Surface the per-provider (client-safe) failure messages.
+      const failed = result.providers.filter((outcome) => !outcome.ok);
+      runtime.lastSyncError =
+        failed.length === 0
+          ? null
+          : failed
+              .map(
+                (outcome) =>
+                  `${outcome.providerName}: ${outcome.error ?? outcome.warning ?? 'sync failed'}`,
+              )
+              .join('; ')
+              .slice(0, 1_000);
       log('info', 'auto-synced provider models', {
         providers: result.providers.length,
-        failed: result.providers.filter((outcome) => !outcome.ok).length,
+        failed: failed.length,
         added: result.added,
         updated: result.updated,
         removed: result.removed,

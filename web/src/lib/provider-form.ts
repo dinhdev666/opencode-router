@@ -16,6 +16,10 @@ export interface ProviderForm {
 
 export const EMPTY_FORM: ProviderForm = { id: '', name: '', baseUrl: '', apiKey: '', priority: '0', enabled: true };
 
+/** Mirrors `MAX_PROVIDER_PRIORITY` in `src/admin/util.ts`; the admin API rejects outliers. */
+export const PROVIDER_PRIORITY_MIN = 0;
+export const PROVIDER_PRIORITY_MAX = 10_000;
+
 export function toForm(provider: Provider): ProviderForm {
   return {
     id: provider.id,
@@ -38,6 +42,16 @@ export function validate(draft: ProviderForm, editing: boolean): Record<string, 
   if (!draft.baseUrl.trim()) next.baseUrl = 'Base URL is required.';
   else if (!/^https?:\/\//i.test(draft.baseUrl.trim())) next.baseUrl = 'Base URL must start with http:// or https://';
   if (!editing && !draft.apiKey.trim()) next.apiKey = 'API key is required.';
-  if (draft.priority.trim() !== '' && !Number.isFinite(Number(draft.priority))) next.priority = 'Priority must be a number.';
+  if (draft.priority.trim() !== '') {
+    const priority = Number(draft.priority);
+    if (
+      !Number.isFinite(priority) ||
+      !Number.isInteger(priority) ||
+      priority < PROVIDER_PRIORITY_MIN ||
+      priority > PROVIDER_PRIORITY_MAX
+    ) {
+      next.priority = `Priority must be a whole number between ${PROVIDER_PRIORITY_MIN} and ${PROVIDER_PRIORITY_MAX}.`;
+    }
+  }
   return next;
 }

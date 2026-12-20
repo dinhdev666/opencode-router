@@ -30,7 +30,12 @@ import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { api } from '../lib/api';
 import { isSuccessRatePlaceholder, successRateOf, successRateValue } from '../lib/stats-view';
 import { RelativeTime } from '../lib/relative-time.js';
-import { mergeSeries as mergeSeriesLib } from '../lib/overview-series';
+import {
+  WINDOW_BUCKET_MS,
+  mergeSeries as mergeSeriesLib,
+  requestsSeriesTitle,
+  successRateSeries,
+} from '../lib/overview-series';
 import { DEFAULT_LOG_FILTERS, logsHref, type LogFilters } from '../lib/log-filter';
 import {
   formatCompact,
@@ -50,15 +55,6 @@ const WINDOW_LABELS: Record<StatsWindow, string> = {
   '24h': '24h',
   '7d': '7d',
   '30d': '30d',
-};
-
-/** Server bucket width per window (mirrors STATS_WINDOWS in src/admin/stats.ts). */
-const WINDOW_BUCKET_MS: Record<StatsWindow, number> = {
-  '1h': 60_000,
-  '6h': 300_000,
-  '24h': 600_000,
-  '7d': 3_600_000,
-  '30d': 21_600_000,
 };
 
 function activityLabel(item: ActivityItem): string {
@@ -95,7 +91,8 @@ export function OverviewPage(): ReactNode {
   const chartPoints = useMemo(() => mergeSeriesLib(series, realtime.feed), [series, realtime.feed]);
   const kpiSpark = useMemo(() => series.map((point) => point.requests), [series]);
   const tokenSpark = useMemo(() => series.map((point) => point.tokens), [series]);
-  const errorSpark = useMemo(() => series.map((point) => point.errors), [series]);
+  // I-06: the success-rate sparkline plots the success fraction per bucket, not errors.
+  const successSpark = useMemo(() => successRateSeries(series), [series]);
 
   const activeRequests = realtime.stats?.activeRequests ?? stats?.activeRequests ?? bootstrap?.activeRequests ?? 0;
   const totals = stats?.totals;
@@ -216,7 +213,7 @@ export function OverviewPage(): ReactNode {
                   : 'No requests in this window'
               : `${formatNumber(totals?.errors ?? 0)} errors`
           }
-          spark={successRate === null ? undefined : errorSpark}
+          spark={successRate === null ? undefined : successSpark}
           index={1}
           resetKey={windowKey}
         />
@@ -254,7 +251,7 @@ export function OverviewPage(): ReactNode {
       <div className="mb-4 grid gap-3 xl:grid-cols-3">
         <SectionCard
           className="xl:col-span-2"
-          title="Requests per minute"
+          title={requestsSeriesTitle(windowKey)}
           description="Server buckets merged with live SSE observations"
           icon={<Gauge className="h-4 w-4" aria-hidden />}
           action={

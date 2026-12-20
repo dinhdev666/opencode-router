@@ -3,7 +3,7 @@ import type { AppContext } from '../core/context.js';
 import type { ProviderEvent, RequestEndEvent, RequestStartEvent } from '../core/events.js';
 import type { ApiKeyRow, AttemptRow, ProviderRow, RequestLogRow, Surface, Usage } from '../types.js';
 import { uuid } from '../util/crypto.js';
-import { sanitizeErrorMessage, type ApiError } from '../util/errors.js';
+import { sanitizeErrorCode, sanitizeErrorMessage, type ApiError } from '../util/errors.js';
 import { emptyUsage } from './usage.js';
 
 /**
@@ -50,7 +50,7 @@ export function newAttempt(input: {
     attempt: input.attempt,
     status: input.status,
     ok: input.ok,
-    errorCode: input.errorCode,
+    errorCode: input.errorCode === null ? null : sanitizeErrorCode(input.errorCode),
     errorMessage: input.errorMessage,
     latencyMs: input.latencyMs,
   };
@@ -108,7 +108,7 @@ export function recordRequestLog(ctx: AppContext, input: RequestLogInput): Reque
     stream: input.stream,
     status: input.status,
     ok: input.ok,
-    errorCode: input.errorCode,
+    errorCode: input.errorCode === null ? null : sanitizeErrorCode(input.errorCode),
     errorMessage,
     latencyMs: Date.now() - input.startedAt,
     ttfbMs: input.ttfbMs,
@@ -178,7 +178,7 @@ export function logRejectedRequest(
     stream: false,
     status: error.status,
     ok: false,
-    errorCode: error.code ?? error.type,
+    errorCode: sanitizeErrorCode(error.code ?? error.type),
     errorMessage: error.message,
     ttfbMs: null,
     attempts: 0,

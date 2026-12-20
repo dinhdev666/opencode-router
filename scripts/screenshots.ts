@@ -4,7 +4,16 @@ import { access, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HARNESS_PINNED_ENV, stopChild, waitForHttpOk } from './lib/harness.js';
+import {
+  HARNESS_PINNED_ENV,
+  HARNESS_WEB_DIST_DIR,
+  harnessChildEnv,
+  harnessRepoPath,
+  harnessTsxImport,
+  stopChild,
+  waitForHttpOk,
+} from './lib/harness.js';
+import { parsePort } from './lib/e2e-http.js';
 
 /**
  * Visual verification harness: boots OpenCode Router with seeded demo data (mocked
@@ -20,16 +29,21 @@ import { HARNESS_PINNED_ENV, stopChild, waitForHttpOk } from './lib/harness.js';
  */
 
 const args = process.argv.slice(2);
-function arg(name: string, fallback: string): string {
+function argRaw(name: string): string | undefined {
   const index = args.indexOf(`--${name}`);
-  return index >= 0 ? (args[index + 1] ?? fallback) : fallback;
+  return index >= 0 ? args[index + 1] : undefined;
+}
+function arg(name: string, fallback: string): string {
+  return argRaw(name) ?? fallback;
 }
 const STRICT = args.includes('--strict');
 
 const OUT_DIR = resolve(arg('out', './tmp/screenshots'));
-const PORT = Number(arg('port', '20193'));
-const MOCK_PORT = Number(arg('mockPort', '20192'));
-const CDP_PORT = Number(arg('cdpPort', '9333'));
+// T17/I-05: validated CLI knobs, so `--port abc` fails with the flag name instead of
+// booting a server on `PORT=NaN` and timing out in readiness.
+const PORT = parsePort('--port', argRaw('port'), 20193);
+const MOCK_PORT = parsePort('--mockPort', argRaw('mockPort'), 20192);
+const CDP_PORT = parsePort('--cdpPort', argRaw('cdpPort'), 9333);
 const CHROME =
   process.env.CHROME_PATH ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -121,15 +135,21 @@ export async function ensureChrome(chromePath: string, strict: boolean): Promise
  * `src/index.ts` loads `<cwd>/.env` unconditionally and a real environment variable wins
  * over that file, so an inherited `.env` could change the login password this harness
  * types (a hard-coded `123456`), make `request.ip` attacker-controlled through
- * `TRUST_PROXY`, or change the signing secret behind the seeded dashboard session.
- * Pinning the documented values keeps a screenshot run reproducible on any checkout.
+ * `TRUST_PROXY`, or change the signing secret behind the seeded dashboard session. The
+ * server child runs from the throw-away data dir (no repository `.env` is found) with the
+ * documented server keys sanitized before these pinned values apply (B-24).
  */
 export const SHOTS_PINNED_ENV: Readonly<Record<string, string>> = HARNESS_PINNED_ENV;
 
-function startProcess(command: string, commandArgs: string[], env: Record<string, string>): ChildProcess {
+function startProcess(
+  command: string,
+  commandArgs: string[],
+  env: Record<string, string>,
+  options: { cwd?: string } = {},
+): ChildProcess {
   const child = spawn(command, commandArgs, {
-    cwd: process.cwd(),
-    env: { ...process.env, ...SHOTS_PINNED_ENV, ...env },
+    cwd: options.cwd ?? process.cwd(),
+    env: harnessChildEnv(env),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout?.on('data', () => undefined);
@@ -252,20 +272,32 @@ async function main(): Promise<void> {
   let chrome: ChildProcess | null = null;
   let cdp: Cdp | null = null;
   try {
-    const mock = startProcess(process.execPath, ['--import', 'tsx', 'scripts/mock-upstream.ts'], {
-      MOCK_PORT: String(MOCK_PORT),
-      MOCK_NAME: 'demo',
-      MOCK_KEY: 'sk-dummy-123',
-    });
-    const server = startProcess(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
-      PORT: String(PORT),
-      HOST: '127.0.0.1',
-      DATA_DIR: dataDir,
-      LOG_LEVEL: 'warn',
-      NODE_ENV: 'production',
-      // The harness seeds loopback providers; without this the SSRF guard rejects them.
-      PROVIDER_ALLOW_PRIVATE_HOSTS: 'true',
-    });
+    const mock = startProcess(
+      process.execPath,
+      ['--import', harnessTsxImport(), harnessRepoPath('scripts/mock-upstream.ts')],
+      {
+        MOCK_PORT: String(MOCK_PORT),
+        MOCK_NAME: 'demo',
+        MOCK_KEY: 'sk-dummy-123',
+      },
+      { cwd: dataDir },
+    );
+    const server = startProcess(
+      process.execPath,
+      ['--import', harnessTsxImport(), harnessRepoPath('src/index.ts')],
+      {
+        PORT: String(PORT),
+        HOST: '127.0.0.1',
+        DATA_DIR: dataDir,
+        WEB_DIST_DIR: HARNESS_WEB_DIST_DIR,
+        LOG_LEVEL: 'warn',
+        NODE_ENV: 'production',
+        // The harness seeds loopback providers; without this the SSRF guard rejects them.
+        PROVIDER_ALLOW_PRIVATE_HOSTS: 'true',
+      },
+      // Isolated cwd: the server must not load the repository `.env` (B-24).
+      { cwd: dataDir },
+    );
     children.push(mock, server);
     await waitForHttpOk(`http://127.0.0.1:${MOCK_PORT}/__stats`);
     await waitForHttpOk(`${BASE}/health`);

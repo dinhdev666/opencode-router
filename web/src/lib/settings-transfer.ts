@@ -89,11 +89,21 @@ export function readSnapshotBody(body: string | unknown): SnapshotParseResult {
 export function decodeSnapshotContent(content: string): SnapshotParseResult {
   const comma = content.indexOf(',');
   const payload = content.startsWith('data:') && comma >= 0 ? content.slice(comma + 1) : content;
-  let text: string;
+  let binary: string;
   try {
-    text = atob(payload);
+    binary = atob(payload);
   } catch {
     return { ok: false, error: 'The selected file could not be decoded.' };
+  }
+  // `FileReader.readAsDataURL` base64-encodes the file's UTF-8 bytes; `atob` yields a
+  // Latin-1/binary string, so non-ASCII provider names would become mojibake. Decode the
+  // bytes as strict UTF-8 instead, preferring an explicit error over silently mangled copy.
+  let text: string;
+  try {
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, error: 'The selected file could not be decoded as UTF-8.' };
   }
   return readSnapshotBody(text);
 }

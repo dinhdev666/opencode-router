@@ -15,7 +15,7 @@
  * (`allowed_models`) to `api_keys`; a fresh file gets both from `CREATE TABLE` below and an
  * existing one through the `ALTER TABLE` migration in `openDatabase` (`src/db/index.ts`).
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const SCHEMA_SQL = `
 -- B-04: set before the WAL switch so lock contention during boot also waits.
@@ -83,7 +83,9 @@ CREATE TABLE IF NOT EXISTS api_keys (
   -- array (empty/invalid = every model). Existing files get both via the ALTER TABLE
   -- migration in src/db/index.ts.
   rate_limit_rpm INTEGER NOT NULL DEFAULT 0,
-  allowed_models TEXT NOT NULL DEFAULT '[]'
+  allowed_models TEXT NOT NULL DEFAULT '[]',
+  -- F-01: optional expiry (epoch ms); NULL means the key never expires.
+  expires_at INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_active ON api_keys (enabled, revoked_at);

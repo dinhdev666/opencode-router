@@ -29,9 +29,11 @@ import {
   buildPayload,
   formFromModel,
   toggleValue,
+  validateModelDraft,
   withEfforts,
   type ModelForm,
 } from '../lib/model-form';
+import { summariseSyncResult } from '../lib/sync-summary';
 import { formatCompact, formatNumber, formatRelative, titleCase } from '../lib/format';
 import {
   EFFORT_LEVELS,
@@ -84,6 +86,8 @@ export function ModelsPage(): ReactNode {
   const providerResource = useResource((signal) => api.providers.list(signal), []);
   const providerOptions = providerResource.data?.providers ?? [];
   const enabledProviders = useMemo(() => providerOptions.filter((provider) => provider.enabled), [providerOptions]);
+  const providersLoading = providerResource.loading && providerResource.data === null;
+  const providersError = providerResource.error;
 
   const filtered = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
@@ -138,12 +142,15 @@ export function ModelsPage(): ReactNode {
     setSyncOpen(true);
   };
 
-  const syncHint =
-    enabledProviders.length === 0
-      ? 'Add or enable a provider first — sync needs a reachable upstream.'
-      : syncProvider
-        ? `This run targets ${providerOptions.find((provider) => provider.id === syncProvider)?.name ?? syncProvider}.`
-        : `Automatic: every enabled provider (${enabledProviders.map((provider) => provider.name).join(', ')}).`;
+  const syncHint = providersError
+    ? 'Providers could not be loaded — retry before starting a sync.'
+    : providersLoading
+      ? 'Loading providers…'
+      : enabledProviders.length === 0
+        ? 'Add or enable a provider first — sync needs a reachable upstream.'
+        : syncProvider
+          ? `This run targets ${providerOptions.find((provider) => provider.id === syncProvider)?.name ?? syncProvider}.`
+          : `Automatic: every enabled provider (${enabledProviders.map((provider) => provider.name).join(', ')}).`;
 
   const toggleSelection = (id: string): void => {
     setSelected((current) => {
@@ -185,14 +192,8 @@ export function ModelsPage(): ReactNode {
     // WEB-4: two clicks (or click + Enter) in one render tick must not both POST/PATCH.
     if (savingRef.current) return;
     if (!form) return;
-    const next: Record<string, string> = {};
-    if (!editingId && !form.id.trim()) next.id = 'Model id is required, e.g. opencode/flint-40b-free';
-    if (form.contextLength.trim() && !Number.isFinite(Number(form.contextLength))) next.contextLength = 'Must be a number.';
-    if (form.maxOutputTokens.trim() && !Number.isFinite(Number(form.maxOutputTokens))) next.maxOutputTokens = 'Must be a number.';
-    if (form.reasoningSupported && form.efforts.length === 0) next.efforts = 'Pick at least one reasoning effort or disable reasoning.';
-    if (form.reasoningSupported && form.defaultEffort && !form.efforts.includes(form.defaultEffort)) {
-      next.defaultEffort = 'Pick a default effort from the supported list, or leave it on the provider default.';
-    }
+    // B-22: mirror the admin API's integer bounds instead of letting a save fail as a toast.
+    const next = validateModelDraft(form, editingId !== null);
     setErrors(next);
     if (Object.keys(next).length > 0) return;
 
@@ -226,10 +227,9 @@ export function ModelsPage(): ReactNode {
       setSyncOpen(false);
       resource.refresh();
       refreshReadiness();
-      toast.success(
-        'Model catalog synced',
-        `${formatNumber(result.added)} added · ${formatNumber(result.updated)} updated · ${formatNumber(result.removed)} removed`,
-      );
+      // B-21: HTTP 200 can still carry failed providers or a warning — never toast success blindly.
+      const summary = summariseSyncResult(result);
+      toast[summary.tone](summary.title, summary.message);
     } catch (cause) {
       toast.error('Sync failed', extractErrorMessage(cause));
     } finally {
@@ -729,28 +729,36 @@ export function ModelsPage(): ReactNode {
               icon={<Zap className="h-4 w-4" aria-hidden />}
               onClick={() => void sync()}
               loading={syncing}
-              disabled={enabledProviders.length === 0}
+              disabled={enabledProviders.length === 0 || providersLoading || Boolean(providersError)}
             >
               Sync now
             </Button>
           </>
         }
       >
-        <Field label="Provider" htmlFor="sync-provider" hint={syncHint}>
-          <Select
-            id="sync-provider"
-            value={syncProvider}
-            onChange={(event) => setSyncProvider(event.target.value)}
-            disabled={enabledProviders.length === 0}
-          >
-            <option value="">All enabled providers</option>
-            {enabledProviders.map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.name} ({provider.id})
-              </option>
-            ))}
-          </Select>
-        </Field>
+        {providersLoading ? (
+          <p className="hint" role="status">
+            Loading providers…
+          </p>
+        ) : providersError ? (
+          <ErrorNote message={providersError.message} onRetry={providerResource.refresh} />
+        ) : (
+          <Field label="Provider" htmlFor="sync-provider" hint={syncHint}>
+            <Select
+              id="sync-provider"
+              value={syncProvider}
+              onChange={(event) => setSyncProvider(event.target.value)}
+              disabled={enabledProviders.length === 0}
+            >
+              <option value="">All enabled providers</option>
+              {enabledProviders.map((provider) => (
+                <option key={provider.id} value={provider.id}>
+                  {provider.name} ({provider.id})
+                </option>
+              ))}
+            </Select>
+          </Field>
+        )}
       </Modal>
 
       <ConfirmDialog

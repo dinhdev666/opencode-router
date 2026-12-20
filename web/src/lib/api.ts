@@ -3,9 +3,11 @@ import type {
   ApiKey,
   ApiKeyLimitsInput,
   ApiKeyLimitsPatch,
-  AuditItem,
+  AuditListResponse,
+  AuditQuery,
   Bootstrap,
   BulkAction,
+  DiagnosticsResponse,
   LogDetailResponse,
   LogListResponse,
   LogQuery,
@@ -27,6 +29,7 @@ import type {
   TestResult,
 } from './types';
 import { downloadBlob } from './download.js';
+import { shouldRedirectOnUnauthorized } from './unauthorized.js';
 
 export const ADMIN_BASE = '/admin/api';
 
@@ -153,9 +156,12 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     );
   }
 
-  if (response.status === 401 && redirectOn401) redirectUnauthorized();
-
   const payload = await readBody(response);
+  // B-19: only an expired/missing session signs the dashboard out. A 401 carrying
+  // `invalid_password` (backup/restore confirmation typo) belongs to the calling form.
+  if (response.status === 401 && redirectOn401 && shouldRedirectOnUnauthorized(response.status, payload)) {
+    redirectUnauthorized();
+  }
   if (!response.ok) throw errorFrom(payload, response.status);
   return payload as T;
 }
@@ -187,7 +193,17 @@ async function fetchExport(path: string, init: RequestInit): Promise<Response> {
       'network_error',
     );
   }
-  if (response.status === 401) redirectUnauthorized();
+  if (response.status === 401) {
+    // The caller still needs the original response body for its inline error, so inspect
+    // a clone; an unreadable/empty clone is not proof of an expired session.
+    let payload: unknown = null;
+    try {
+      payload = (await response.clone().json()) as unknown;
+    } catch {
+      payload = null;
+    }
+    if (shouldRedirectOnUnauthorized(response.status, payload)) redirectUnauthorized();
+  }
   return response;
 }
 
@@ -212,6 +228,10 @@ export const api = {
   },
   activity(limit = 20, signal?: AbortSignal): Promise<{ items: ActivityItem[] }> {
     return request<{ items: ActivityItem[] }>('/activity', { query: { limit }, signal });
+  },
+  /** I-06: typed diagnostics through the shared request handling (401 redirect included). */
+  diagnostics(signal?: AbortSignal): Promise<DiagnosticsResponse> {
+    return request<DiagnosticsResponse>('/diagnostics', { signal });
   },
 
   /* ------------------------------------------------------------ providers */
@@ -364,8 +384,25 @@ export const api = {
     rotateSecret(): Promise<RotateSecretResponse> {
       return request<RotateSecretResponse>('/settings/rotate-secret', { method: 'POST' });
     },
-    audit(limit = 100, signal?: AbortSignal): Promise<{ items: AuditItem[] }> {
-      return request<{ items: AuditItem[] }>('/audit', { query: { limit }, signal });
+    audit(query: AuditQuery = {}, signal?: AbortSignal): Promise<AuditListResponse> {
+      return request<AuditListResponse>('/audit', { query: { ...query }, signal });
+    },
+    async auditExport(
+      format: 'json' | 'csv',
+      query: AuditQuery = {},
+    ): Promise<{ truncated: boolean; filename: string }> {
+      const response = await fetchExport(
+        `/audit/export${buildQuery({ ...compactQueryRecord(query), format })}`,
+        { headers: { accept: format === 'csv' ? 'text/csv' : 'application/json' } },
+      );
+      if (!response.ok) throw errorFrom(await readBody(response), response.status);
+      const blob = await response.blob();
+      const filename = filenameFromDisposition(
+        response.headers.get('content-disposition'),
+        `opencode-router-audit.${format}`,
+      );
+      downloadBlob(blob, filename);
+      return { truncated: response.headers.get('x-export-truncated') === 'true', filename };
     },
     /**
      * Downloads every stored setting — providers, models, gateway keys and the settings

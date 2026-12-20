@@ -213,6 +213,14 @@ describe('A-07 SSE frame boundaries', () => {
     const broken = 'data: {"x_opencode"\rdata: rest}';
     expect(rewriteSseFrame(broken)).toBe(broken);
   });
+
+  it('B-09: recognises a BOM-prefixed data line and preserves the BOM when rewriting', () => {
+    const frame = '\uFEFFdata: {"id":"x","x_opencode":{"session_id":"s"}}';
+    const out = rewriteSseFrame(frame);
+    expect(out.startsWith('\uFEFF')).toBe(true);
+    expect(out).not.toContain('x_opencode');
+    expect(JSON.parse(out.slice(6).trim())).toEqual({ id: 'x' });
+  });
 });
 
 describe('bodyReadFailureStatus (GW-03)', () => {

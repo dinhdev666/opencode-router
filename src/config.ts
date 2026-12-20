@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { resolve } from 'node:path';
 import { loadEnvFile } from 'node:process';
 
@@ -16,6 +17,8 @@ export const TRUST_PROXY_DEFAULT: TrustProxySetting = false;
  * misconfiguration can make the gateway compare an unbounded allowlist per request.
  */
 export const GATEWAY_CORS_MAX_ORIGINS = 32;
+/** Password shipped by the project; warning text must compare against this literal. */
+export const SHIPPED_DEFAULT_DASHBOARD_PASSWORD = '123456';
 
 /**
  * Parses `GATEWAY_CORS_ORIGINS`: a comma-separated allowlist of **exact** origins
@@ -113,20 +116,61 @@ function envTrustProxy(): TrustProxySetting {
   const raw = (process.env.TRUST_PROXY ?? '').trim();
   if (raw.length === 0) return TRUST_PROXY_DEFAULT;
   const lower = raw.toLowerCase();
-  if (['false', '0', 'no', 'off'].includes(lower)) return false;
-  if (['true', '1', 'yes', 'on'].includes(lower)) return true;
-  // A bare number (hop count) is accepted by proxy-addr through the string form.
+  if (/^\d+$/.test(raw)) {
+    throw new Error(
+      `TRUST_PROXY does not accept numeric hop counts (got "${raw}"); use true, false, or a comma-separated list of trusted proxy IPs/CIDRs`,
+    );
+  }
+  if (['false', 'no', 'off'].includes(lower)) return false;
+  if (['true', 'yes', 'on'].includes(lower)) return true;
   const list = raw
     .split(',')
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
+  if (list.length === 0) return TRUST_PROXY_DEFAULT;
+  for (const [index, entry] of list.entries()) {
+    if (!isTrustedProxyEntry(entry)) {
+      throw new Error(`TRUST_PROXY entry ${index + 1} must be an IP address or CIDR range`);
+    }
+  }
   return list.length > 0 ? list : TRUST_PROXY_DEFAULT;
+}
+
+function isTrustedProxyEntry(entry: string): boolean {
+  const [address, prefix, extra] = entry.split('/');
+  if (!address || extra !== undefined) return false;
+  const family = isIP(address);
+  if (family === 0) return false;
+  if (prefix === undefined) return true;
+  if (!/^\d+$/.test(prefix)) return false;
+  const bits = Number(prefix);
+  return bits >= 0 && bits <= (family === 4 ? 32 : 128);
 }
 
 function envBool(name: string, fallback: boolean): boolean {
   const raw = process.env[name];
   if (raw === undefined || raw.trim().length === 0) return fallback;
   return ['true', '1', 'yes', 'on'].includes(raw.trim().toLowerCase());
+}
+
+function envDashboardPassword(): string {
+  const raw = (process.env.DASHBOARD_PASSWORD ?? '123456').trim();
+  return raw.length > 0 ? raw : '123456';
+}
+
+function envPublicUrl(): string | null {
+  const raw = (process.env.PUBLIC_URL ?? '').trim();
+  if (raw.length === 0) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error('PUBLIC_URL must be an absolute http(s) URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('PUBLIC_URL must be an absolute http(s) URL');
+  }
+  return raw;
 }
 
 /**
@@ -191,8 +235,8 @@ export function loadConfig(): AppConfig {
     logLevel: process.env.LOG_LEVEL ?? 'info',
     // Base64 media and file payloads can be large.
     bodyLimit: envInt('BODY_LIMIT', 128 * 1024 * 1024),
-    defaultDashboardPassword: process.env.DASHBOARD_PASSWORD ?? '123456',
-    secret: process.env.ROUTER_SECRET ?? '',
+    defaultDashboardPassword: envDashboardPassword(),
+    secret: (process.env.ROUTER_SECRET ?? '').trim(),
     sessionTtlMs: envInt('SESSION_TTL_MS', 7 * 24 * 60 * 60 * 1000),
     // Works both for `tsx src/index.ts` (dev) and `node dist/src/index.js` (built): the
     // dashboard always lives in <repo>/web/dist and both entrypoints are launched from
@@ -200,7 +244,7 @@ export function loadConfig(): AppConfig {
     webDistDir: process.env.WEB_DIST_DIR
       ? resolve(process.env.WEB_DIST_DIR)
       : resolve(process.cwd(), 'web/dist'),
-    publicUrl: process.env.PUBLIC_URL ?? null,
+    publicUrl: envPublicUrl(),
     trustProxy: envTrustProxy(),
     providerAllowPrivateHosts: envBool('PROVIDER_ALLOW_PRIVATE_HOSTS', false),
     // Parsed eagerly so a malformed allowlist aborts the boot (fail fast) instead of

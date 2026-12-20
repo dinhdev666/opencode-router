@@ -5,9 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
 
 Multi-provider **LLM gateway** with a premium glassmorphism dashboard.
-One endpoint for every client: OpenAI **Chat Completions**, OpenAI **Responses**, and Anthropic **Messages** —
-all three forwarded to a pool of interchangeable upstream providers with automatic round-robin failover so a
-single rate-limited provider never stops your traffic.
+One endpoint for every client: OpenAI **Chat Completions**, OpenAI **Responses**, OpenAI **Embeddings**, and
+Anthropic **Messages** — all four forwarded to a pool of interchangeable upstream providers with automatic
+round-robin failover so a single rate-limited provider never stops your traffic.
 
 ```
 client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ──▶ provider A (round-robin)
@@ -49,19 +49,21 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
   account. A provider that rejects the `prompt_cache_key` cache hint (`400 unsupported_parameter`) is retried
   once without that hint, so standard OpenAI clients keep working against providers without prompt caching.
 - **Gateway API keys are mandatory** (`okr-…`, accepted as `Authorization: Bearer` or `x-api-key`; other
-  `Authorization` schemes are rejected). Rotate a key without changing its id or counters. Each key can carry
-  a **per-minute request budget** (`429 rate_limit_exceeded` + `Retry-After`) and a **model allowlist**
-  (`403 model_not_allowed` before any provider is called). Rejected
+  `Authorization` schemes are rejected). Rotate a key without changing its id or counters, or give it an
+  optional **expiry** (`401 key_expired` afterwards); revoked keys cannot be re-enabled or rotated
+  (`409 key_revoked`). Each key can carry a **per-minute request budget** (`429 rate_limit_exceeded` +
+  `Retry-After`) and a **model allowlist** (`403 model_not_allowed` before any provider is called). Rejected
   credentials are token-bucketed per client IP (`429` past the budget, without inflating the log), and the
   upstream answer must match the negotiated shape — a JSON body on a streaming call (or an event stream on a
   buffered call) fails over instead of leaving the SDK with an empty completion.
 - **Model registry**: synced from any single provider (all providers expose the same catalogue) or added manually.
   Empty until you configure a provider.
 - **Dashboard** (login required, default password `123456`): Overview with live traffic, API Keys (create,
-  enable/disable, rotate, revoke), Providers (test, sync, cooldown state), Models (filters, bulk actions),
-  Logs (filters, live tail, export), Settings (routing, retention, sessions, secret rotation, audit).
-  Dark/light, Inter, Lucide, glassmorphism. Every response carries `nosniff`, frame-denial and CSP headers,
-  and the Logs page offers an absolute/relative time toggle plus drill-down links from Overview.
+  enable/disable, rotate, revoke, optional expiry), Providers (test, sync, cooldown state), Models (filters,
+  bulk actions), Logs (filters, live tail, absolute or relative windows, export), Settings (routing,
+  retention, sessions, secret rotation, filterable/exportable audit trail). System/light/dark, Inter, Lucide,
+  glassmorphism. Every response carries `nosniff`, frame-denial and CSP headers, and the Logs page offers an
+  absolute/relative time toggle plus drill-down links from Overview.
 - **Minimal logging by default**: request logs are metadata only (no request/response bodies), a
   `User-Agent` is truncated to 120 characters, a first-attempt success stores no extra attempt row, and
   history older than **3 days** is purged at boot and every local midnight. Both windows stay configurable
@@ -69,15 +71,15 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
 - **Settings backup & restore**: export every setting, provider, model and gateway key (plus the dashboard
   password hash) to a JSON file and import it back — logs are never included, and both directions re-ask for
   the dashboard password. See *Dashboard → Settings → Backup & restore*.
-- **Four pass-through surfaces**: the three above plus `POST /v1/embeddings` (logged on its own
-  `embeddings` surface), so embedding clients can share the same key, rotation and logs.
 - **Optional CORS** for browser clients (`GATEWAY_CORS_ORIGINS`, exact origins only) and **Prometheus
   metrics** (`GET /metrics`, token-gated by `METRICS_TOKEN`, never a logged request).
 - **SQLite** storage via Node's built-in `node:sqlite` — no native build step.
 
 ## Requirements
 
-- Node.js **≥ 22.13** (flag-free `node:sqlite`; CI runs the suite on both the 22.13 floor and Node 24)
+- Node.js **≥ 22.13** (flag-free `node:sqlite`; the required `Lint & test` job runs the fast gate on the
+  22.13 floor, the informational `Node 24 checks` job runs the same fast gate on Node 24, and the full
+  `Build & e2e` gate runs on Node 22)
 - pnpm 10+ (the repo pins `pnpm@10.18.0` through `packageManager`)
 
 ## Quick start
@@ -113,15 +115,15 @@ enabled provider, one enabled model *and* one API key exist (the dashboard shows
 | `DATA_DIR` | `./data` | SQLite database + persisted signing secret |
 | `LOG_LEVEL` | `info` | Pino log level |
 | `BODY_LIMIT` | `134217728` | Max request body in bytes (base64 media) |
-| `DASHBOARD_PASSWORD` | `123456` | Only used when the password hash is first created |
-| `ROUTER_SECRET` | generated in `<DATA_DIR>/.secret` | HMAC secret for dashboard sessions; when set, rotation is refused with `409 secret_from_env` |
+| `DASHBOARD_PASSWORD` | `123456` | Only used when the password hash is first created; trimmed, and empty/whitespace falls back to the shipped `123456` |
+| `ROUTER_SECRET` | generated in `<DATA_DIR>/.secret` | HMAC secret for dashboard sessions; trimmed, and whitespace-only counts as unset. When set, rotation is refused with `409 secret_from_env` |
 | `SESSION_TTL_MS` | `604800000` | Dashboard session lifetime (7 days) |
-| `TRUST_PROXY` | `false` | Trust `X-Forwarded-*` for `request.ip` (login brute-force guard + `client_ip` logs) — enable only behind a trusted proxy |
+| `TRUST_PROXY` | `false` | Trust `X-Forwarded-*` for `request.ip` (login brute-force guard + `client_ip` logs). Accepts `true`/`false` (also `yes`/`no`/`on`/`off`) or a comma-separated list of proxy IPs/CIDRs; numeric hop counts and malformed entries abort the boot. Enable only behind a trusted proxy |
 | `PROVIDER_ALLOW_PRIVATE_HOSTS` | `false` | Allow provider test/sync to reach loopback/link-local/private hosts (SSRF guard off) |
 | `GATEWAY_CORS_ORIGINS` | unset | Comma-separated exact browser origins allowed to call `/v1/*` (CORS); unset = disabled. Never `*`; a malformed entry aborts the boot |
 | `METRICS_TOKEN` | unset | Bearer token for the Prometheus `GET /metrics` endpoint; unset = the endpoint answers `404` |
 | `WEB_DIST_DIR` | `<repo>/web/dist` | Directory served as the dashboard build |
-| `PUBLIC_URL` | unset | Optional absolute public base URL of this deployment |
+| `PUBLIC_URL` | unset | Optional absolute public base URL of this deployment; trimmed, empty counts as unset, and a malformed or non-http(s) value aborts the boot. An `https://` value also forces `Secure` session cookies |
 | `NODE_ENV` | `development` | Read by `src/server.ts`: `production` disables the pretty logger and keeps JSON logs (set by the runner, not by `config.ts`) |
 | `OKR_API_TARGET` | `http://127.0.0.1:20125` | Development only: read by `web/vite.config.ts` as the dev/preview proxy target |
 
@@ -136,8 +138,8 @@ repository root — `pnpm dev` and `pnpm start` load that file automatically at 
 The template binds to `127.0.0.1` by default — set `HOST=0.0.0.0` only behind a reverse proxy with TLS
 and after changing the dashboard password. Providers that live on the same machine or LAN
 (`http://127.0.0.1:…`) additionally need `PROVIDER_ALLOW_PRIVATE_HOSTS=true` **before start**: the value
-is read once at boot. `pnpm check:docs` fails when the template and `src/config.ts` disagree, or when a
-documented default contradicts the code.
+is read once at boot. `pnpm check:docs` fails when the template and the env vars read anywhere under
+`src/**` disagree, or when a documented default contradicts the code.
 
 Runtime settings (rotation strategy, retry budget, provider cooldown, request timeout, SSE idle timeout,
 automatic model sync — **off by default**, every three hours once enabled — log retention, audit retention, …)
@@ -147,7 +149,10 @@ live in **Dashboard → Settings**.
 
 The image is a multi-stage build: the builder installs the full workspace and produces `dist/` + `web/dist/`,
 the runtime layer keeps only production dependencies and runs as the unprivileged `node` user (**uid/gid
-1000**). No build tools, dev dependencies or `.env` file end up in the final image.
+1000**). Server compilation uses the same `tsconfig.build.json` as local builds, so `dist/` contains only the
+`src/**` server output (no tests or scripts). The base image `node:22-bookworm-slim` follows the Node 22 line
+and is not pinned to the 22.13 patch; the `engines.node >=22.13.0` floor remains the documented requirement.
+No build tools, dev dependencies or `.env` file end up in the final image.
 
 ```bash
 docker build -t opencode-router:dev .
@@ -176,7 +181,8 @@ git tag v1.0.0 && git push origin v1.0.0
 # → <namespace>/opencode-router:1.0.0  (+ :latest when this is the newest stable release on main)
 ```
 
-`.github/workflows/publish.yml` then pushes `<namespace>/opencode-router:1.0.0`, builds `linux/amd64` and
+`.github/workflows/publish.yml` first runs the full `pnpm verify` gate on the tagged commit itself (the
+`Verify tagged commit` job), then pushes `<namespace>/opencode-router:1.0.0`, builds `linux/amd64` and
 `linux/arm64`, and **pulls the published tag back** to smoke-test it (`/health` → `"status":"ok"`,
 `/dashboard` → `302 /login`). Only after that smoke test passes does it move
 `<namespace>/opencode-router:latest` onto the same digest (`docker buildx imagetools`, no second build), so
@@ -188,15 +194,21 @@ Docker Hub actually boots.
   variables → Actions*. The optional repository **variable** `DOCKERHUB_NAMESPACE` publishes into an
   organisation; without it the namespace is `DOCKERHUB_USERNAME` itself.
 - **`latest` follows the newest stable release.** It only moves for a stable tag (`v1.0.0`, not
-  `v1.0.0-rc.1`) that is the highest stable tag on `main`, compared with `sort -V` (`v1.10.0` > `v1.9.0`);
+  `v1.0.0-rc.1`) that is the highest stable tag merged into `main`, compared numerically by
+  `scripts/checks/highest-stable-tag.mjs` (`v1.10.0` > `v1.9.0`);
   tags kept on unmerged branches and `allow_unmerged` publishes never touch it. Re-running an older tag
   republishes that version alone, the build always comes from the tagged commit (checked out as
   `refs/tags/<tag>`) and the smoke job compares the image's `org.opencontainers.image.revision` label with
-  the tag's commit. Deleting a published tag upstream is the only way `latest` can move back.
+  the tag's commit. The `latest` job is serialized in its own `publish-latest-*` concurrency group and
+  re-fetches tags and `origin/main`, then recomputes the highest stable tag immediately before retagging: a
+  slow older release that is no longer the highest skips the move, so `latest` cannot move backwards. Deleting
+  a published tag upstream does not by itself retag `latest`; it only changes what a later run computes.
 - **Guards.** A tag that is not `v<major>.<minor>.<patch>[-prerelease]`, or that does not point to a commit
-  already on `main` (and therefore has never passed the required `Lint & test` / `Build & e2e` gate), fails
-  the run instead of publishing. Both architectures (`linux/amd64`, `linux/arm64`) are always built — there
-  is no per-run override, so re-publishing an existing tag can never quietly drop an architecture.
+  already on `main`, fails the run instead of publishing; the `Verify tagged commit` job additionally proves
+  that exact tag commit passes the full `pnpm verify` gate before `Build & push` can start. The tag version
+  must also equal `package.json` `version`, because the app reads its runtime version from that manifest.
+  Both architectures (`linux/amd64`, `linux/arm64`) are always built — there is no per-run override, so
+  re-publishing an existing tag can never quietly drop an architecture.
 - **Re-publishing.** *Actions → Publish image → Run workflow* takes an existing tag and an
   `allow_unmerged` escape hatch for the `main` check. Target platforms are **not** a run input — the
   workflow fixes `linux/amd64,linux/arm64` in its `env`, so a re-publish can never drop an architecture.
@@ -324,14 +336,14 @@ scripts/checks/     doc-drift, .env.example parity and commit-message enforcemen
 
 ```bash
 pnpm verify                 # one local gate mirroring CI (typecheck → test → check:docs → check:env-example → self-tests → lint:commits → build → smoke → test:e2e)
-pnpm verify --fast          # same gate without build + test:e2e (pre-commit loop; `smoke` prints SKIP without dist/)
+pnpm verify --fast          # same gate without build + test:e2e (pre-commit loop; `smoke` prints SKIP without dist/ and verify skips it when dist/ is older than src/ or the build configs)
 pnpm typecheck              # server + dashboard + tests/scripts type checks
 pnpm test                   # vitest unit suite (crypto, repos, stats, SSE, normalization, tooling)
 pnpm check:docs             # doc drift: env vars, routes, settings, .env.example and documented defaults
-pnpm check:env-example      # .env.example ↔ src/config.ts parity + documented-default comparison
-pnpm test:e2e               # boots a real server + mock providers; full acceptance suite
+pnpm check:env-example      # .env.example ↔ every env var read under src/** parity + documented-default comparison
+pnpm test:e2e               # pretest builds web/dist, then boots a real server + mock providers for the full acceptance suite
 pnpm test:live              # smoke-tests a real provider (skips when it answers 429)
-pnpm build                  # dist/ + web/dist/
+pnpm build                  # cleans dist/, emits server-only src/** via tsconfig.build.json, then builds web/dist/
 pnpm smoke                  # boots dist/src/index.js: /health 200, /dashboard 302 → /login, clean SIGTERM
 pnpm self-test:docs         # negative self-tests for the docs/env checkers
 pnpm self-test:commits      # negative self-tests for the commit-message linter
@@ -340,15 +352,17 @@ pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check + PNG
 
 `pnpm verify` stops at the first failing stage, prints a per-stage timing line and exits non-zero. Each stage is
 spawned as its own process-group leader and `SIGINT`/`SIGTERM` is forwarded to the whole group (escalating to
-`SIGKILL` after a five-second grace period) with the gate waiting for the group to exit, so Ctrl-C cannot leave
-an e2e server or a mock upstream on the fixed ports. The `lint:commits` stage prints an explicit SKIP when the
-checkout has no `origin/main` ref.
+`SIGKILL` after a five-second grace period). The escalation stays armed after the group leader exits until the
+whole process group is gone, so Ctrl-C cannot leave an e2e server or a mock upstream on the fixed ports. The
+`lint:commits` stage prints an explicit SKIP when the checkout has no `origin/main` ref. In `--fast`, the
+`smoke` stage still runs for a fresh `dist/`, but is skipped with a logged reason when `dist/src/index.js` is
+older than any server source or build config.
 
 CI calls the same gate instead of repeating the command list in YAML: the required `Lint & test` job runs
 `pnpm verify --fast` on the documented Node 22.13 floor, an extra `Node 24 checks` job runs the same gate on
 Node 24, the `Build & e2e` job runs the full `pnpm verify`, and a `windows-latest` leg
-(`Windows checks`) runs the same fast gate plus `pnpm build` to catch the pnpm-shim and line-ending failures a
-Linux-only CI cannot see. The pinned `vitest@3.2.7` build carries a small pnpm patch
+(`Windows checks`) runs the same fast gate plus `pnpm build` and `pnpm smoke` to catch the pnpm-shim and
+line-ending failures a Linux-only CI cannot see. The pinned `vitest@3.2.7` build carries a small pnpm patch
 (`patches/vitest@3.2.7.patch`) that raises birpc's 60 s worker→host RPC timeout to 300 s: on a loaded
 Windows runner the 60 s ACK timeout made an all-green run exit 1 (`[vitest-worker]: Timeout calling
 "onTaskUpdate"`, vitest-dev/vitest#11082). That Windows leg additionally allows one bounded unit-test
@@ -359,10 +373,11 @@ unchanged, so a real failure still fails. The `dist/` smoke test is
 The enforcement scripts ship negative self-tests: `--self-test` builds throw-away fixture trees/commits and
 requires every known bad input (undocumented env var/route/setting, missing route, bad `.env.example` entry,
 contradicting documented default, bad commit type, uppercase description, trailing period, missing
-`BREAKING CHANGE:` footer, empty range, unknown `--single` sha, tooling-prefixed PR title) to be rejected. CI
+`BREAKING CHANGE:` footer, breaking PR title without a body footer, empty range, unknown `--single` sha,
+tooling-prefixed PR title) to be rejected. CI
 runs them, so a silently disabled check cannot pass. `--self-test-invert <case>` flips one case on purpose and
 must exit non-zero — that proves the self-test can fail; a misspelled case name fails and lists the valid names.
-Every self-test additionally enforces a fixture floor (docs 20, env 7, commits 11 cases) and that each expected
+Every self-test additionally enforces a fixture floor (docs 20, env 7, commits 13 cases) and that each expected
 case registered and ran, so an emptied or truncated fixture list fails instead of passing vacuously.
 
 ### Scripts reference
@@ -370,7 +385,7 @@ case registered and ran, so an emptied or truncated fixture list fails instead o
 | Command | Purpose | Env knobs / flags |
 | --- | --- | --- |
 | `pnpm dev` / `pnpm start` | Run the server from source / from `dist/` | `HOST`, `PORT`, `DATA_DIR`, `LOG_LEVEL`, `WEB_DIST_DIR` |
-| `pnpm smoke` | Boot `dist/src/index.js` and assert health, the `/dashboard` gate and a clean `SIGTERM` | SKIPs (exit 0) when `dist/` is absent |
+| `pnpm smoke` | Boot `dist/src/index.js` and assert health, the `/dashboard` gate and a clean `SIGTERM` | SKIPs (exit 0) when `dist/` is absent; `pnpm verify --fast` skips it when `dist/` is stale |
 | `pnpm mock` | Standalone mock upstream | `MOCK_PORT` (20196), `MOCK_NAME` (`mock`), `MOCK_KEY` (`sk-dummy-123`) |
 | `pnpm test:e2e` | Full acceptance run | `E2E_PORT` (20197), `E2E_MOCK_A_PORT` (20196), `E2E_MOCK_B_PORT` (20195), `E2E_ALT_PORT` (free port), `E2E_REQUEST_TIMEOUT_MS` (30000) |
 | `pnpm test:live` | Smoke test a real provider | `LIVE_PORT` (20194), `LIVE_UPSTREAM`/`E2E_UPSTREAM`, `LIVE_KEY`/`E2E_UPSTREAM_KEY`, `LIVE_MODEL`, `LIVE_VISION_MODEL`, `LIVE_REQUEST_TIMEOUT_MS` (60000) |
@@ -378,11 +393,14 @@ case registered and ran, so an emptied or truncated fixture list fails instead o
 | `pnpm check:docs` / `pnpm check:env-example` | Documentation and env-template drift | `--self-test`, `--self-test-invert <case>` |
 | `pnpm lint:commits` | Conventional Commits check | `<base-sha> <head-sha> "<pr title>"`, `--single <sha>`, `--self-test`, `--self-test-invert <case>` |
 
-`pnpm test:e2e` is self-contained: it starts two deterministic mock upstreams (OpenAI + Anthropic surfaces,
+`pnpm test:e2e` is self-contained: `pretest:e2e` builds `web/dist` first, then the harness starts two
+deterministic mock upstreams (OpenAI + Anthropic surfaces,
 streaming, tools, vision, reasoning, injectable 429/5xx/3xx/delays) and verifies routing, rotation, failover,
 timeouts, byte fidelity, logging (exactly one row per request), auth, cookie flags, the brute-force guard,
 admin APIs and the built dashboard shell. It fails fast when a fixed port is occupied or a child exits before
-`/health`. Its SSE lifecycle checks wait for the endpoint's deterministic initial frame instead of sleeping.
+`/health`. Every spawned server runs from its throw-away `DATA_DIR` with all documented server env keys
+sanitized before the harness pins its own values, so a repository `.env` or an exported variable cannot change
+the result. Its SSE lifecycle checks wait for the endpoint's deterministic initial frame instead of sleeping.
 
 `pnpm test:live` talks to a real provider; when the provider answers `429` the affected probe is reported as
 **SKIP** instead of failing (decided from the upstream status, never from error text). Every call carries a
@@ -422,7 +440,9 @@ Agents and automated contributors should read [AGENTS.md](AGENTS.md) first.
 Report vulnerabilities privately — see [SECURITY.md](SECURITY.md); do not open a public issue.
 
 - Change the dashboard password and rotate the signing secret after first login (*Settings → Security*).
-- Gateway keys are stored as SHA-256 hashes; the plaintext is shown exactly once at creation.
+- Gateway keys are stored as SHA-256 hashes; the plaintext is shown exactly once at creation. Set an optional
+  expiry to retire long-lived keys automatically, and remember that a revoked key cannot be re-enabled or
+  rotated — create a replacement.
 - Provider API keys are never returned through the dashboard API (masked only).
 - Bind to `127.0.0.1` (or place behind a reverse proxy with TLS) when exposing the dashboard.
 - Leave `TRUST_PROXY=false` unless you run behind a reverse proxy you control: the login brute-force guard

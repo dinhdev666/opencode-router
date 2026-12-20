@@ -23,6 +23,7 @@ import { useToast } from '../components/ui/Toast';
 import { useReadiness } from '../lib/readiness';
 import { successRateOf } from '../lib/stats-view';
 import { ApiError, api, extractErrorMessage } from '../lib/api';
+import { summariseSyncResult } from '../lib/sync-summary';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { formatCountdown, formatDuration, formatNumber, formatPercent } from '../lib/format';
 import { RelativeTime } from '../lib/relative-time.js';
@@ -50,6 +51,8 @@ export function ProvidersPage(): ReactNode {
   const [pendingDelete, setPendingDelete] = useState<Provider | null>(null);
   /** WEB-4: in-flight ref so a same-tick double submit cannot PATCH/POST twice. */
   const savingRef = useRef(false);
+  /** B-22: bumps on every draft edit so a probe that resolves late cannot revive a stale result. */
+  const draftVersionRef = useRef(0);
   /**
    * A19: same-tick double dispatch guard keyed by provider + action. A single boolean made
    * an unrelated row action (e.g. Delete while Test runs) silently do nothing, while a
@@ -64,6 +67,7 @@ export function ProvidersPage(): ReactNode {
   );
 
   const openCreate = (): void => {
+    draftVersionRef.current += 1;
     setEditingId(null);
     setForm({ ...EMPTY_FORM });
     setErrors({});
@@ -71,6 +75,7 @@ export function ProvidersPage(): ReactNode {
   };
 
   const openEdit = (provider: Provider): void => {
+    draftVersionRef.current += 1;
     setEditingId(provider.id);
     setForm(toForm(provider));
     setErrors({});
@@ -78,9 +83,21 @@ export function ProvidersPage(): ReactNode {
   };
 
   const closeForm = (): void => {
+    draftVersionRef.current += 1;
     setForm(null);
     setEditingId(null);
     setErrors({});
+    setTestResult(null);
+  };
+
+  /**
+   * B-22: every edit invalidates the previous draft test result. A "connection succeeded"
+   * panel left over after changing the URL or key claims a probe for a draft that no
+   * longer exists.
+   */
+  const updateForm = (patch: Partial<ProviderForm>): void => {
+    draftVersionRef.current += 1;
+    setForm((current) => (current ? { ...current, ...patch } : current));
     setTestResult(null);
   };
 
@@ -113,12 +130,15 @@ export function ProvidersPage(): ReactNode {
     }
     setTesting(true);
     setTestResult(null);
+    const version = draftVersionRef.current;
     try {
       const result = await api.providers.testDraft({
         baseUrl,
         ...(apiKey ? { apiKey } : {}),
         ...(!apiKey && editingId ? { id: editingId } : {}),
       });
+      // A draft edit while the probe was in flight makes this answer stale.
+      if (version !== draftVersionRef.current) return;
       setTestResult(result);
       if (result.ok) toast.success('Connection OK', `${result.models} models · ${formatDuration(result.latencyMs)}`);
       else toast.error('Connection failed', result.error ?? `HTTP ${result.status ?? 'error'}`);
@@ -224,10 +244,9 @@ export function ProvidersPage(): ReactNode {
       const result = await api.providers.syncModels(provider.id);
       resource.refresh();
       refreshReadiness();
-      toast.success(
-        `Synced ${provider.name}`,
-        `${formatNumber(result.added)} added · ${formatNumber(result.updated)} updated · ${formatNumber(result.removed)} removed`,
-      );
+      // B-21: a single-provider sync can still return 200 with a warning.
+      const summary = summariseSyncResult(result);
+      toast[summary.tone](summary.title, summary.message);
     } catch (cause) {
       toast.error('Sync failed', extractErrorMessage(cause));
     } finally {
@@ -465,7 +484,7 @@ export function ProvidersPage(): ReactNode {
                   autoFocus
                   placeholder="OpenCode Zen"
                   invalid={Boolean(errors.name)}
-                  onChange={(event) => setForm({ ...form, name: event.target.value })}
+                  onChange={(event) => updateForm({ name: event.target.value })}
                 />
               </Field>
               <Field
@@ -482,7 +501,7 @@ export function ProvidersPage(): ReactNode {
                   placeholder="opencode-zen"
                   invalid={Boolean(errors.id)}
                   onChange={(event) => {
-                    setForm({ ...form, id: event.target.value });
+                    updateForm({ id: event.target.value });
                     setErrors((current) => {
                       const next = { ...current };
                       delete next.id;
@@ -497,10 +516,10 @@ export function ProvidersPage(): ReactNode {
               <TextInput
                 id="provider-url"
                 value={form.baseUrl}
-                mono
-                placeholder="https://api.example.com/v1"
-                invalid={Boolean(errors.baseUrl)}
-                onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
+                  mono
+                  placeholder="https://api.example.com/v1"
+                  invalid={Boolean(errors.baseUrl)}
+                  onChange={(event) => updateForm({ baseUrl: event.target.value })}
               />
             </Field>
 
@@ -517,9 +536,9 @@ export function ProvidersPage(): ReactNode {
                 type="password"
                 autoComplete="off"
                 mono
-                placeholder={editingId ? 'unchanged' : 'sk-…'}
-                invalid={Boolean(errors.apiKey)}
-                onChange={(event) => setForm({ ...form, apiKey: event.target.value })}
+                  placeholder={editingId ? 'unchanged' : 'sk-…'}
+                  invalid={Boolean(errors.apiKey)}
+                  onChange={(event) => updateForm({ apiKey: event.target.value })}
               />
             </Field>
 
@@ -531,13 +550,13 @@ export function ProvidersPage(): ReactNode {
                   inputMode="numeric"
                   className="num"
                   invalid={Boolean(errors.priority)}
-                  onChange={(event) => setForm({ ...form, priority: event.target.value })}
+                  onChange={(event) => updateForm({ priority: event.target.value })}
                 />
               </Field>
               <div className="flex items-end pb-1">
                 <Switch
                   checked={form.enabled}
-                  onChange={(next) => setForm({ ...form, enabled: next })}
+                  onChange={(next) => updateForm({ enabled: next })}
                   label="Enabled"
                   description="Disabled providers are skipped by rotation."
                 />

@@ -15,6 +15,7 @@ import { formatSseJson } from '../util/sse.js';
 import {
   ADMIN_VERSION,
   buildHealth,
+  fail,
   queryInt,
   queryOf,
   rejectRepeatedQuery,
@@ -22,7 +23,7 @@ import {
   settingTimestamp,
   activeKeyCount,
 } from './util.js';
-import { buildDiagnostics } from './diagnostics.js';
+import { buildDiagnosticsAsync } from './diagnostics.js';
 
 interface WindowConfig {
   windowMs: number;
@@ -112,11 +113,13 @@ function cachedOverview(ctx: AppContext, key: string, config: WindowConfig, acti
 function windowFrom(request: FastifyRequest): { key: string; config: WindowConfig } {
   // O04: `?window=6h&window=1h` used to fall back to the default window silently.
   rejectRepeatedQuery(request, ['window']);
-  const requested = (queryOf(request).window as string | undefined) ?? '1h';
-  if (Object.prototype.hasOwnProperty.call(STATS_WINDOWS, requested)) {
+  const requested = queryOf(request).window;
+  if (requested === undefined) return { key: '1h', config: STATS_WINDOWS['1h']! };
+  // B-17: an unknown window is a client error instead of silently returning `1h`.
+  if (typeof requested === 'string' && Object.prototype.hasOwnProperty.call(STATS_WINDOWS, requested)) {
     return { key: requested, config: STATS_WINDOWS[requested]! };
   }
-  return { key: '1h', config: STATS_WINDOWS['1h']! };
+  fail(400, 'invalid_request', `window must be one of ${Object.keys(STATS_WINDOWS).join(', ')}`);
 }
 
 export function statsHeartbeat(ctx: AppContext): Record<string, number> {
@@ -180,7 +183,7 @@ export function registerStatsRoutes(scope: FastifyInstance, ctx: AppContext): vo
   });
 
   // AD-18: single self-check endpoint for operators; session-protected, `limit`-free.
-  scope.get('/diagnostics', async () => buildDiagnostics(ctx));
+  scope.get('/diagnostics', async () => buildDiagnosticsAsync(ctx));
 
   scope.get('/stats', async (request) => {
     const { key, config } = windowFrom(request);

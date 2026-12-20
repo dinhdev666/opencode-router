@@ -8,6 +8,7 @@ export function SectionCard({
   children,
   className = '',
   bodyClassName = 'p-4',
+  bodyId,
 }: {
   title?: ReactNode;
   description?: ReactNode;
@@ -16,6 +17,8 @@ export function SectionCard({
   children: ReactNode;
   className?: string;
   bodyClassName?: string;
+  /** Optional id so a disclosure button can point `aria-controls` at the body. */
+  bodyId?: string;
 }): ReactNode {
   return (
     <section className={`panel overflow-hidden ${className}`}>
@@ -31,7 +34,9 @@ export function SectionCard({
           {action ? <div className="flex flex-none items-center gap-1.5">{action}</div> : null}
         </header>
       ) : null}
-      <div className={bodyClassName}>{children}</div>
+      <div id={bodyId} className={bodyClassName}>
+        {children}
+      </div>
     </section>
   );
 }

@@ -7,7 +7,14 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { e2eFetch, optionalPortFromEnv, portFromEnv, setE2ePhase } from './lib/e2e-http.js';
-import { HARNESS_PINNED_ENV, stopChild } from './lib/harness.js';
+import {
+  HARNESS_PINNED_ENV,
+  HARNESS_WEB_DIST_DIR,
+  harnessChildEnv,
+  harnessRepoPath,
+  harnessTsxImport,
+  stopChild,
+} from './lib/harness.js';
 
 /**
  * Full end-to-end acceptance test for OpenCode Router.
@@ -18,8 +25,12 @@ import { HARNESS_PINNED_ENV, stopChild } from './lib/harness.js';
  * round-robin rotation, 429 failover, dead-provider failover, logging and live SSE events.
  *
  * Usage: pnpm test:e2e
+ *   `pretest:e2e` builds `web/dist` first, so a clean checkout needs no prior build.
+ *   Every server child runs from its throw-away DATA_DIR (never the repo `.env`) with all
+ *   documented server env keys sanitized before the harness pins/overrides its own (B-24).
  * Env: E2E_PORT (20197), E2E_MOCK_A_PORT (20196), E2E_MOCK_B_PORT (20195),
- *      E2E_REQUEST_TIMEOUT_MS (30000, per-request deadline applied by `e2eFetch`)
+ *      E2E_ALT_PORT (free ephemeral port), E2E_REQUEST_TIMEOUT_MS (30000, per-request
+ *      deadline applied by `e2eFetch`)
  * For a real-provider smoke test use `pnpm test:live`.
  */
 
@@ -52,16 +63,19 @@ interface CheckResult {
 }
 
 /**
- * Hermetic child environment shared by every server this harness spawns.
+ * Hermetic child environment shared by every server this harness spawns (B-24).
  *
  * `src/index.ts` unconditionally loads `<cwd>/.env` (the file the README tells a
- * contributor to create), and a real environment variable wins over that file. Pinning
- * these values makes the run independent of the developer's `.env`: the documented
- * default dashboard password is a fixed literal, the login brute-force guard and
- * `client_ip` logging never start trusting `X-Forwarded-*` from an inherited proxy
- * setting, and an inherited `ROUTER_SECRET` cannot make `rotate-secret` answer `409
- * secret_from_env` (which would break the checks that exercise rotation). Individual
- * spawns still override the entries they need (`withAltServer` flips `TRUST_PROXY`).
+ * contributor to create), and a real environment variable wins over that file. Two layers
+ * make the run independent of both the developer's `.env` and hostile shell exports:
+ * `startServer` spawns the child from the throw-away `DATA_DIR` (an empty directory, so no
+ * repository `.env` is found), and `harnessChildEnv` strips every documented server env
+ * key before applying these pinned values plus the harness's deliberate overrides. The
+ * pinned values are the documented default dashboard password (a fixed literal), no
+ * `X-Forwarded-*` trust for the login brute-force guard / `client_ip` logging, and an
+ * empty `ROUTER_SECRET` so `rotate-secret` does not answer `409 secret_from_env`.
+ * Individual spawns still override the entries they need (`withAltServer` flips
+ * `TRUST_PROXY`, the main server sets `GATEWAY_CORS_ORIGINS`/`METRICS_TOKEN`).
  */
 export const E2E_PINNED_ENV: Readonly<Record<string, string>> = HARNESS_PINNED_ENV;
 
@@ -407,29 +421,33 @@ function collect(child: ChildProcess): string[] {
 }
 
 function startServer(dataDir: string, options: { port?: number; env?: Record<string, string> } = {}): ChildProcess {
-  return spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      ...E2E_PINNED_ENV,
+  return spawn(process.execPath, ['--import', harnessTsxImport(), harnessRepoPath('src/index.ts')], {
+    // B-24: an isolated cwd means `loadDotEnv()` looks in the throw-away data dir, never
+    // at the repository `.env`; absolute entry/import paths and WEB_DIST_DIR keep the
+    // server runnable from there.
+    cwd: dataDir,
+    env: harnessChildEnv({
       PORT: String(options.port ?? PORT),
       HOST: '127.0.0.1',
       DATA_DIR: dataDir,
+      WEB_DIST_DIR: HARNESS_WEB_DIST_DIR,
       LOG_LEVEL: 'warn',
       NODE_ENV: 'test',
       // Test-only: the deterministic mock upstreams are loopback addresses, which
       // the provider SSRF guard rejects by default (see src/admin/util.ts).
       PROVIDER_ALLOW_PRIVATE_HOSTS: 'true',
       ...(options.env ?? {}),
-    },
+    }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
 
 function startMock(port: number, name: string): ChildProcess {
-  return spawn(process.execPath, ['--import', 'tsx', 'scripts/mock-upstream.ts'], {
+  return spawn(process.execPath, ['--import', harnessTsxImport(), harnessRepoPath('scripts/mock-upstream.ts')], {
     cwd: process.cwd(),
-    env: { ...process.env, ...E2E_PINNED_ENV, MOCK_PORT: String(port), MOCK_NAME: name, MOCK_KEY: MOCK_KEY },
+    // Sanitized too, even though the mock reads only MOCK_*: no harness child inherits
+    // server configuration from the caller's shell.
+    env: harnessChildEnv({ MOCK_PORT: String(port), MOCK_NAME: name, MOCK_KEY: MOCK_KEY }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }

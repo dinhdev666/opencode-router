@@ -3,6 +3,7 @@ import {
   createHmac,
   randomBytes,
   randomUUID,
+  scrypt,
   scryptSync,
   timingSafeEqual,
 } from 'node:crypto';
@@ -57,9 +58,42 @@ function scryptParamsInBand(n: number, r: number, p: number): boolean {
  * rather than at the next login attempt.
  */
 export function isValidScryptHash(stored: string): boolean {
-  if (!SCRYPT_HASH_RE.test(stored)) return false;
+  return decodeScryptHash(stored) !== null;
+}
+
+interface DecodedScryptHash {
+  n: number;
+  r: number;
+  p: number;
+  salt: Buffer;
+  key: Buffer;
+}
+
+/**
+ * B-08: validate both the parameter band and the decoded payload. A syntactically
+ * valid base64url fragment like `A` decodes to zero bytes; accepting that in a snapshot
+ * produced a password hash nothing could ever verify.
+ */
+function decodeScryptHash(stored: string): DecodedScryptHash | null {
+  if (!SCRYPT_HASH_RE.test(stored)) return null;
   const parts = stored.split('$');
-  return scryptParamsInBand(Number(parts[1]), Number(parts[2]), Number(parts[3]));
+  const n = Number(parts[1]);
+  const r = Number(parts[2]);
+  const p = Number(parts[3]);
+  if (!scryptParamsInBand(n, r, p)) return null;
+  const saltRaw = parts[4]!;
+  const keyRaw = parts[5]!;
+  // Reject non-canonical encodings (trailing bits / invalid lengths) as well as empty
+  // values. Hashes written by this project use a 16-byte salt and a 32-byte key.
+  try {
+    const salt = Buffer.from(saltRaw, 'base64url');
+    const key = Buffer.from(keyRaw, 'base64url');
+    if (saltRaw !== salt.toString('base64url') || keyRaw !== key.toString('base64url')) return null;
+    if (salt.length < 16 || key.length < 32) return null;
+    return { n, r, p, salt, key };
+  } catch {
+    return null;
+  }
 }
 
 export function uuid(): string {
@@ -101,25 +135,9 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPassword(password: string, stored: string): boolean {
-  const parts = stored.split('$');
-  if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
-  const n = Number(parts[1]);
-  const r = Number(parts[2]);
-  const p = Number(parts[3]);
-  // P03: reject an out-of-band cost before it reaches `scryptSync`; an absurd `N`/`r`/`p`
-  // throws `ERR_CRYPTO_INVALID_SCRYPT_PARAMS` and turned every login into a masked 500.
-  if (!scryptParamsInBand(n, r, p)) return false;
-  let salt: Buffer;
-  let expected: Buffer;
-  try {
-    salt = Buffer.from(parts[4]!, 'base64url');
-    expected = Buffer.from(parts[5]!, 'base64url');
-  } catch {
-    return false;
-  }
-  // P03: an empty derived key must never reach `timingSafeEqual` — two empty buffers compare
-  // equal, which would accept any password.
-  if (salt.length === 0 || expected.length === 0) return false;
+  const decoded = decodeScryptHash(stored);
+  if (!decoded) return false;
+  const { n, r, p, salt, key: expected } = decoded;
   let derived: Buffer;
   try {
     derived = scryptSync(password, salt, expected.length, { N: n, r, p });
@@ -130,6 +148,30 @@ export function verifyPassword(password: string, stored: string): boolean {
   }
   if (derived.length !== expected.length) return false;
   return timingSafeEqual(derived, expected);
+}
+
+/**
+ * I-01: asynchronous scrypt verification for request paths. It performs the same hash
+ * decoding/validation and comparison as `verifyPassword` but runs in libuv's thread pool
+ * instead of blocking the gateway event loop.
+ */
+export function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  const decoded = decodeScryptHash(stored);
+  if (!decoded) return Promise.resolve(false);
+  const { n, r, p, salt, key: expected } = decoded;
+  return new Promise((resolve) => {
+    try {
+      scrypt(password, salt, expected.length, { N: n, r, p }, (error, derived) => {
+        if (error || derived.length !== expected.length) {
+          resolve(false);
+          return;
+        }
+        resolve(timingSafeEqual(derived, expected));
+      });
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 export function hmacSign(secret: string, payload: string): string {

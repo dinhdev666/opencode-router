@@ -7,6 +7,7 @@ import type { AppContext } from '../core/context.js';
 import type { ApiKeyLimitsPatch, ApiKeyRow } from '../types.js';
 import { generateApiKey } from '../util/crypto.js';
 import {
+  ADMIN_ROUTE_LIMITS,
   HttpError,
   asBool,
   audit,
@@ -14,6 +15,8 @@ import {
   jsonBody,
   keyAllowedModelsCreateFrom,
   keyAllowedModelsFrom,
+  keyExpiresAtCreateFrom,
+  keyExpiresAtFrom,
   keyNameFrom,
   keyRateLimitCreateFrom,
   keyRateLimitFrom,
@@ -33,6 +36,8 @@ interface ApiKeyView {
   rateLimitRpm: number;
   /** C3: exact model ids this key may call; an empty array allows every model. */
   allowedModels: string[];
+  /** F-01: optional expiry timestamp; null means the key never expires. */
+  expiresAt: number | null;
 }
 
 function apiKeyView(row: ApiKeyRow): ApiKeyView {
@@ -48,6 +53,7 @@ function apiKeyView(row: ApiKeyRow): ApiKeyView {
     revokedAt: row.revokedAt,
     rateLimitRpm: row.rateLimitRpm,
     allowedModels: row.allowedModels,
+    expiresAt: row.expiresAt,
   };
 }
 
@@ -60,7 +66,7 @@ function loadKey(ctx: AppContext, id: string): ApiKeyRow {
 export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void {
   scope.get('/keys', async () => ({ keys: ctx.repo.listApiKeys().map(apiKeyView) }));
 
-  scope.post('/keys', async (request) => {
+  scope.post('/keys', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
     // A9: same cap as the snapshot import so a created key always re-imports.
     const name = keyNameFrom(body.name);
@@ -68,14 +74,15 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     // behind with a half-applied configuration.
     const rateLimitRpm = keyRateLimitCreateFrom(body.rateLimitRpm);
     const allowedModels = keyAllowedModelsCreateFrom(body.allowedModels);
-    const { row, plaintext } = ctx.repo.createApiKey(name, { rateLimitRpm, allowedModels });
+    const expiresAt = keyExpiresAtCreateFrom(body.expiresAt);
+    const { row, plaintext } = ctx.repo.createApiKey(name, { rateLimitRpm, allowedModels, expiresAt });
     audit(ctx, 'key.create', row.id, `name=${name} prefix=${row.keyPrefix}`, request);
     return { key: apiKeyView(row), plaintext };
   });
 
-  scope.patch('/keys/:id', async (request) => {
+  scope.patch('/keys/:id', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { id: string }).id;
-    loadKey(ctx, id);
+    const existing = loadKey(ctx, id);
     const body = jsonBody(request);
     const patch: { name?: string; enabled?: boolean } & ApiKeyLimitsPatch = {};
     if (body.name !== undefined) patch.name = keyNameFrom(body.name);
@@ -89,14 +96,26 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     if (rateLimitRpm !== undefined) patch.rateLimitRpm = rateLimitRpm;
     const allowedModels = keyAllowedModelsFrom(body.allowedModels);
     if (allowedModels !== undefined) patch.allowedModels = allowedModels;
+    const expiresAt = keyExpiresAtFrom(body.expiresAt);
+    if (expiresAt !== undefined) patch.expiresAt = expiresAt;
     if (Object.keys(patch).length === 0) fail(400, 'invalid_request', 'No supported fields to update');
+    // B-15: a revoked key cannot authenticate again, so reporting `enabled:true` would
+    // claim a usable credential. The dashboard maps this documented `409 key_revoked`
+    // code to "create a new key" (F-01 expiry, restore/delete flows stay separate).
+    if (existing.revokedAt !== null && patch.enabled === true) {
+      throw new HttpError(
+        409,
+        'key_revoked',
+        'Revoked API keys cannot be re-enabled; create a new key instead',
+      );
+    }
     const updated = ctx.repo.updateApiKey(id, patch);
     if (!updated) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);
     audit(ctx, 'key.update', id, `fields=${Object.keys(patch).join(',')}`, request);
     return { key: apiKeyView(updated) };
   });
 
-  scope.post('/keys/:id/revoke', async (request) => {
+  scope.post('/keys/:id/revoke', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { id: string }).id;
     loadKey(ctx, id);
     const revoked = ctx.repo.updateApiKey(id, { revoked: true, enabled: false });
@@ -108,9 +127,18 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
   // FEAT-05: replace the secret material while keeping the row identity, so
   // request counts and audit history survive. Disabled keys are rotated too —
   // only an unknown id is an error.
-  scope.post('/keys/:id/rotate', async (request) => {
+  scope.post('/keys/:id/rotate', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { id: string }).id;
     const existing = loadKey(ctx, id);
+    // B-15: rotating a revoked key would return a fresh plaintext that can never
+    // authenticate (`revokedAt` stays non-null), so refuse with the same 409 code.
+    if (existing.revokedAt !== null) {
+      throw new HttpError(
+        409,
+        'key_revoked',
+        'Revoked API keys cannot be rotated; create a new key instead',
+      );
+    }
     const plaintext = generateApiKey();
     const rotated = ctx.repo.rotateApiKey(id, plaintext);
     if (!rotated) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);
@@ -118,7 +146,7 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     return { key: apiKeyView(rotated), plaintext };
   });
 
-  scope.delete('/keys/:id', async (request) => {
+  scope.delete('/keys/:id', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { id: string }).id;
     const removed = ctx.repo.deleteApiKey(id);
     if (!removed) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);

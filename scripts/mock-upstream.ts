@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { portFromEnv } from './lib/e2e-http.js';
 
 /**
  * Deterministic mock upstream that mirrors the reference provider's API surface:
@@ -9,10 +10,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
  * Test-only. It exists so gateway mechanics can be verified without burning the real
  * provider's free quota. Quota/rate-limit behaviour is injectable via `/__control`.
  *
- * Env: MOCK_PORT (20196), MOCK_KEY (sk-dummy-123)
+ * Env: MOCK_PORT (20196), MOCK_NAME (mock), MOCK_KEY (sk-dummy-123)
  */
 
-const PORT = Number(process.env.MOCK_PORT ?? 20196);
+// T17/I-05: validated so a typo names MOCK_PORT instead of booting on `PORT=NaN`.
+const PORT = portFromEnv('MOCK_PORT', 20196);
 const KEY = process.env.MOCK_KEY ?? 'sk-dummy-123';
 const NAME = process.env.MOCK_NAME ?? 'mock';
 

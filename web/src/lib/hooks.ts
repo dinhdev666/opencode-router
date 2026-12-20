@@ -10,7 +10,7 @@ import {
 } from 'react';
 // Explicit `.js` extension: the Node-side unit tests (tsconfig.test.json, NodeNext) import
 // this module directly, unlike the bundler-resolved dashboard build.
-import { isResourceLoading, isResourceStale } from './resource-state.js';
+import { isResourceErrorCurrent, isResourceLoading, isResourceStale } from './resource-state.js';
 import { copyWithFallback, type CopyEnvironment } from './clipboard.js';
 
 /* --------------------------------------------------------------- resources */
@@ -58,7 +58,9 @@ export function useResource<T>(
   pollRef.current = pollMs;
 
   const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<Error | null>(null);
+  // B-23: tag each failure with the dependency list that produced it so a new detail row
+  // never shows the previous row's error while its own request is in flight.
+  const [errorState, setErrorState] = useState<{ error: Error; deps: ReadonlyArray<unknown> } | null>(null);
   const [loading, setLoading] = useState(enabled);
   const [refreshing, setRefreshing] = useState(false);
   const [nonce, setNonce] = useState(0);
@@ -70,6 +72,7 @@ export function useResource<T>(
   const refresh = useCallback(() => setNonce((value) => value + 1), []);
 
   const stale = isResourceStale(loadedDeps, deps, data !== null);
+  const error = errorState !== null && isResourceErrorCurrent(errorState.deps, deps) ? errorState.error : null;
   /** WEB-2: exposed to consumers instead of the raw `loading` state. */
   const loadingExposed = isResourceLoading(loading, refreshing, data !== null);
 
@@ -79,6 +82,7 @@ export function useResource<T>(
       // `refreshing` stuck true and the exposed `loading` would never settle (WEB-2).
       setLoading(false);
       setRefreshing(false);
+      setErrorState(null);
       return;
     }
     const controller = new AbortController();
@@ -89,18 +93,23 @@ export function useResource<T>(
     // and consumers that key their state on `loading` must see the skeleton, not "not found".
     if (data === null) setLoading(true);
     else setRefreshing(true);
+    // A retry or a dependency change starts clean; only this request may publish an error.
+    setErrorState(null);
 
     loaderRef.current(controller.signal)
       .then((result) => {
         if (!active) return;
         setData(result);
         setLoadedDeps(requestDeps);
-        setError(null);
+        setErrorState(null);
       })
       .catch((cause: unknown) => {
         if (!active) return;
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
-        setError(cause instanceof Error ? cause : new Error(String(cause)));
+        setErrorState({
+          error: cause instanceof Error ? cause : new Error(String(cause)),
+          deps: requestDeps,
+        });
       })
       .finally(() => {
         if (!active) return;

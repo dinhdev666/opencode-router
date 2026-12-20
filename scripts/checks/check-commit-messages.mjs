@@ -13,6 +13,11 @@
  *   node scripts/checks/check-commit-messages.mjs --self-test
  *   node scripts/checks/check-commit-messages.mjs --self-test-invert <case name>   # must fail
  *
+ * `PR_TITLE` (when no positional title is given) and `PR_BODY` come from the environment;
+ * CI passes both from the pull request event. A breaking PR title (`feat!: …`) requires a
+ * `BREAKING CHANGE:` footer in the PR body, because the squash merge writes title + body
+ * to `main` verbatim and the push-to-main run lints that commit with its real body.
+ *
  * Defaults: `origin/main..HEAD` for the range, no PR-title check. A checkout without an
  * `origin/main` ref prints an explicit SKIP and exits 0 when no range was supplied;
  * an explicitly supplied range that cannot be read or is empty always fails.
@@ -255,8 +260,10 @@ export function argumentProblem({ base, head, single } = {}) {
 
 /**
  * @param {string} subject
- * @param {string} [body] Commit body; `undefined` when the caller only has a title
- *   (the PR title has no body of its own), in which case the footer cannot be checked.
+ * @param {string} [body] Commit body, or the PR body when validating a PR title. A
+ *   missing body (`undefined`) is treated as empty: a breaking `!` subject without a
+ *   `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer is rejected rather than waved through,
+ *   because the squash-merge commit on `main` is linted with its real (possibly empty) body.
  * @param {{ allowToolingPrefixes?: boolean }} [options] `allowToolingPrefixes` is for
  *   commit records only. Tooling (`git revert`, `fixup!`/`squash!`/`amend!` chains,
  *   GitHub's "Initial commit") authors those subjects, but a PR title is user-authored
@@ -289,8 +296,8 @@ export function validateSubject(subject, body, options = {}) {
     problems.push('description should start with a lowercase letter');
   }
   if (text.endsWith('.')) problems.push('description should not end with a period');
-  if (breaking === '!' && body !== undefined && !BREAKING_CHANGE_FOOTER.test(body)) {
-    problems.push('breaking change "!" requires a "BREAKING CHANGE:" footer in the commit body');
+  if (breaking === '!' && !BREAKING_CHANGE_FOOTER.test(body ?? '')) {
+    problems.push('breaking change "!" requires a "BREAKING CHANGE:" footer in the commit/PR body');
   }
   return problems;
 }
@@ -302,10 +309,10 @@ export function validateSubject(subject, body, options = {}) {
 
 /**
  * Lints a range or a single commit.
- * @param {{ base?: string, head?: string, single?: string, prTitle?: string }} options
+ * @param {{ base?: string, head?: string, single?: string, prTitle?: string, prBody?: string }} options
  * @returns {LintResult}
  */
-export function lint({ base, head, single, prTitle } = {}) {
+export function lint({ base, head, single, prTitle, prBody } = {}) {
   const title = (prTitle ?? '').trim();
   const singleSha = single?.trim() ?? '';
   const range = singleSha ? singleSha : commitRange(base, head);
@@ -343,9 +350,10 @@ export function lint({ base, head, single, prTitle } = {}) {
     if (problems.length > 0) failures.push({ label: commit.sha.slice(0, 8), subject: commit.subject, problems });
   }
   if (title.length > 0) {
-    // A PR title has no body of its own (the squash body is written at merge time),
-    // so only the subject rules apply here.
-    const problems = validateSubject(title);
+    // The PR body is what the squash merge writes below the title. A breaking title needs
+    // the footer there too, otherwise the required PR check would pass and the push-to-main
+    // lint of the resulting squash commit would fail after merge.
+    const problems = validateSubject(title, prBody ?? '');
     if (problems.length > 0) failures.push({ label: 'PR title', subject: title, problems });
   }
   return { failures, linted: commits.length, lintedTitle: title.length > 0 };
@@ -360,6 +368,7 @@ export function lint({ base, head, single, prTitle } = {}) {
  *   base?: string,
  *   head?: string,
  *   title?: string,
+ *   body?: string,
  *   expectFailure: boolean,
  *   expect?: string,
  * }} SelfTestCase
@@ -429,6 +438,17 @@ export function createSelfTestCases(repo) {
     { name: 'uppercase description', base: repo.root, head: repo.good, title: 'feat: Add sparkle', expectFailure: true, expect: 'lowercase' },
     // T2: the tooling ignore-list must never cover a PR title (the squash-merge subject).
     { name: 'PR title with a tooling prefix', base: repo.root, head: repo.good, title: 'fixup! not conventional at all', expectFailure: true, expect: 'PR title' },
+    // B-28: a breaking PR title must carry the footer in the PR body; the squash commit on
+    // main is linted with that body, so the PR check and the post-merge check must agree.
+    { name: 'breaking PR title without footer', base: repo.root, head: repo.good, title: 'feat!: drop legacy surface', expectFailure: true, expect: 'BREAKING CHANGE' },
+    {
+      name: 'breaking PR title with footer',
+      base: repo.root,
+      head: repo.good,
+      title: 'feat!: drop legacy surface',
+      body: 'BREAKING CHANGE: the legacy surface is gone',
+      expectFailure: false,
+    },
   ];
 }
 
@@ -450,6 +470,8 @@ export const COMMIT_SELF_TEST_CASE_NAMES = [
   'bad PR title',
   'uppercase description',
   'PR title with a tooling prefix',
+  'breaking PR title without footer',
+  'breaking PR title with footer',
 ];
 
 /**
@@ -458,7 +480,7 @@ export const COMMIT_SELF_TEST_CASE_NAMES = [
  * it, so deleting a case *and* its name used to leave the self-test passing vacuously.
  * @type {number}
  */
-export const MIN_COMMIT_SELF_TEST_CASES = 11;
+export const MIN_COMMIT_SELF_TEST_CASES = 13;
 
 /**
  * B1: why a case list is unable to fail the linter (empty, too small, missing names).
@@ -496,7 +518,13 @@ export function runSelfTestCase(testCase, invert = false) {
   /** @type {string} */
   let problems = '';
   try {
-    const result = lint({ base: testCase.base, head: testCase.head, single: testCase.sha, prTitle: testCase.title });
+    const result = lint({
+      base: testCase.base,
+      head: testCase.head,
+      single: testCase.sha,
+      prTitle: testCase.title,
+      prBody: testCase.body,
+    });
     failed = result.failures.length > 0;
     problems = result.failures.map((failure) => `${failure.label}: ${failure.problems.join('; ')}`).join('\n');
     detail = failed
@@ -614,6 +642,9 @@ function main(argv) {
 
   const [baseArg, headArg, titleArg] = positional;
   const prTitle = (titleArg ?? process.env.PR_TITLE ?? '').trim();
+  // Kept raw: the footer is matched line-by-line, and trimming the body could hide a
+  // trailing newline that separates it from the subject in the squash commit.
+  const prBody = process.env.PR_BODY ?? '';
   const singleSha = single.length > 0 ? single : undefined;
 
   const problem = argumentProblem({ base: baseArg, head: headArg, single: singleSha });
@@ -634,7 +665,7 @@ function main(argv) {
   const range = singleSha ?? commitRange(baseArg, headArg);
 
   try {
-    const { failures, linted, lintedTitle } = lint({ base: baseArg, head: headArg, single, prTitle });
+    const { failures, linted, lintedTitle } = lint({ base: baseArg, head: headArg, single, prTitle, prBody });
     if (failures.length === 0) {
       if (linted === 0 && !lintedTitle) {
         console.log(`No commits found in range "${range}"; nothing to validate.`);

@@ -6,19 +6,24 @@ import { chmodSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
-import { setDashboardPassword, verifyDashboardPassword } from '../core/seed.js';
+import { setDashboardPassword, verifyDashboardPasswordAsync } from '../core/seed.js';
 import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from '../db/repos.js';
 import { randomHex } from '../util/crypto.js';
 import {
-  ADMIN_CREDENTIAL_BODY_LIMIT,
+  ADMIN_ROUTE_LIMITS,
   ADMIN_VERSION,
   HttpError,
+  MAX_IGNORED_SETTING_KEYS,
+  MAX_IGNORED_SETTING_KEY_CHARS,
+  MAX_SETTINGS_PATCH_KEYS,
   asString,
   assertPasswordLength,
   audit,
+  csvEscape,
   fail,
   jsonBody,
   queryInt,
+  queryTimestamp,
   sanitizeSettings,
   settingTimestamp,
   validateSetting,
@@ -31,6 +36,41 @@ import {
 
 function settingsView(ctx: AppContext): { settings: Record<string, string | boolean>; passwordSet: boolean } {
   return sanitizeSettings(ctx.repo.allSettings());
+}
+
+const AUDIT_FILTER_FIELDS = ['action', 'actor', 'since', 'until', 'limit', 'offset', 'format'] as const;
+const MAX_AUDIT_FILTER_CHARS = 200;
+
+function auditFilter(request: { query: unknown }): {
+  action: string | null;
+  actor: string | null;
+  since: number | null;
+  until: number | null;
+  limit: number;
+  offset: number;
+} {
+  const raw = (request.query ?? {}) as Record<string, unknown>;
+  for (const field of AUDIT_FILTER_FIELDS) {
+    if (Array.isArray(raw[field])) {
+      fail(400, 'invalid_request', `Query parameter "${field}" must be given at most once`);
+    }
+  }
+  const action = asString(raw.action);
+  const actor = asString(raw.actor);
+  if (action !== null && action.length > MAX_AUDIT_FILTER_CHARS) {
+    fail(400, 'invalid_request', `action must be at most ${MAX_AUDIT_FILTER_CHARS} characters`);
+  }
+  if (actor !== null && actor.length > MAX_AUDIT_FILTER_CHARS) {
+    fail(400, 'invalid_request', `actor must be at most ${MAX_AUDIT_FILTER_CHARS} characters`);
+  }
+  return {
+    action,
+    actor,
+    since: queryTimestamp(raw.since, 'since'),
+    until: queryTimestamp(raw.until, 'until'),
+    limit: raw.limit === undefined ? 100 : queryInt(raw.limit, 'limit', 1, 500),
+    offset: raw.offset === undefined ? 0 : queryInt(raw.offset, 'offset', 0, 1_000_000),
+  };
 }
 
 export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext): void {
@@ -74,15 +114,37 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     };
   });
 
-  scope.patch('/settings', async (request) => {
+  scope.patch('/settings', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
     const changed: string[] = [];
     const ignored: string[] = [];
     const updates: Array<[string, string]> = [];
-    for (const [key, value] of Object.entries(body)) {
+    const entries = Object.entries(body);
+    if (entries.length > MAX_SETTINGS_PATCH_KEYS) {
+      fail(
+        413,
+        'payload_too_large',
+        `Settings patch may contain at most ${MAX_SETTINGS_PATCH_KEYS} keys`,
+      );
+    }
+    let ignoredChars = 0;
+    for (const [key, value] of entries) {
       const validated = validateSetting(key, value);
-      if (validated === null) ignored.push(key);
-      else {
+      if (validated === null) {
+        // B-17/I-04: never echo an unbounded unknown-key list.
+        if (
+          ignored.length >= MAX_IGNORED_SETTING_KEYS ||
+          ignoredChars + key.length > MAX_IGNORED_SETTING_KEY_CHARS
+        ) {
+          fail(
+            413,
+            'payload_too_large',
+            `Unknown settings are limited to ${MAX_IGNORED_SETTING_KEYS} keys and ${MAX_IGNORED_SETTING_KEY_CHARS} characters`,
+          );
+        }
+        ignored.push(key);
+        ignoredChars += key.length;
+      } else {
         changed.push(key);
         updates.push([key, validated]);
       }
@@ -96,7 +158,7 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     return { ...settingsView(ctx), changed, ignored };
   });
 
-  scope.post('/settings/password', { bodyLimit: ADMIN_CREDENTIAL_BODY_LIMIT }, async (request, reply) => {
+  scope.post('/settings/password', ADMIN_ROUTE_LIMITS.credentials, async (request, reply) => {
     const body = jsonBody(request);
     const currentPassword = asString(body.currentPassword);
     const newPassword = asString(body.newPassword);
@@ -110,7 +172,7 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     // (same credential, same per-session window); failures are audited.
     const sessionId = request.adminSession?.id ?? null;
     assertPasswordAttemptAllowed(ctx, sessionId, 'settings.password', request, reply);
-    if (!verifyDashboardPassword(ctx, currentPassword)) {
+    if (!(await verifyDashboardPasswordAsync(ctx, currentPassword))) {
       recordTransferFailure(sessionId, Date.now());
       audit(ctx, 'settings.password.denied', null, 'invalid current password', request);
       throw new HttpError(400, 'invalid_password', 'Current password is incorrect');
@@ -125,7 +187,7 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     return { ok: true, revoked };
   });
 
-  scope.delete('/settings/sessions', async (request) => {
+  scope.delete('/settings/sessions', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const currentId = request.adminSession?.id ?? null;
     const revoked = ctx.repo.deleteOtherSessions(currentId);
     audit(ctx, 'settings.sessions.revoke', null, `revoked=${revoked}`, request);
@@ -134,7 +196,7 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
 
   // Per-session revoke (FEAT-03). Deleting your own session would log you out
   // mid-action, so that case is a 400 and the UI asks for confirmation instead.
-  scope.delete('/settings/sessions/:id', async (request) => {
+  scope.delete('/settings/sessions/:id', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { id: string }).id;
     const currentId = request.adminSession?.id ?? null;
     if (id === currentId) {
@@ -148,7 +210,7 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     return { ok: true, revoked: 1 };
   });
 
-  scope.post('/settings/rotate-secret', async (request, reply) => {
+  scope.post('/settings/rotate-secret', ADMIN_ROUTE_LIMITS.mutation, async (request, reply) => {
     // An env-provided ROUTER_SECRET always wins over <dataDir>/.secret at boot
     // (see openDatabase), so rotating here would be silently reverted on restart:
     // refuse instead of deleting every session for nothing. Detected in admin code
@@ -185,10 +247,49 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
   });
 
   scope.get('/audit', async (request) => {
-    // AD-22: `limit=abc`/`limit=-5` used to fall back silently; `/logs` rejects them,
-    // so both routes now share the documented 1..500 range.
-    const query = request.query as Record<string, unknown>;
-    const limit = query.limit === undefined ? 100 : queryInt(query.limit, 'limit', 1, 500);
-    return { items: ctx.repo.listAudit(limit) };
+    // F-03: filtered/paginated reads keep the legacy `items` key and add paging metadata.
+    const query = auditFilter(request);
+    const page = ctx.repo.listAuditPage(query);
+    return { items: page.rows, total: page.total, limit: query.limit, offset: query.offset };
+  });
+
+  scope.get('/audit/export', async (request, reply) => {
+    const rawFormat = asString((request.query as Record<string, unknown>).format) ?? 'json';
+    const format = rawFormat.toLowerCase();
+    if (format !== 'json' && format !== 'csv') {
+      fail(400, 'invalid_request', 'format must be json or csv');
+    }
+    const query = auditFilter(request);
+    const page = ctx.repo.listAuditPage({ ...query, limit: 5_000, offset: 0 }, 5_000);
+    const truncated = page.total > page.rows.length;
+    audit(ctx, 'audit.export', null, `format=${format} rows=${page.rows.length} total=${page.total}`, request);
+    if (truncated) reply.header('x-export-truncated', 'true');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    if (format === 'csv') {
+      const header = ['id', 'ts', 'iso', 'actor', 'action', 'target', 'detail'].join(',');
+      const lines = page.rows.map((row) =>
+        [
+          row.id,
+          row.ts,
+          new Date(row.ts).toISOString(),
+          row.actor,
+          row.action,
+          row.target,
+          row.detail,
+        ]
+          .map(csvEscape)
+          .join(','),
+      );
+      reply
+        .header('content-type', 'text/csv; charset=utf-8')
+        .header('content-disposition', `attachment; filename="opencode-router-audit-${stamp}.csv"`);
+      return reply.send([header, ...lines].join('\r\n') + '\r\n');
+    }
+    reply
+      .header('content-type', 'application/json; charset=utf-8')
+      .header('content-disposition', `attachment; filename="opencode-router-audit-${stamp}.json"`);
+    return reply.send(
+      JSON.stringify({ exportedAt: Date.now(), total: page.total, count: page.rows.length, truncated, items: page.rows }, null, 2),
+    );
   });
 }

@@ -27,10 +27,12 @@ COPY patches ./patches
 # `--frozen-lockfile` fails the build when the lockfile and package.json disagree.
 RUN pnpm install --frozen-lockfile
 
-COPY tsconfig.json ./
+# I-05: the build uses the same server-only project as local `pnpm build` (only `src/**`
+# is emitted, never tests or harness scripts), so local/CI and image artifacts match.
+COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 COPY web ./web
-# `pnpm build` is `tsc -p tsconfig.json && vite build --config web/vite.config.ts`.
+# `pnpm build` cleans dist, runs `tsc -p tsconfig.build.json`, then the Vite dashboard build.
 RUN pnpm build
 
 # ------------------------------------------------------------------------- prod deps

@@ -428,8 +428,11 @@ describe('W16 settings backup & restore', () => {
     expect(settingsSource).toContain('htmlFor="transfer-password"');
     expect(settingsSource).toContain('autoComplete="current-password"');
     expect(settingsSource).toContain('invalid={Boolean(transferError)}');
-    // The API message is what the operator sees for a wrong password.
-    expect(settingsSource).toContain('setTransferError(extractErrorMessage(cause))');
+    // The API message is what the operator sees for a wrong password; B-22 maps it to the
+    // password field, while other failures (network, rate limit) use a form-level alert.
+    expect(settingsSource).toContain('const message = extractErrorMessage(cause);');
+    expect(settingsSource).toContain("if (transferErrorField(cause) === 'password') setTransferError(message);");
+    expect(settingsSource).toContain('setTransferFormError(message);');
     expect(exportBlock).toContain('loading={transferBusy}');
   });
 
@@ -614,7 +617,8 @@ describe('WEB-20 live-tail indication', () => {
     expect(logsSource).toContain('`(${pendingNew} new) Logs · OpenCode Router`');
     expect(logsSource).toContain('if (liveTail && page === 1) refreshList();');
     // A hidden tab keeps counting (title indicator) instead of flushing in place.
-    expect(logsSource).toContain('if (page === 1 && !document.hidden) {');
+    // B-23: the coalesced SSE timer reads the current page from a ref, not its old closure.
+    expect(logsSource).toContain('if (pageRef.current === 1 && !document.hidden) {');
     expect(logsSource).toContain('if (page === 1) flushNewRows();');
   });
 });
@@ -735,13 +739,13 @@ describe('A19 small hardening batch', () => {
     expect(themeSource).toContain("detachSystemTheme?.();\n  detachSystemTheme = null;");
   });
 
-  it('A19: toast timers are cleared on eviction and auto-dismiss pauses on interaction', () => {
+  it('A19/I-06: toast timers are cleared on eviction and hover/focus pause independently', () => {
     expect(toastSource).toContain('nextToasts(current, { id, tone, title, message }).visible');
     expect(toastSource).toContain('for (const id of [...timers.current.keys()])');
     expect(toastSource).toContain('timers.current.delete(id);');
-    expect(toastSource).toContain('onMouseEnter={() => pause(toast.id)}');
-    expect(toastSource).toContain('onMouseLeave={() => resume(toast.id)}');
-    expect(toastSource).toContain('onFocus={() => pause(toast.id)}');
+    expect(toastSource).toContain("onMouseEnter={() => hold(toast.id, 'hover', true)}");
+    expect(toastSource).toContain("onMouseLeave={() => hold(toast.id, 'hover', false)}");
+    expect(toastSource).toContain("onFocus={() => hold(toast.id, 'focus', true)}");
     expect(toastSource).toContain('entry.remainingMs = Math.max(0, entry.expiresAt - Date.now());');
   });
 

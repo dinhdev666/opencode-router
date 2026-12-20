@@ -366,13 +366,14 @@ describe('Publish workflow', () => {
 
   it('keeps latest for the highest stable release merged into main only', () => {
     const resolve = jobBlock('version');
-    // Version sort, not lexicographic: v1.10.0 must outrank v1.9.0.
-    expect(resolve).toContain('sort -V');
+    // B-27: the selection lives in one tested script shared by the `version` decision and
+    // the `latest` job's final re-check. It compares numeric semver (v1.10.0 > v1.9.0),
+    // considers only tags merged into origin/main, and ignores pre-releases/malformed tags.
+    expect(resolve).toContain('NEWEST="$(node scripts/checks/highest-stable-tag.mjs)"');
     expect(resolve).toContain('NEWEST');
-    // Only tags merged into main count, so an unmerged tag cannot freeze latest...
-    expect(resolve).toContain("git tag --list --merged origin/main 'v*'");
-    // ...and an empty match must not abort the run through `set -o pipefail`.
-    expect(resolve).toContain('|| true; } | sort -V');
+    const selector = readRepoFile('scripts/checks/highest-stable-tag.mjs');
+    expect(selector).toContain("'tag', '--list', '--merged', 'origin/main', 'v*'");
+    expect(selector).toMatch(/\^v\(0\|\[1-9\]\[0-9\]\*\)\\\./);
     // A pre-release never becomes latest.
     expect(resolve).toMatch(/case "\$VERSION" in\n\s+\*-\*\)/);
     // The version tag is the only tag pushed by the build job; latest is moved later.
@@ -390,6 +391,29 @@ describe('Publish workflow', () => {
     expect(resolve).toContain('TARGET_PLATFORMS="${PLATFORMS:-linux/amd64,linux/arm64}"');
     expect(resolve).toContain('case ",${TARGET_PLATFORMS}," in');
     expect(resolve).toContain('*,linux/amd64,*)');
+  });
+
+  it('B-26: verifies the tagged commit with the full gate before publish depends on it', () => {
+    const verify = jobBlock('verify');
+    const publish = jobBlock('publish');
+    expect(verify).toContain('name: Verify tagged commit');
+    expect(verify).toContain('needs: version');
+    // Runs on the resolved tag's commit, exactly like the build job, and asserts it.
+    expect(verify).toContain('ref: refs/tags/${{ needs.version.outputs.tag }}');
+    expect(verify).toContain('EXPECTED_SHA: ${{ needs.version.outputs.sha }}');
+    expect(verify).toContain('run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"');
+    // Same pinned toolchain as the required CI jobs.
+    expect(verify).toContain('uses: pnpm/action-setup@v4');
+    expect(verify).toContain('uses: actions/setup-node@v5');
+    expect(verify).toContain("node-version: '22.13'");
+    expect(verify).toContain('pnpm install --frozen-lockfile');
+    // The full gate (not `--fast`): typecheck, tests, docs, self-tests, build, smoke, e2e.
+    expect(verify).toMatch(/^\s+run: pnpm verify$/m);
+    expect(verify).not.toContain('pnpm verify --fast');
+    // Publishing now waits for the verification job as well as the resolver.
+    expect(publish).toContain('needs: [version, verify]');
+    expect(publishWorkflow.indexOf('\n  verify:\n')).toBeLessThan(publishWorkflow.indexOf('\n  publish:\n'));
+    expect(publishWorkflow.indexOf('\n  verify:\n')).toBeGreaterThan(publishWorkflow.indexOf('\n  version:\n'));
   });
 
   it('builds and pushes a multi-arch image through buildx', () => {
@@ -445,6 +469,35 @@ describe('Publish workflow', () => {
     expect(latest).toContain('docker/login-action@v4');
     expect(latest).toContain('docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}:${VERSION}"');
     expect(publishWorkflow.indexOf('\n  smoke:\n')).toBeLessThan(publishWorkflow.indexOf('\n  latest:\n'));
+  });
+
+  it('B-27: re-checks the highest stable tag under a shared latest concurrency group before retagging', () => {
+    const latest = jobBlock('latest');
+    // Serializes every latest update across runs while keeping per-tag runs independent.
+    expect(latest).toMatch(
+      /^    concurrency:\n      group: publish-latest-\$\{\{ github\.repository \}\}\n      cancel-in-progress: false$/m,
+    );
+    // Fetches fresh tags/main right before deciding, instead of trusting the start-of-run answer.
+    expect(latest).toContain("'+refs/tags/*:refs/tags/*'");
+    expect(latest).toContain("'+refs/heads/main:refs/remotes/origin/main'");
+    expect(latest).toContain('git fetch --quiet --prune origin');
+    // Recomputes with the same tested selector the resolver used.
+    expect(latest).toContain('NEWEST="$(node scripts/checks/highest-stable-tag.mjs)"');
+    expect(latest).toContain('if [ "${NEWEST#v}" = "$VERSION" ]; then');
+    expect(latest).toContain('echo "should_move=true" >> "$GITHUB_OUTPUT"');
+    expect(latest).toContain('echo "should_move=false" >> "$GITHUB_OUTPUT"');
+    expect(latest).toContain('is no longer the highest stable tag on main');
+    // The retag (and its login/setup) only runs when the re-check still says so, and the
+    // re-check/fetch steps come before the retag.
+    expect(latest).toContain("if: steps.guard.outputs.should_move == 'true'");
+    expect(latest.indexOf('Recompute the highest stable tag on main')).toBeLessThan(
+      latest.indexOf('Point latest at the smoked version'),
+    );
+    expect(latest.indexOf('Re-fetch the refs the latest guard reads')).toBeLessThan(
+      latest.indexOf('Recompute the highest stable tag on main'),
+    );
+    // A stale run skips successfully instead of failing the release.
+    expect(latest).not.toContain('exit 1');
   });
 
   it('never interpolates dispatch input straight into a run script', () => {

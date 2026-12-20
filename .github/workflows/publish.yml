@@ -2,11 +2,13 @@
 #
 #   git tag v1.0.0 && git push origin v1.0.0
 #
-# → <namespace>/opencode-router:1.0.0 is pushed, and only after that exact image has passed
-#   a boot smoke test is <namespace>/opencode-router:latest moved onto it. `latest` therefore
-#   never points at an untested build, and only at a stable release that is also the highest
-#   stable tag on `main` (a pre-release, an unmerged tag or a re-run of an older release
-#   leaves it where it is).
+# → the `verify` job first runs the full `pnpm verify` gate on the tagged commit itself
+#   (B-26), then <namespace>/opencode-router:1.0.0 is pushed, and only after that exact
+#   image has passed a boot smoke test is <namespace>/opencode-router:latest moved onto it.
+#   `latest` updates are serialized in one shared concurrency group and re-check the highest
+#   stable tag merged into `origin/main` immediately before retagging (B-27), so `latest`
+#   never points at an untested or older build (a pre-release, an unmerged tag, a re-run of
+#   an older release or a slow run overtaken by a newer stable tag leaves it where it is).
 #
 # Required repository secrets (Settings → Secrets and variables → Actions):
 #   DOCKERHUB_USERNAME   Docker Hub account that owns the namespace
@@ -125,9 +127,19 @@ jobs:
             exit 1
           fi
 
+          # B-29: the app reads its runtime version from package.json; a tag whose
+          # version disagrees with that manifest would ship mismatched metadata.
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$PACKAGE_VERSION" != "$VERSION" ]; then
+            echo "::error::tag version '${VERSION}' does not match package.json version '${PACKAGE_VERSION}'"
+            exit 1
+          fi
+
           # A tag on an unmerged branch has never passed the required `Lint & test` /
           # `Build & e2e` gate that runs on main, so it is not publishable by default — and
-          # even when it is forced through it may never become the `latest` tag.
+          # even when it is forced through it may never become the `latest` tag. The
+          # `verify` job below proves the tagged commit itself passes the full gate before
+          # anything is published (B-26).
           MERGED=false
           if git merge-base --is-ancestor "${TAG}^{commit}" origin/main; then
             MERGED=true
@@ -167,11 +179,13 @@ jobs:
               if [ "$MERGED" != 'true' ]; then
                 echo "::warning::${TAG} is not on main: the latest tag is left untouched"
               else
-                # `latest` follows the highest stable tag (version sort, not lexicographic:
-                # v1.10.0 > v1.9.0), so re-publishing an older release is a no-op for it.
-                # Only tags merged into main count: a tag kept on an unmerged branch must
-                # not be able to freeze `latest` on an older release forever.
-                NEWEST="$( { git tag --list --merged origin/main 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true; } | sort -V | tail -n 1)"
+                # `latest` follows the highest stable tag (numeric semver comparison, not
+                # lexicographic order: v1.10.0 > v1.9.0), so re-publishing an older release
+                # is a no-op for it. Only tags merged into main count: a tag kept on an
+                # unmerged branch must not freeze `latest` on an older release forever.
+                # B-27: the selection lives in a tested script shared with the `latest`
+                # job's re-check, so both jobs apply exactly the same rule.
+                NEWEST="$(node scripts/checks/highest-stable-tag.mjs)"
                 if [ "${NEWEST#v}" = "$VERSION" ]; then
                   UPDATE_LATEST=true
                 else
@@ -219,9 +233,49 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+  verify:
+    # B-26: publishing used to check only that the tag was an ancestor of origin/main, so
+    # a tag on a commit whose required CI was pending or failed still pushed an image.
+    # This job runs the full local gate (the same stages as `Build & e2e`) on the tagged
+    # checkout itself, with the same pinned Node/pnpm as CI, and `publish` depends on it.
+    name: Verify tagged commit
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout the tagged commit
+        uses: actions/checkout@v7
+        with:
+          # The gate must run on the exact commit the resolver will publish, never on the
+          # dispatch branch head.
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+
+      - name: Assert the checkout is the tagged commit
+        env:
+          EXPECTED_SHA: ${{ needs.version.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Set up pnpm
+        # Version comes from package.json `packageManager` (single source of truth).
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          # The documented `engines.node` floor, same as the required `Lint & test` job.
+          node-version: '22.13'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Full verification gate on the tagged commit
+        run: pnpm verify
+
   publish:
     name: Build & push
-    needs: version
+    # B-26: the full gate on the tagged commit must pass before an image is pushed.
+    needs: [version, verify]
     runs-on: ubuntu-latest
     # The arm64 leg is emulated through QEMU (a full pnpm + Vite build under emulation),
     # so this job is far slower than the amd64-only CI `Docker image` job.
@@ -387,25 +441,74 @@ jobs:
     if: needs.version.outputs.update_latest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # B-27: `UPDATE_LATEST` is computed when a run starts, but the workflow-level
+    # concurrency is per tag, so an older release could finish after a newer one moved
+    # `latest` and then move it backwards. Every `latest` update shares this dedicated
+    # group (serialized, never cancelled); the version tags themselves stay independent.
+    concurrency:
+      group: publish-latest-${{ github.repository }}
+      cancel-in-progress: false
     env:
       # Same local rebuild of the namespace (see the smoke job): the manifest list is retagged
       # through `docker buildx imagetools`, so no local pull is needed.
       IMAGE: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}/${{ needs.version.outputs.image_repo }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - name: Checkout the tagged commit
+        # Needed for the shared tag-selection script and a full-history git fetch; the
+        # retag itself only talks to the registry through buildx.
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Re-fetch the refs the latest guard reads
+        # Immediately before retagging, so a stable tag pushed while this run was queued
+        # behind the shared `publish-latest` concurrency group is taken into account.
+        run: git fetch --quiet --prune origin '+refs/tags/*:refs/tags/*' '+refs/heads/main:refs/remotes/origin/main'
+
+      - name: Recompute the highest stable tag on main
+        id: guard
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # B-27: `UPDATE_LATEST` from the `version` job is only an eligibility hint. The
+          # decision to retag is made here, under the shared concurrency group, from the
+          # tags that exist right now. A slow older release that is no longer the highest
+          # stable tag on main skips the retag instead of moving `latest` backwards.
+          NEWEST="$(node scripts/checks/highest-stable-tag.mjs)"
+          if [ "${NEWEST#v}" = "$VERSION" ]; then
+            echo "should_move=true" >> "$GITHUB_OUTPUT"
+            echo "highest stable tag on main is still ${NEWEST}"
+          else
+            echo "::warning::${VERSION} is no longer the highest stable tag on main (${NEWEST:-none}); latest stays where it is"
+            echo "should_move=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Buildx
+        if: steps.guard.outputs.should_move == 'true'
         # `docker buildx imagetools` retags the already-pushed multi-arch manifest list, so
         # both tags resolve to the exact same digest without a second build or a local pull.
         uses: docker/setup-buildx-action@v4
 
       - name: Log in to Docker Hub
+        if: steps.guard.outputs.should_move == 'true'
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Point latest at the smoked version
+        if: steps.guard.outputs.should_move == 'true'
         run: docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}:${VERSION}"
 
       - name: Job summary
-        run: echo "Moved \`${IMAGE}:latest\` onto \`${VERSION}\`." >> "$GITHUB_STEP_SUMMARY"
+        env:
+          SHOULD_MOVE: ${{ steps.guard.outputs.should_move }}
+        run: |
+          if [ "$SHOULD_MOVE" = 'true' ]; then
+            echo "Moved \`${IMAGE}:latest\` onto \`${VERSION}\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Skipped: \`${VERSION}\` is no longer the highest stable tag on main; \`latest\` was left untouched." >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -23,6 +23,8 @@ export interface ProviderEvent {
 }
 
 export class EventBus extends EventEmitter {
+  private listenerErrorHandler: ((error: unknown, event: string) => void) | null = null;
+
   constructor() {
     super();
     // Every dashboard SSE client attaches three listeners; the default cap of 10
@@ -30,14 +32,33 @@ export class EventBus extends EventEmitter {
     this.setMaxListeners(0);
   }
 
+  /** Installed by the server once the Fastify logger exists. */
+  setListenerErrorHandler(handler: ((error: unknown, event: string) => void) | null): void {
+    this.listenerErrorHandler = handler;
+  }
+
+  /**
+   * I-03: callers use these helpers instead of raw `emit()` so one throwing SSE
+   * listener cannot prevent later listeners or fail the gateway/probe path.
+   */
+  private safeEmit(event: string, payload: unknown): void {
+    for (const listener of this.listeners(event)) {
+      try {
+        (listener as (value: unknown) => void)(payload);
+      } catch (error) {
+        this.listenerErrorHandler?.(error, event);
+      }
+    }
+  }
+
   emitRequestStart(event: RequestStartEvent): void {
-    this.emit('request:start', event);
+    this.safeEmit('request:start', event);
   }
   emitRequestEnd(event: RequestEndEvent): void {
-    this.emit('request:end', event);
+    this.safeEmit('request:end', event);
   }
   emitProvider(event: ProviderEvent): void {
-    this.emit('provider:update', event);
+    this.safeEmit('provider:update', event);
   }
   onRequestStart(listener: (event: RequestStartEvent) => void): () => void {
     this.on('request:start', listener);

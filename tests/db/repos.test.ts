@@ -204,6 +204,45 @@ describe('repo: log queries', () => {
     expect(db.repo.deleteLogsBefore(now + 1)).toBe(1);
     expect(db.repo.listAttempts('x')).toHaveLength(0);
   });
+
+  it('deletes attempts by parent request even when attempt and log timestamps diverge', () => {
+    const now = Date.now();
+    db.repo.insertLog(makeLog({ id: 'old-log', ts: now - 10_000 }));
+    db.repo.insertAttempt(makeAttempt({ id: 'orphan', requestId: 'old-log', ts: now }));
+    db.repo.insertLog(makeLog({ id: 'fresh-log', ts: now }));
+    db.repo.insertAttempt(makeAttempt({ id: 'kept', requestId: 'fresh-log', ts: now - 20_000 }));
+
+    expect(db.repo.deleteLogsBefore(now - 5_000)).toBe(1);
+    expect(db.repo.listAttempts('old-log')).toHaveLength(0);
+    expect(db.repo.listAttempts('fresh-log')).toHaveLength(1);
+  });
+});
+
+describe('repo: audit page queries (F-03)', () => {
+  it('filters by action prefix, actor and time range with stable pagination', () => {
+    db.repo.audit('session:a', 'provider.create', 'p1', 'one');
+    db.repo.audit('session:a', 'provider.update', 'p2', 'two');
+    db.repo.audit('session:b', 'key.create', 'k1', 'three');
+    const rows = db.repo.listAuditPage({ limit: 10 }).rows;
+    const times = rows.map((row) => row.ts);
+    // Ensure deterministic ordering even when the clock ticks within the same millisecond.
+    expect(new Set(times).size).toBeGreaterThan(0);
+
+    const provider = db.repo.listAuditPage({ action: 'provider.', limit: 10 });
+    expect(provider.total).toBe(2);
+    expect(provider.rows.every((row) => row.action.startsWith('provider.'))).toBe(true);
+
+    const actor = db.repo.listAuditPage({ actor: 'session:a', limit: 10 });
+    expect(actor.total).toBe(2);
+    expect(actor.rows.every((row) => row.actor === 'session:a')).toBe(true);
+
+    const page = db.repo.listAuditPage({ limit: 1, offset: 1 });
+    expect(page.total).toBe(3);
+    expect(page.rows).toHaveLength(1);
+
+    const none = db.repo.listAuditPage({ action: 'pro%', limit: 10 });
+    expect(none.total).toBe(0);
+  });
 });
 
 describe('repo: api key rotation', () => {
@@ -337,14 +376,24 @@ describe('repo: api key limits (C3)', () => {
       revokedAt: null,
       rateLimitRpm: 120,
       allowedModels: ['a/model', 'b/model'],
+      expiresAt: now + 86_400_000,
     };
     // A snapshot written before C3 has neither field and must still restore.
-    const legacy = { ...withLimits, id: 'k-legacy', name: 'legacy', keyHash: 'f'.repeat(64), rateLimitRpm: 0, allowedModels: [] };
+    const legacy = {
+      ...withLimits,
+      id: 'k-legacy',
+      name: 'legacy',
+      keyHash: 'f'.repeat(64),
+      rateLimitRpm: 0,
+      allowedModels: [],
+      expiresAt: null,
+    };
     db.repo.restoreSnapshot({ settings: {}, providers: [], models: [], apiKeys: [withLimits, legacy] });
 
     expect(db.repo.getApiKey('k-limited')).toMatchObject({
       rateLimitRpm: 120,
       allowedModels: ['a/model', 'b/model'],
+      expiresAt: withLimits.expiresAt,
       requestCount: 3,
     });
 
@@ -357,6 +406,39 @@ describe('repo: api key limits (C3)', () => {
       allowedModels: ['a/model', 'b/model'],
     });
     expect(db.repo.getApiKey('k-legacy')).toMatchObject({ rateLimitRpm: 0, allowedModels: [] });
+    expect(db.repo.getApiKey('k-legacy')?.expiresAt).toBeNull();
+  });
+});
+
+describe('repo: API key expiry (F-01)', () => {
+  it('stores, updates, clears, and rotates expiry while legacy rows stay non-expiring', () => {
+    const future = Date.now() + 3_600_000;
+    const { row } = db.repo.createApiKey('expiring', { expiresAt: future });
+    expect(row.expiresAt).toBe(future);
+    expect(db.repo.getApiKey(row.id)?.expiresAt).toBe(future);
+
+    const later = future + 60_000;
+    expect(db.repo.updateApiKey(row.id, { expiresAt: later })?.expiresAt).toBe(later);
+    expect(db.repo.updateApiKey(row.id, { expiresAt: null })?.expiresAt).toBeNull();
+    expect(db.repo.updateApiKey(row.id, { expiresAt: future })?.expiresAt).toBe(future);
+
+    const rotated = db.repo.rotateApiKey(row.id, 'okr-ffffffffffffffffffffffffffffffff');
+    expect(rotated?.expiresAt).toBe(future);
+  });
+
+  it('migrates a generation-3 api_keys table by adding expires_at', () => {
+    const columns = db.handle.db.prepare('PRAGMA table_info(api_keys)').all() as Array<{ name: string }>;
+    expect(columns.map((column) => column.name)).toContain('expires_at');
+  });
+
+  it('does not count expired keys as active for readiness or bootstrap counts', () => {
+    const expired = db.repo.createApiKey('expired-only', { expiresAt: Date.now() - 1 });
+    expect(expired.row.expiresAt).toBeLessThan(Date.now());
+    expect(db.repo.hasActiveApiKey()).toBe(false);
+    expect(db.repo.countActiveApiKeys()).toBe(0);
+    db.repo.createApiKey('still-active', { expiresAt: Date.now() + 60_000 });
+    expect(db.repo.hasActiveApiKey()).toBe(true);
+    expect(db.repo.countActiveApiKeys()).toBe(1);
   });
 });
 

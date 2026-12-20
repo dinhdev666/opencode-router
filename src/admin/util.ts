@@ -10,9 +10,14 @@ import type { ModelCapabilities, ModelReasoning, ProviderRow, ProviderStatus, Su
 // The model-id cap is shared with the gateway (`src/gateway/proxy.ts` rejects an
 // over-long `model` before any provider attempt) and with the catalog normalizer, so
 // there is exactly one declaration of the number.
-import { EFFORT_LEVELS, MAX_MODEL_ID_CHARS } from '../util/models.js';
+import {
+  MAX_MODEL_ID_CHARS,
+  parseModelCapabilitiesStrict,
+  parseModelReasoningStrict,
+} from '../util/models.js';
+import { APP_VERSION } from '../version.js';
 
-export const ADMIN_VERSION = '1.0.0';
+export const ADMIN_VERSION = APP_VERSION;
 
 /** Error carrying the `{error:{message,code}}` contract used by `/admin/api`. */
 export class HttpError extends Error {
@@ -76,24 +81,27 @@ export function asBool(value: unknown): boolean | null {
   return null;
 }
 
+/**
+ * B-17: kept as the legacy export name, but now strict like every other admin
+ * integer parser — fractional/non-canonical input returns null instead of truncating.
+ */
 export function asInt(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return Math.trunc(parsed);
-  }
-  return null;
+  return asStrictInt(value);
 }
 
 /**
  * AD-12: like `asInt` but refuses to round. Imported snapshot numbers are applied
  * verbatim, so `contextLength: 1.9` must be a `400` instead of silently becoming `1`.
+ * B-14/B-17: only safe integers and canonical decimal strings qualify, so `"1e6"`,
+ * `"12abc"`, `"0x10"` and values outside `Number.MAX_SAFE_INTEGER` are rejected too.
  */
-function asStrictInt(value: unknown): number | null {
-  if (typeof value === 'number') return Number.isInteger(value) ? value : null;
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Number(value);
-    return Number.isInteger(parsed) ? parsed : null;
+export function asStrictInt(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!/^[+-]?\d+$/.test(text)) return null;
+    const parsed = Number(text);
+    return Number.isSafeInteger(parsed) ? parsed : null;
   }
   return null;
 }
@@ -145,6 +153,15 @@ const INT_SETTINGS: Record<string, IntSetting> = {
 const ROTATION_STRATEGIES: ReadonlySet<string> = new Set(['round-robin', 'priority', 'random']);
 
 /**
+ * B-17/I-04: a settings patch is a small map of known keys. Bound the entry count and
+ * the unknown-key echo so a huge object of ignored keys cannot be materialized in the
+ * response (and a single 60 KiB key is never reflected back to the caller).
+ */
+export const MAX_SETTINGS_PATCH_KEYS = 128;
+export const MAX_IGNORED_SETTING_KEYS = 32;
+export const MAX_IGNORED_SETTING_KEY_CHARS = 1024;
+
+/**
  * AD-06: validate every entry *before* anything is written, then apply the whole
  * patch in one transaction. Returns the canonical value to persist, or null when
  * the key is not a known setting (reported back as `ignored`).
@@ -162,7 +179,7 @@ export function validateSetting(key: string, value: unknown): string | null {
   // resolve through the prototype chain and be persisted as settings.
   const range = Object.prototype.hasOwnProperty.call(INT_SETTINGS, key) ? INT_SETTINGS[key] : undefined;
   if (range) {
-    const parsed = asInt(value);
+    const parsed = asStrictInt(value);
     if (parsed === null) fail(400, 'invalid_request', `${key} must be an integer`);
     if (range.zeroOrMin !== undefined && parsed !== 0 && parsed < range.zeroOrMin) {
       fail(
@@ -384,10 +401,67 @@ export function keyAllowedModelsImportFrom(
 }
 
 /**
+ * F-01: optional API-key expiry. `undefined` means the field was omitted, `null`
+ * explicitly clears it, and any other value must be a valid timestamp (epoch ms or ISO
+ * string). Create/PATCH require a future deadline; snapshot import preserves past values.
+ */
+function parseKeyExpiresAt(
+  value: unknown,
+  field: string,
+  options: { allowPast: boolean; allowNull: boolean },
+): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) {
+    if (options.allowNull) return null;
+    fail(400, 'invalid_request', `${field} must be a unix/ISO timestamp`);
+  }
+  const parsed = asTimestamp(value);
+  if (parsed === null) fail(400, 'invalid_request', `${field} must be a unix/ISO timestamp or null`);
+  if (!options.allowPast && parsed <= Date.now()) {
+    fail(400, 'invalid_request', `${field} must be in the future`);
+  }
+  return parsed;
+}
+
+/** `PATCH /keys/:id`: omitted keeps the value; `null` clears it. */
+export function keyExpiresAtFrom(value: unknown, field = 'expiresAt'): number | null | undefined {
+  return parseKeyExpiresAt(value, field, { allowPast: false, allowNull: true });
+}
+
+/** `POST /keys`: omitted or null means the key never expires. */
+export function keyExpiresAtCreateFrom(value: unknown, field = 'expiresAt'): number | null {
+  return parseKeyExpiresAt(value, field, { allowPast: false, allowNull: true }) ?? null;
+}
+
+/** Snapshot import: missing/null becomes never-expiring; past deadlines are preserved. */
+export function keyExpiresAtImportFrom(value: unknown, field = 'expiresAt'): number | null {
+  return parseKeyExpiresAt(value, field, { allowPast: true, allowNull: true }) ?? null;
+}
+
+/**
  * Route-level `bodyLimit` for credential endpoints. The global limit (128 MB by
  * default) exists for media payloads; unauthenticated login must not accept them.
  */
 export const ADMIN_CREDENTIAL_BODY_LIMIT = 4096;
+
+/**
+ * I-04: authenticated admin JSON mutations only carry a few kilobytes. The global
+ * `BODY_LIMIT` is media-friendly (128 MiB by default), so every mutation opts into a
+ * small route limit instead of buffering/parsing an arbitrary body. Credentials keep
+ * their 4 KiB cap, logout is public and only needs a cookie, and the settings snapshot
+ * import is the one documented large payload.
+ */
+export const ADMIN_MUTATION_BODY_LIMIT = 64 * 1024;
+export const ADMIN_LOGOUT_BODY_LIMIT = 1024;
+export const ADMIN_IMPORT_BODY_LIMIT = 16 * 1024 * 1024;
+
+/** Route options shared by the admin mutation handlers (body limit only). */
+export const ADMIN_ROUTE_LIMITS = {
+  mutation: { bodyLimit: ADMIN_MUTATION_BODY_LIMIT },
+  credentials: { bodyLimit: ADMIN_CREDENTIAL_BODY_LIMIT },
+  logout: { bodyLimit: ADMIN_LOGOUT_BODY_LIMIT },
+  import: { bodyLimit: ADMIN_IMPORT_BODY_LIMIT },
+} as const;
 
 /** Passwords are scrypt-hashed; cap the input so a caller cannot burn CPU for free. */
 export function assertPasswordLength(password: string, field: string): void {
@@ -396,7 +470,7 @@ export function assertPasswordLength(password: string, field: string): void {
 
 export function optionalInt(value: unknown, field: string): number | null {
   if (value === null || value === undefined) return null;
-  const parsed = asInt(value);
+  const parsed = asStrictInt(value);
   if (parsed === null || parsed < 0) {
     fail(400, 'invalid_request', `${field} must be a non-negative integer or null`);
   }
@@ -439,13 +513,8 @@ export function queryTimestamp(value: unknown, field: string): number | null {
 
 /** Like `asInt`, but rejects fractional values instead of truncating them. */
 export function queryInt(value: unknown, field: string, min: number, max: number): number {
-  const parsed =
-    typeof value === 'number'
-      ? value
-      : typeof value === 'string' && value.trim().length > 0
-        ? Number(value)
-        : Number.NaN;
-  if (!Number.isInteger(parsed)) fail(400, 'invalid_request', `${field} must be an integer`);
+  const parsed = asStrictInt(value);
+  if (parsed === null) fail(400, 'invalid_request', `${field} must be an integer`);
   if (parsed < min || parsed > max) {
     fail(400, 'invalid_request', `${field} must be between ${min} and ${max}`);
   }
@@ -639,43 +708,17 @@ export function maskApiKey(key: string | null | undefined): string {
 
 export function capabilitiesFrom(value: unknown): ModelCapabilities | undefined {
   if (value === undefined) return undefined;
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    fail(400, 'invalid_request', 'capabilities must be an object');
-  }
-  const raw = value as Record<string, unknown>;
-  const input = stringList(raw.input);
-  const output = stringList(raw.output);
-  return {
-    tools: typeof raw.tools === 'boolean' ? raw.tools : true,
-    temperature: typeof raw.temperature === 'boolean' ? raw.temperature : true,
-    input: input && input.length > 0 ? input : ['text'],
-    output: output && output.length > 0 ? output : ['text'],
-  };
+  // B-14: the manual routes, snapshot import and provider sync share this strict parser.
+  const parsed = parseModelCapabilitiesStrict(value);
+  if (!parsed.ok) fail(400, 'invalid_request', parsed.error);
+  return parsed.value;
 }
 
 export function reasoningFrom(value: unknown): ModelReasoning | undefined {
   if (value === undefined) return undefined;
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    fail(400, 'invalid_request', 'reasoning must be an object');
-  }
-  const raw = value as Record<string, unknown>;
-  const efforts = stringList(raw.efforts) ?? [];
-  const known = new Set<string>(EFFORT_LEVELS);
-  for (const effort of efforts) {
-    if (!known.has(effort)) {
-      fail(400, 'invalid_request', `Unknown reasoning effort "${effort}" (allowed: ${EFFORT_LEVELS.join(', ')})`);
-    }
-  }
-  const defaultEffortRaw = raw.defaultEffort ?? raw.default_effort ?? null;
-  let defaultEffort: string | null = null;
-  if (typeof defaultEffortRaw === 'string' && defaultEffortRaw.trim().length > 0) {
-    defaultEffort = defaultEffortRaw.trim();
-    if (!known.has(defaultEffort)) {
-      fail(400, 'invalid_request', `Unknown default reasoning effort "${defaultEffort}"`);
-    }
-  }
-  const supported = typeof raw.supported === 'boolean' ? raw.supported : efforts.length > 0;
-  return { supported, efforts, defaultEffort };
+  const parsed = parseModelReasoningStrict(value);
+  if (!parsed.ok) fail(400, 'invalid_request', parsed.error);
+  return parsed.value;
 }
 
 /** Settings view with the password hash replaced by a boolean flag. */
@@ -699,6 +742,20 @@ function auditActor(request: FastifyRequest | null | undefined): string {
   return 'dashboard';
 }
 
+/**
+ * B-12: audit rows retain long enough (90 days by default) that unbounded client text
+ * is a cheap log-amplification vector. Every admin audit call passes through one cap;
+ * control characters are folded to spaces so a header value cannot forge log lines.
+ */
+export const MAX_AUDIT_TARGET_CHARS = 200;
+export const MAX_AUDIT_DETAIL_CHARS = 1000;
+
+function boundedAuditText(value: string | null, max: number): string | null {
+  if (value === null) return null;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  return cleaned.length > max ? cleaned.slice(0, max) : cleaned;
+}
+
 export function audit(
   ctx: AppContext,
   action: string,
@@ -709,9 +766,11 @@ export function audit(
   actor?: string,
 ): void {
   const ip = request ? clientIp(request) : null;
-  const withIp = ip ? (detail ? `${detail} ip=${ip}` : `ip=${ip}`) : detail;
+  const safeDetail = boundedAuditText(detail, MAX_AUDIT_DETAIL_CHARS);
+  const withIp = boundedAuditText(ip ? (safeDetail ? `${safeDetail} ip=${ip}` : `ip=${ip}`) : safeDetail, MAX_AUDIT_DETAIL_CHARS);
+  const safeTarget = boundedAuditText(target, MAX_AUDIT_TARGET_CHARS);
   try {
-    ctx.repo.audit(actor ?? auditActor(request), action, target, withIp);
+    ctx.repo.audit(actor ?? auditActor(request), action, safeTarget, withIp);
   } catch (error) {
     ctx.logger?.warn?.({ err: error, action }, 'failed to write audit entry');
   }
@@ -828,6 +887,7 @@ export function parseLogQuery(request: FastifyRequest): LogQuery {
     'search',
     'since',
     'until',
+    'format',
   ]);
   const query = queryOf(request);
   const surfaceRaw = asString(query.surface);
@@ -883,7 +943,21 @@ export function clientIp(request: FastifyRequest): string | null {
   return typeof request.ip === 'string' && request.ip.length > 0 ? request.ip : null;
 }
 
+/**
+ * B-12: the same 120-character budget the gateway stores in `request_logs.user_agent`.
+ * A User-Agent is unbounded client input; failed-login audits and `sessions` rows must
+ * not become a free log-growth sink.
+ */
+export const MAX_ADMIN_USER_AGENT_CHARS = 120;
+
+/** Truncates and control-strips a raw User-Agent header value; empty becomes null. */
+export function boundUserAgent(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  if (cleaned.length === 0) return null;
+  return cleaned.slice(0, MAX_ADMIN_USER_AGENT_CHARS);
+}
+
 export function userAgent(request: FastifyRequest): string | null {
-  const raw = request.headers['user-agent'];
-  return typeof raw === 'string' && raw.length > 0 ? raw : null;
+  return boundUserAgent(request.headers['user-agent']);
 }

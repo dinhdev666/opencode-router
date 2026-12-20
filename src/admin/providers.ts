@@ -6,7 +6,10 @@ import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import { SETTING_MODELS_SYNC_PROVIDER_ID } from '../db/repos.js';
 import type { ProviderRow } from '../types.js';
+import { redactUrl } from '../util/upstream.js';
+import { bumpConfigGeneration } from './config-generation.js';
 import {
+  ADMIN_ROUTE_LIMITS,
   HttpError,
   asBool,
   asString,
@@ -100,7 +103,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     providers: ctx.repo.listProviders().map(providerView),
   }));
 
-  scope.post('/providers', async (request) => {
+  scope.post('/providers', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
     // A9: the same validators the snapshot import runs, so every route-accepted row
     // is guaranteed to re-import (and no import path is more permissive).
@@ -122,11 +125,13 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
       throw new HttpError(409, 'provider_exists', `Provider "${id}" already exists`);
     }
     const provider = ctx.repo.createProvider({ id, name, baseUrl, apiKey, enabled, priority });
-    audit(ctx, 'provider.create', provider.id, `${provider.name} ${provider.baseUrl}`, request);
+    // B-30: the stored baseUrl may carry a query-string token; audits/logs only get the
+    // redacted origin+path form.
+    audit(ctx, 'provider.create', provider.id, `${provider.name} ${redactUrl(provider.baseUrl)}`, request);
     return { provider: providerView(provider) };
   });
 
-  scope.patch('/providers/:id', async (request) => {
+  scope.patch('/providers/:id', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { id: string }).id;
     const current = loadProvider(ctx, id);
     const body = jsonBody(request);
@@ -168,13 +173,24 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     }
     const updated = ctx.repo.updateProvider(id, patch);
     if (!updated) throw new HttpError(404, 'provider_not_found', `Provider "${id}" not found`);
-    audit(ctx, 'provider.update', id, `fields=${changed.join(',')} previous=${current.name}`, request);
+    const baseUrlAudit =
+      changed.includes('baseUrl') && patch.baseUrl !== undefined ? ` baseUrl=${redactUrl(patch.baseUrl)}` : '';
+    audit(
+      ctx,
+      'provider.update',
+      id,
+      `fields=${changed.join(',')} previous=${current.name}${baseUrlAudit}`,
+      request,
+    );
     return { provider: providerView(updated) };
   });
 
-  scope.delete('/providers/:id', async (request) => {
+  scope.delete('/providers/:id', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { id: string }).id;
     const current = loadProvider(ctx, id);
+    // B-13: invalidate any in-flight model sync before the row disappears, so a probe
+    // that resolves later cannot recreate its models or the sync-provider setting.
+    bumpConfigGeneration();
     // AD-02: the provider's synced models go with it (no FK constraints exist).
     // AD-20: `models_sync_provider_id` must not keep pointing at the deleted provider;
     // clearing it happens in the same transaction as the delete.
@@ -193,7 +209,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
 
   // Test before save — no persisted state required. `id` lets the dashboard probe
   // a draft `baseUrl` against the stored key when no `apiKey` was retyped (WEB-12).
-  scope.post('/providers/test', async (request) => {
+  scope.post('/providers/test', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
     const baseUrl = httpBaseUrl(body.baseUrl);
     assertPublicProviderUrl(baseUrl, ctx.config.providerAllowPrivateHosts);
@@ -220,7 +236,12 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     // P06: a draft probe honors `upstream_response_max_bytes` (8 MiB default) like the
     // stored-provider test/sync path, instead of always buffering the full probe default.
     const probe = await probeProvider({ baseUrl, apiKey }, undefined, probeMaxBytes(ctx));
-    if (probe.detail !== null) ctx.logger?.warn?.({ baseUrl, detail: probe.detail }, 'provider draft test failed');
+    if (probe.detail !== null) {
+      ctx.logger?.warn?.(
+        { baseUrl: redactUrl(baseUrl), detail: probe.detail },
+        'provider draft test failed',
+      );
+    }
     return {
       ok: probe.ok,
       status: probe.status,
@@ -230,7 +251,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     };
   });
 
-  scope.post('/providers/:id/test', async (request) => {
+  scope.post('/providers/:id/test', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { id: string }).id;
     const provider = loadProvider(ctx, id);
     // Rows created before the SSRF guard existed are re-checked here.
@@ -258,7 +279,7 @@ export function registerProviderRoutes(scope: FastifyInstance, ctx: AppContext):
     };
   });
 
-  scope.post('/providers/:id/sync-models', async (request) => {
+  scope.post('/providers/:id/sync-models', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { id: string }).id;
     const provider = loadProvider(ctx, id);
     return runProviderSyncRoute(ctx, provider, request, {

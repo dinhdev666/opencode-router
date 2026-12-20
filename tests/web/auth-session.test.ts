@@ -118,7 +118,9 @@ describe('P09 one-time secret export paths', () => {
   it('P09: both download surfaces keep the 401 redirect behind the suspension guard', () => {
     // The signing-secret rotation flow suspends redirects until the operator copied the
     // one-time secret; an export fetch must not sign the dashboard out behind its back.
-    expect(apiSource).toMatch(/if \(response\.status === 401\) redirectUnauthorized\(\);/);
+    // B-19: only a session-expiry 401 may redirect; a wrong transfer password must not.
+    expect(apiSource).toContain('shouldRedirectOnUnauthorized(response.status, payload)');
+    expect(apiSource).toContain('shouldRedirectOnUnauthorized(response.status,');
     // The one-shot suspension state must stay inside the guard: neither export path may
     // call the redirect helper itself.
     expect(apiSource).toContain('function redirectUnauthorized(): void {');

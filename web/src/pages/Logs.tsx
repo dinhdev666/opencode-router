@@ -31,9 +31,13 @@ import { useDebounced, useDocumentTitle, useDocumentVisible, useInterval, useRes
 import { formatDateTime, formatDuration, formatNumber, formatTokens, surfaceLabel } from '../lib/format';
 import { RelativeTime } from '../lib/relative-time.js';
 import { MAX_SAVED_VIEWS, readSavedViews, writeSavedViews, type SavedView } from '../lib/saved-views.js';
+import { matchingSavedView } from '../lib/saved-view-match';
 import {
   DEFAULT_LOG_FILTERS,
   LOG_RANGE_MS,
+  epochMsToLocalInput,
+  localInputToEpochMs,
+  parseEpochMs,
   logFiltersToQuery,
   logsHref,
   maxLogPage,
@@ -41,6 +45,7 @@ import {
   normalizeLogPageSize,
   parseLogFilters,
   serializeLogFilters,
+  validateAbsoluteRange,
   type LogFilters,
   type LogOkFilter,
   type LogRangeFilter,
@@ -66,7 +71,8 @@ const MAX_LOG_SEARCH_LENGTH = 200;
 
 /** Resolves a relative range at request time so "15m" keeps sliding with the clock. */
 function withSince(query: LogQuery, range: LogRangeFilter): LogQuery {
-  if (range === 'any') return query;
+  // F-02: a custom range already carries explicit since/until bounds; leave them intact.
+  if (range === 'any' || range === 'custom') return query;
   return { ...query, since: Date.now() - LOG_RANGE_MS[range] };
 }
 
@@ -94,6 +100,8 @@ export function LogsPage(): ReactNode {
     ok: okFilter,
     stream: streamFilter,
     range,
+    from,
+    to,
     model,
     providerId,
     keyId,
@@ -106,7 +114,6 @@ export function LogsPage(): ReactNode {
   const debouncedSearch = useDebounced(search, 280);
   const [views, setViews] = useState<SavedView[]>(() => readSavedViews());
   const [viewName, setViewName] = useState('');
-  const [selectedView, setSelectedView] = useState('');
   const [detailId, setDetailId] = useState<string | null>(null);
   const [clearOpen, setClearOpen] = useState(false);
   const [pruneDays, setPruneDays] = useState('30');
@@ -116,6 +123,12 @@ export function LogsPage(): ReactNode {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [pendingNew, setPendingNew] = useState(0);
   const [sort, setSort] = useState<LogSort>({ key: 'ts', dir: 'desc' });
+  /** B-23: the coalesced SSE timer reads the live page instead of its old closure. */
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  // B-23: the selected saved view follows the URL, so Back/Forward and drill-down links
+  // can never leave the select advertising a query the page no longer shows.
+  const selectedView = useMemo(() => matchingSavedView(views, filters), [views, filters]);
   const tailTimer = useRef<number | null>(null);
   const lastTailRefresh = useRef(0);
   const seenFeedKey = useRef('');
@@ -134,8 +147,6 @@ export function LogsPage(): ReactNode {
   /** Patches the URL query string; the next render reads the filters back out of it. */
   const updateFilters = useCallback(
     (patch: Partial<LogFilters>, options: { resetPage?: boolean; replace?: boolean } = {}): void => {
-      // A manual edit means the picked saved view no longer describes the query.
-      setSelectedView('');
       setSearchParams(
         (current) => {
           const next: LogFilters = { ...parseLogFilters(current), ...patch };
@@ -156,7 +167,18 @@ export function LogsPage(): ReactNode {
   const setSurface = (value: LogSurfaceFilter): void => updateFilters({ surface: value }, { resetPage: true });
   const setOkFilter = (value: LogOkFilter): void => updateFilters({ ok: value }, { resetPage: true });
   const setStreamFilter = (value: LogStreamFilter): void => updateFilters({ stream: value }, { resetPage: true });
-  const setRange = (value: LogRangeFilter): void => updateFilters({ range: value }, { resetPage: true });
+  // F-02: presets clear stale absolute bounds; picking Custom keeps whatever is typed.
+  const setRange = (value: LogRangeFilter): void =>
+    updateFilters(value === 'custom' ? { range: value } : { range: value, from: '', to: '' }, { resetPage: true });
+  const setFrom = (value: string): void => {
+    const ms = value === '' ? null : localInputToEpochMs(value);
+    updateFilters({ range: 'custom', from: ms === null ? '' : String(ms) }, { resetPage: true });
+  };
+  const setTo = (value: string): void => {
+    const ms = value === '' ? null : localInputToEpochMs(value);
+    updateFilters({ range: 'custom', to: ms === null ? '' : String(ms) }, { resetPage: true });
+  };
+  const clearRange = (): void => updateFilters({ range: 'any', from: '', to: '' }, { resetPage: true });
   const setModel = (value: string): void => updateFilters({ model: value }, { resetPage: true });
   const setProviderId = (value: string): void => updateFilters({ providerId: value }, { resetPage: true });
   const setKeyId = (value: string): void => updateFilters({ keyId: value }, { resetPage: true });
@@ -176,17 +198,37 @@ export function LogsPage(): ReactNode {
     () => ({ ...filters, search: debouncedSearch }),
     [filters, debouncedSearch],
   );
+  // F-02: validate the absolute bounds inline before they can reach the admin API.
+  const absoluteRange = useMemo(() => validateAbsoluteRange(from, to), [from, to]);
+  const customRangeError = range === 'custom' && !absoluteRange.ok ? absoluteRange.error : null;
+  const customRangeInvalid = range === 'custom' && !absoluteRange.ok;
+  const fromLocal = useMemo(() => {
+    const ms = parseEpochMs(from);
+    return ms === null ? '' : epochMsToLocalInput(ms);
+  }, [from]);
+  const toLocal = useMemo(() => {
+    const ms = parseEpochMs(to);
+    return ms === null ? '' : epochMsToLocalInput(ms);
+  }, [to]);
   const baseQuery = useMemo<LogQuery>(() => {
     const query: LogQuery = logFiltersToQuery(debouncedFilters, Date.now());
-    // The relative range is resolved per request below, not when the query is built.
-    delete query.since;
+    // Relative ranges are resolved per request below so they keep sliding with the clock.
+    // A custom range is absolute and must keep the since/until it was mapped to.
+    if (debouncedFilters.range !== 'any' && debouncedFilters.range !== 'custom') delete query.since;
     return query;
   }, [debouncedFilters]);
 
-  const resource = useResource((signal) => api.logs.list(withSince(baseQuery, range), signal), [
-    JSON.stringify(baseQuery),
-    range,
-  ]);
+  const resource = useResource(
+    (signal) => {
+      // An invalid custom range is a UI error, not "every row": keep the table empty and
+      // let the inline message explain what to fix instead of requesting unfiltered data.
+      if (customRangeInvalid) {
+        return Promise.resolve({ logs: [], total: 0, limit: pageSize, offset: 0 });
+      }
+      return api.logs.list(withSince(baseQuery, range), signal);
+    },
+    [JSON.stringify(baseQuery), range, customRangeInvalid, pageSize],
+  );
 
   const detail = useResource(
     (signal) => (detailId ? api.logs.get(detailId, signal) : Promise.resolve(null)),
@@ -297,7 +339,7 @@ export function LogsPage(): ReactNode {
       lastTailRefresh.current = Date.now();
       // WEB-20: page > 1 keeps the pending badge instead of refreshing in place, and a
       // hidden tab keeps counting so the title indicator survives until the operator returns.
-      if (page === 1 && !document.hidden) {
+      if (pageRef.current === 1 && !document.hidden) {
         setPendingNew(0);
         refreshList();
       }
@@ -340,7 +382,16 @@ export function LogsPage(): ReactNode {
     activeFilters.push({ id: 'stream', label: `transport=${streamFilter}`, clear: () => setStreamFilter('all') });
   }
   if (range !== 'any') {
-    activeFilters.push({ id: 'range', label: `range=${range}`, clear: () => setRange('any') });
+    const fromMs = parseEpochMs(from);
+    const toMs = parseEpochMs(to);
+    activeFilters.push({
+      id: 'range',
+      label:
+        range === 'custom' && fromMs !== null && toMs !== null
+          ? `range=${formatDateTime(fromMs)} – ${formatDateTime(toMs)}`
+          : `range=${range}`,
+      clear: clearRange,
+    });
   }
   if (model.trim()) {
     activeFilters.push({ id: 'model', label: `model=${model.trim()}`, clear: () => setModel('') });
@@ -360,7 +411,6 @@ export function LogsPage(): ReactNode {
   }
 
   const resetFilters = (): void => {
-    setSelectedView('');
     // WEB-16: page size and the time display mode are preferences, not filters.
     updateFilters({ ...DEFAULT_LOG_FILTERS, pageSize, timeMode });
   };
@@ -376,13 +426,11 @@ export function LogsPage(): ReactNode {
     const next = [...views.filter((view) => view.name !== name), entry].slice(-MAX_SAVED_VIEWS);
     setViews(next);
     writeSavedViews(next);
-    setSelectedView(name);
     setViewName('');
     toast.success('View saved', name);
   };
 
   const applyView = (name: string): void => {
-    setSelectedView(name);
     const view = views.find((entry) => entry.name === name);
     if (!view) return;
     // Push a history entry so Back returns to the filters that were active before.
@@ -395,7 +443,6 @@ export function LogsPage(): ReactNode {
     const next = views.filter((view) => view.name !== name);
     setViews(next);
     writeSavedViews(next);
-    setSelectedView('');
     toast.success('View deleted', name);
   };
 
@@ -438,6 +485,10 @@ export function LogsPage(): ReactNode {
   };
 
   const runExport = async (format: 'json' | 'csv'): Promise<void> => {
+    if (customRangeError) {
+      toast.error('Invalid time range', customRangeError);
+      return;
+    }
     setExporting(format);
     try {
       const result = await api.logs.exportFile(format, withSince(baseQuery, range));
@@ -489,11 +540,19 @@ export function LogsPage(): ReactNode {
                 Clear ({activeFilters.length})
               </Button>
             ) : null}
-            <Button size="sm" variant="ghost" className="lg:hidden" onClick={() => setFiltersOpen((current) => !current)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="lg:hidden"
+              aria-expanded={filtersOpen}
+              aria-controls="log-filters-panel"
+              onClick={() => setFiltersOpen((current) => !current)}
+            >
               {filtersOpen ? 'Hide' : 'Show'}
             </Button>
           </div>
         }
+        bodyId="log-filters-panel"
         bodyClassName={filtersOpen ? 'p-4' : 'hidden p-4 lg:block'}
       >
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
@@ -603,12 +662,48 @@ export function LogsPage(): ReactNode {
                 { value: '1h', label: '1h' },
                 { value: '24h', label: '24h' },
                 { value: '7d', label: '7d' },
+                { value: 'custom', label: 'Custom' },
               ]}
               value={range}
               onChange={setRange}
               ariaLabel="Time range"
             />
           </Field>
+
+          {/* F-02: absolute incident window. The URL stores epoch ms, the inputs edit local
+              wall-clock time, and the API receives explicit since/until — no request-time
+              sliding relative to the browser clock. */}
+          {range === 'custom' ? (
+            <div className="grid gap-3 sm:grid-cols-2 md:col-span-2 xl:col-span-4">
+              <Field label="From" htmlFor="log-from">
+                <TextInput
+                  id="log-from"
+                  type="datetime-local"
+                  step={1}
+                  value={fromLocal}
+                  invalid={Boolean(customRangeError)}
+                  aria-describedby={customRangeError ? 'log-range-error' : undefined}
+                  onChange={(event) => setFrom(event.target.value)}
+                />
+              </Field>
+              <Field label="To" htmlFor="log-to">
+                <TextInput
+                  id="log-to"
+                  type="datetime-local"
+                  step={1}
+                  value={toLocal}
+                  invalid={Boolean(customRangeError)}
+                  aria-describedby={customRangeError ? 'log-range-error' : undefined}
+                  onChange={(event) => setTo(event.target.value)}
+                />
+              </Field>
+              {customRangeError ? (
+                <p id="log-range-error" className="field-error md:col-span-2" role="alert">
+                  {customRangeError}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
 
           <div className="flex items-end gap-2 pb-1">
             <Switch
@@ -732,7 +827,7 @@ export function LogsPage(): ReactNode {
               variant="ghost"
               icon={<Download className="h-3.5 w-3.5" aria-hidden />}
               loading={exporting === 'json'}
-              disabled={exporting !== null}
+              disabled={exporting !== null || customRangeInvalid}
               onClick={() => void runExport('json')}
             >
               JSON
@@ -742,7 +837,7 @@ export function LogsPage(): ReactNode {
               variant="ghost"
               icon={<Download className="h-3.5 w-3.5" aria-hidden />}
               loading={exporting === 'csv'}
-              disabled={exporting !== null}
+              disabled={exporting !== null || customRangeInvalid}
               onClick={() => void runExport('csv')}
             >
               CSV
@@ -766,14 +861,26 @@ export function LogsPage(): ReactNode {
         ) : logs.length === 0 ? (
           <EmptyState
             icon={<ScrollText className="h-5 w-5" aria-hidden />}
-            title={activeFilters.length > 0 ? 'No requests match these filters' : 'No requests logged yet'}
+            title={
+              customRangeError
+                ? 'Fix the custom time range'
+                : activeFilters.length > 0
+                  ? 'No requests match these filters'
+                  : 'No requests logged yet'
+            }
             description={
-              activeFilters.length > 0
-                ? 'Widen the filters or clear them to see the full request history.'
-                : 'Traffic to /v1/chat/completions, /v1/responses, /v1/messages and /v1/embeddings is recorded here.'
+              customRangeError
+                ? customRangeError
+                : activeFilters.length > 0
+                  ? 'Widen the filters or clear them to see the full request history.'
+                  : 'Traffic to /v1/chat/completions, /v1/responses, /v1/messages and /v1/embeddings is recorded here.'
             }
             action={
-              activeFilters.length > 0 ? (
+              customRangeError ? (
+                <Button variant="secondary" onClick={clearRange}>
+                  Clear time range
+                </Button>
+              ) : activeFilters.length > 0 ? (
                 <Button variant="secondary" onClick={resetFilters}>
                   Clear filters
                 </Button>

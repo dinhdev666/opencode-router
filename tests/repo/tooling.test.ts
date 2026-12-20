@@ -1,5 +1,5 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -56,9 +56,20 @@ import {
   E2E_REQUEST_TIMEOUT_MS,
   e2eFetch,
   optionalPortFromEnv,
+  parsePort,
   portFromEnv,
   setE2ePhase,
 } from '../../scripts/lib/e2e-http.js';
+import {
+  DOCUMENTED_SERVER_ENV_KEYS,
+  HARNESS_REPO_ROOT,
+  HARNESS_WEB_DIST_DIR,
+  HARNESS_PINNED_ENV,
+  harnessChildEnv,
+  harnessRepoPath,
+  harnessTsxImport,
+  sanitizeHarnessEnv,
+} from '../../scripts/lib/harness.js';
 import {
   E2E_PINNED_ENV,
   MIN_E2E_CHECKS,
@@ -76,6 +87,7 @@ import { runSmokeDist } from '../../scripts/smoke-dist.js';
 import {
   STAGE_KILL_GRACE_MS,
   VERIFY_STAGES,
+  distFreshness,
   planStages,
   killStageTree,
   runStage,
@@ -84,6 +96,11 @@ import {
   terminateActiveStage,
   type VerifyStage,
 } from '../../scripts/verify.js';
+import {
+  highestStableTag,
+  selectHighestStableTag,
+  shouldMoveLatest,
+} from '../../scripts/checks/highest-stable-tag.mjs';
 
 /* --------------------------------------------------------------------- fixtures */
 
@@ -190,7 +207,9 @@ async function waitForProcessGone(pid: number, timeoutMs = 15_000): Promise<bool
 
 /**
  * B2 fixtures: `parent` spawns `grandchild`, which holds `port`; both ignore `SIGTERM`
- * when the mode argument says so. The parent writes the grandchild pid to `readyFile`.
+ * in `ignore-sigterm` mode, while `leader-exits` mode lets the parent exit on `SIGTERM`
+ * and only the grandchild ignores it (B-25). The parent writes the grandchild pid to
+ * `readyFile`.
  */
 function writeStageTreeFixture(root: string): { parent: string; ready: string } {
   const parent = join(root, 'stage-parent.mjs');
@@ -211,7 +230,7 @@ grandchild.on('exit', () => process.exit(0));
     'stage-grandchild.mjs',
     `import { createServer } from 'node:http';
 const [, , port, mode] = process.argv;
-if (mode === 'ignore-sigterm') process.on('SIGTERM', () => undefined);
+if (mode === 'ignore-sigterm' || mode === 'leader-exits') process.on('SIGTERM', () => undefined);
 createServer((_request, response) => response.end('ok')).listen(Number(port), '127.0.0.1');
 `,
   );
@@ -334,8 +353,13 @@ describe('commit-message validator', () => {
     expect(problems.join('\n')).toContain(expected);
   });
 
-  it('does not require a footer when only a PR title is validated (no body available)', () => {
-    expect(validateSubject('feat!: remove legacy endpoint')).toEqual([]);
+  it('B-28: a breaking subject requires the footer even when no body is supplied', () => {
+    // The old gap: a PR title was validated with `body === undefined`, so a breaking title
+    // passed PR CI and the push-to-main lint of the squash commit failed after merge.
+    expect(validateSubject('feat!: remove legacy endpoint').join('\n')).toContain('BREAKING CHANGE');
+    expect(validateSubject('feat!: remove legacy endpoint', '')).not.toEqual([]);
+    expect(validateSubject('feat!: remove legacy endpoint', 'BREAKING CHANGE: the endpoint is gone')).toEqual([]);
+    expect(validateSubject('feat!: remove legacy endpoint', 'BREAKING-CHANGE: the endpoint is gone')).toEqual([]);
   });
 
   it('treats an empty subject as invalid', () => {
@@ -347,6 +371,39 @@ describe('commit-message validator', () => {
     expect(validateSubject(subject, undefined, { allowToolingPrefixes: true })).toEqual([]);
     for (const title of [subject, 'squash! nope', 'amend! nope', 'Revert "feat: x"', 'Initial commit']) {
       expect(validateSubject(title)).not.toEqual([]);
+    }
+  });
+
+  it('B-28: the CLI reads PR_BODY and rejects a breaking PR title without the footer', () => {
+    const repo = buildFixtureRepo();
+    try {
+      const script = join(process.cwd(), 'scripts/checks/check-commit-messages.mjs');
+      const run = (env: Record<string, string>) =>
+        spawnSync(process.execPath, [script, repo.root, repo.good], {
+          cwd: repo.dir,
+          encoding: 'utf8',
+          env: { ...process.env, ...env },
+        });
+      const missing = run({ PR_TITLE: 'feat!: drop legacy surface', PR_BODY: '' });
+      expect(missing.status).not.toBe(0);
+      expect(missing.stderr).toContain('PR title');
+      expect(missing.stderr).toContain('BREAKING CHANGE');
+
+      const provided = run({
+        PR_TITLE: 'feat!: drop legacy surface',
+        PR_BODY: 'BREAKING CHANGE: the legacy surface is gone',
+      });
+      expect(provided.status).toBe(0);
+      expect(provided.stdout).toContain('PR title');
+
+      // BREAKING-CHANGE is the accepted hyphenated spelling of the footer token.
+      const hyphenated = run({
+        PR_TITLE: 'feat!: drop legacy surface',
+        PR_BODY: 'Some context.\n\nBREAKING-CHANGE: the legacy surface is gone',
+      });
+      expect(hyphenated.status).toBe(0);
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true });
     }
   });
 });
@@ -604,7 +661,7 @@ describe('D-01/D-14: commit-linter self-test', () => {
   it('B1: the declared required case names are all registered', () => {
     // Pinned literal (not `COMMIT_SELF_TEST_CASE_NAMES.length`): a floor derived from the
     // list it guards drops with it, so deleting a case and its name used to pass vacuously.
-    expect(MIN_COMMIT_SELF_TEST_CASES).toBe(11);
+    expect(MIN_COMMIT_SELF_TEST_CASES).toBe(13);
     const repo = buildFixtureRepo();
     try {
       const names = createSelfTestCases(repo).map((testCase) => testCase.name);
@@ -1473,6 +1530,179 @@ describe('T17: validated E2E_*_PORT overrides', () => {
   });
 });
 
+/* --------------------------------------- I-05 build/test tooling consistency */
+
+describe('I-05: build-only tsconfig and validated harness ports', () => {
+  it('builds only src/** with tsconfig.build.json, shared by local scripts and Docker', () => {
+    const build = JSON.parse(readRepoFile('tsconfig.build.json')) as { extends?: string; include?: string[] };
+    expect(build.extends).toBe('./tsconfig.json');
+    expect(build.include).toEqual(['src/**/*.ts']);
+    // No tests/scripts: `dist/` carries the server only, so local, CI and Docker artifacts match.
+    expect(build.include).not.toContain('scripts/**/*.ts');
+
+    const pkg = JSON.parse(readRepoFile('package.json')) as { scripts: Record<string, string> };
+    expect(pkg.scripts.build).toContain('tsc -p tsconfig.build.json');
+    expect(pkg.scripts['build:server']).toContain('tsc -p tsconfig.build.json');
+    expect(pkg.scripts.build).not.toContain('tsc -p tsconfig.json');
+    expect(pkg.scripts['build:server']).not.toContain('tsc -p tsconfig.json');
+    // The emitted tree is cleaned first so stale dist/scripts from an old build cannot linger.
+    expect(pkg.scripts.build).toContain('clean:dist');
+    expect(pkg.scripts['build:server']).toContain('clean:dist');
+
+    // Scripts stay type-checked, by tsconfig.test.json (which includes scripts/**).
+    const testConfig = readRepoFile('tsconfig.test.json');
+    expect(testConfig).toContain('scripts/**/*.ts');
+    expect(testConfig).toContain('scripts/**/*.mjs');
+
+    const dockerfile = readRepoFile('Dockerfile');
+    expect(dockerfile).toContain('COPY tsconfig.json tsconfig.build.json ./');
+    expect(dockerfile).toMatch(/^RUN pnpm build$/m);
+    expect(dockerfile).not.toMatch(/^COPY .*\bscripts\b/m);
+  });
+
+  it('B-24: pnpm test:e2e builds the dashboard first (self-contained on a clean checkout)', () => {
+    const pkg = JSON.parse(readRepoFile('package.json')) as { scripts: Record<string, string> };
+    // pnpm runs `pretest:e2e` before `test:e2e`; the e2e dashboard checks need web/dist.
+    expect(pkg.scripts['pretest:e2e']).toBe('pnpm run build:web');
+    expect(pkg.scripts['test:e2e']).toBe('tsx scripts/e2e.ts');
+  });
+
+  it('parses ports from env knobs and CLI flags with the same validated parser', () => {
+    expect(parsePort('--port', undefined, 20193)).toBe(20193);
+    expect(parsePort('--port', '  ', 20193)).toBe(20193);
+    expect(parsePort('--port', ' 2345 ', 1)).toBe(2345);
+    for (const bad of ['abc', '12.5', '0', '70000', '-1', '1e3']) {
+      expect(() => parsePort('--port', bad, 1)).toThrow(`--port must be a port number, got "${bad}"`);
+    }
+
+    const live = readRepoFile('scripts/live-check.ts');
+    expect(live).toContain("portFromEnv('LIVE_PORT', 20194)");
+    expect(live).not.toContain('Number(process.env.LIVE_PORT');
+
+    const mock = readRepoFile('scripts/mock-upstream.ts');
+    expect(mock).toContain("portFromEnv('MOCK_PORT', 20196)");
+    expect(mock).not.toContain('Number(process.env.MOCK_PORT');
+
+    const shots = readRepoFile('scripts/screenshots.ts');
+    for (const flag of ['--port', '--mockPort', '--cdpPort']) {
+      expect(shots).toContain(`parsePort('${flag}'`);
+    }
+    expect(shots).not.toMatch(/Number\(arg\('(?:port|mockPort|cdpPort)'/);
+  });
+
+  it('rejects invalid harness port knobs at startup, naming the variable or flag', async () => {
+    const run = async (args: string[], env: NodeJS.ProcessEnv = process.env) => {
+      const child = spawn(process.execPath, args, { cwd: process.cwd(), env, stdio: ['ignore', 'pipe', 'pipe'] });
+      spawnedChildren.push(child);
+      const output: string[] = [];
+      child.stdout?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+      child.stderr?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+      const code = await waitForExit(child);
+      return { code, output: output.join('') };
+    };
+    const mock = await run(['--import', 'tsx', 'scripts/mock-upstream.ts'], { ...process.env, MOCK_PORT: 'abc' });
+    expect(mock.code).not.toBe(0);
+    expect(mock.output).toContain('MOCK_PORT must be a port number, got "abc"');
+
+    const live = await run(['--import', 'tsx', 'scripts/live-check.ts'], { ...process.env, LIVE_PORT: '12.5' });
+    expect(live.code).not.toBe(0);
+    expect(live.output).toContain('LIVE_PORT must be a port number, got "12.5"');
+
+    const shots = await run(['--import', 'tsx', 'scripts/screenshots.ts', '--port', 'abc']);
+    expect(shots.code).not.toBe(0);
+    expect(shots.output).toContain('--port must be a port number, got "abc"');
+  }, 30_000);
+
+  it('proves dist freshness from mtimes so the fast gate never boots a stale build', () => {
+    const root = makeRoot('okr-freshness-');
+    expect(distFreshness(root).status).toBe('missing');
+
+    writeFixtureFile(root, 'src/index.ts', 'export {};\n');
+    writeFixtureFile(root, 'src/util/helper.ts', 'export {};\n');
+    writeFixtureFile(root, 'dist/src/index.js', '// built\n');
+    writeFixtureFile(root, 'package.json', '{}\n');
+    writeFixtureFile(root, 'tsconfig.build.json', '{}\n');
+    const built = new Date('2026-01-01T00:00:00Z');
+    const sourceTime = new Date('2026-01-01T00:00:00Z');
+    for (const rel of ['src/index.ts', 'src/util/helper.ts', 'package.json', 'tsconfig.build.json', 'dist/src/index.js']) {
+      utimesSync(join(root, rel), rel.startsWith('dist/') ? built : sourceTime, rel.startsWith('dist/') ? built : sourceTime);
+    }
+    expect(distFreshness(root).status).toBe('fresh');
+
+    // A source edit after the build makes the existing dist stale.
+    const edited = new Date('2026-01-01T00:00:05Z');
+    utimesSync(join(root, 'src/util/helper.ts'), edited, edited);
+    const stale = distFreshness(root);
+    expect(stale.status).toBe('stale');
+    expect(stale.reason).toContain('src/util/helper.ts');
+    expect(stale.reason).toContain('pnpm build');
+    expect(stale.newestSource).toBe('src/util/helper.ts');
+
+    // Touching a build input (package.json / tsconfig.build.json) invalidates it too.
+    utimesSync(join(root, 'src/util/helper.ts'), sourceTime, sourceTime);
+    const configEdited = new Date('2026-01-01T00:00:06Z');
+    utimesSync(join(root, 'tsconfig.build.json'), configEdited, configEdited);
+    expect(distFreshness(root).status).toBe('stale');
+    expect(distFreshness(root).newestSource).toBe('tsconfig.build.json');
+
+    // The verify gate consults it for smoke in --fast.
+    const verifySource = readRepoFile('scripts/verify.ts');
+    expect(verifySource).toContain('if (fast && stage.script === \'smoke\')');
+    expect(verifySource).toContain('distFreshness()');
+  });
+});
+
+/* ----------------------------------------- B-27 highest-stable-tag selector */
+
+describe('B-27: highest stable tag merged into main', () => {
+  it('picks the highest numeric stable tag and ignores pre-releases, malformed and non-tag input', () => {
+    expect(selectHighestStableTag([])).toBeNull();
+    expect(selectHighestStableTag(['', 'main', 'v1.0', 'v01.2.3', 'v1.2.3.4', 'v1.2.3+build.1'])).toBeNull();
+    // Numeric, not lexicographic: v1.10.0 > v1.9.0, v2.0.0 > v1.99.99.
+    expect(selectHighestStableTag(['v1.9.0', 'v1.10.0', 'v1.2.0', 'v2.0.0', 'v1.99.99'])).toBe('v2.0.0');
+    expect(selectHighestStableTag(['v1.9.0', 'v1.10.0', 'v1.2.0'])).toBe('v1.10.0');
+    // Pre-releases never win, even when their core version is highest.
+    expect(selectHighestStableTag(['v1.10.0', 'v2.0.0-rc.1', 'v1.11.0-beta.2'])).toBe('v1.10.0');
+    expect(selectHighestStableTag(['v2.0.0-rc.1'])).toBeNull();
+  });
+
+  it('only moves latest when the published version is still the newest stable tag', () => {
+    expect(shouldMoveLatest('1.10.0', 'v1.10.0')).toBe(true);
+    expect(shouldMoveLatest('1.10.0', 'v1.11.0')).toBe(false);
+    expect(shouldMoveLatest('1.10.0', '')).toBe(false);
+    expect(shouldMoveLatest('', 'v1.10.0')).toBe(false);
+  });
+
+  it('only counts tags merged into origin/main', () => {
+    const root = makeRoot('okr-tags-');
+    const git = (args: string[]): void => {
+      execFileSync('git', args, {
+        cwd: root,
+        stdio: 'ignore',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'opencode-router self-test',
+          GIT_AUTHOR_EMAIL: 'self-test@localhost',
+          GIT_COMMITTER_NAME: 'opencode-router self-test',
+          GIT_COMMITTER_EMAIL: 'self-test@localhost',
+        },
+      });
+    };
+    git(['init', '-q', '-b', 'main']);
+    git(['commit', '-q', '--allow-empty', '-m', 'chore: root']);
+    git(['tag', 'v1.9.0']);
+    git(['commit', '-q', '--allow-empty', '-m', 'feat: next']);
+    git(['tag', 'v1.10.0']);
+    git(['tag', 'v1.11.0-rc.1']);
+    git(['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    // A higher stable tag on an unmerged branch must not freeze latest on the older tag.
+    git(['checkout', '-q', '-b', 'unmerged']);
+    git(['commit', '-q', '--allow-empty', '-m', 'feat: unmerged']);
+    git(['tag', 'v9.0.0']);
+    expect(highestStableTag(root)).toBe('v1.10.0');
+  });
+});
+
 /* ---------------------------------------------------------- mock upstream (T8) */
 
 describe('T8: mock upstream reports a busy port', () => {
@@ -1572,13 +1802,13 @@ describe('T2/D-15: verify stage planning', () => {
     }
   });
 
-  it('T1: smoke runs after build and is not skipped by --fast', () => {
+  it('T1/I-05: smoke stays in the --fast plan after build, but only fresh dist is booted', () => {
     const full = planStages().map((stage) => stage.script);
     const fast = planStages(true).map((stage) => stage.script);
     expect(full.indexOf('smoke')).toBeGreaterThan(full.indexOf('build'));
     expect(full.indexOf('smoke')).toBeLessThan(full.indexOf('test:e2e'));
-    // It stays in the fast loop (it prints SKIP without dist/) so the spawn path is
-    // exercised before CI, not only in the full run.
+    // It stays in the fast loop (it prints SKIP without dist/ and verify.ts skips a stale
+    // dist explicitly) so a fresh local build is exercised before CI.
     expect(fast).toContain('smoke');
     expect(VERIFY_STAGES.filter((stage) => stage.script === 'smoke').every((stage) => !stage.slow)).toBe(true);
   });
@@ -1655,6 +1885,41 @@ describe('B2: verify signals the whole stage process group', () => {
     }
   });
 
+  it('B-25: keeps escalating after the leader exits when a grandchild ignores SIGTERM and holds the port', async () => {
+    if (process.platform === 'win32') return; // POSIX process groups only
+    const port = await freePort();
+    const root = makeRoot('okr-verify-stage-');
+    const { parent, ready } = writeStageTreeFixture(root);
+    const errors: string[] = [];
+    const error = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    try {
+      const run = runStage(fixtureStage, {
+        // `leader-exits`: the parent (pnpm) obeys SIGTERM and exits, the grandchild ignores
+        // it and keeps the port. The old settle() cleared the escalation timer on leader
+        // exit, so SIGKILL was never delivered and runStage resolved with the port held.
+        command: { command: process.execPath, args: [parent, String(port), 'leader-exits', ready] },
+        graceMs: 300,
+        treeGoneTimeoutMs: 15_000,
+        onSpawn: (child) => stageChildren.push(child),
+      });
+      const grandchildPid = Number(await waitForFileContent(ready));
+      expect(await waitForPort(port, true)).toBe(true);
+      expect(terminateActiveStage('SIGTERM')).toBe(true);
+      const result = await run;
+      expect(result.status).toBe('failed');
+      expect(errors.join('\n')).toContain('SIGKILL');
+      // Assertions hold immediately after `run` resolves: the escalation was delivered
+      // before resolution, not merely later by the afterEach cleanup.
+      expect(await waitForProcessGone(grandchildPid)).toBe(true);
+      expect(await portOpen(port)).toBe(false);
+      expect(await waitForPort(port, false)).toBe(true);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it('returns false when no stage is running', () => {
     expect(terminateActiveStage('SIGTERM')).toBe(false);
   });
@@ -1713,16 +1978,6 @@ describe('T7/T9: e2e coverage for the redirect contract and the per-session revo
 /* ------------------------------------------- P2 hermetic e2e/live/screenshots env */
 
 describe('P2: the harnesses pin a deterministic child environment', () => {
-  /** The `env: { … }` value of the spawn call whose argv line carries `script`. */
-  function spawnEnvArgs(source: string, script: string): string {
-    // The argv literal (`'src/index.ts']`) is matched rather than the bare file name, so a
-    // doc comment that mentions the entry point cannot satisfy the assertion.
-    const marker = `'${script}']`;
-    const at = source.indexOf(marker);
-    expect(at, `${script} is not spawned by this file`).toBeGreaterThanOrEqual(0);
-    return source.slice(at, source.indexOf('stdio:', at));
-  }
-
   it('pins the documented password, trust-proxy flag and signing secret', () => {
     // `src/index.ts` loads `<cwd>/.env` unconditionally, so an inherited value (or the
     // contributor's `.env` copy) could otherwise change the password the harness types,
@@ -1737,27 +1992,106 @@ describe('P2: the harnesses pin a deterministic child environment', () => {
     expect(SHOTS_PINNED_ENV).toEqual(E2E_PINNED_ENV);
   });
 
-  it('applies the pinned values to every server and mock the e2e harness spawns', () => {
-    const source = readRepoFile('scripts/e2e.ts');
-    expect(source).toContain('...E2E_PINNED_ENV');
-    for (const script of ['src/index.ts', 'scripts/mock-upstream.ts']) {
-      expect(spawnEnvArgs(source, script)).toContain('...E2E_PINNED_ENV');
+  it('B-24: sanitizes every documented server env key before pinning or overriding it', () => {
+    expect([...DOCUMENTED_SERVER_ENV_KEYS].sort()).toEqual([
+      'BODY_LIMIT',
+      'DASHBOARD_PASSWORD',
+      'DATA_DIR',
+      'GATEWAY_CORS_ORIGINS',
+      'HOST',
+      'LOG_LEVEL',
+      'METRICS_TOKEN',
+      'NODE_ENV',
+      'PORT',
+      'PROVIDER_ALLOW_PRIVATE_HOSTS',
+      'PUBLIC_URL',
+      'ROUTER_SECRET',
+      'SESSION_TTL_MS',
+      'TRUST_PROXY',
+      'WEB_DIST_DIR',
+    ]);
+    // Hostile inherited values (an exported BODY_LIMIT=128MB or SESSION_TTL_MS=7d also
+    // aborts the server boot; PUBLIC_URL flips Secure cookies) must not reach a harness child.
+    const hostile: NodeJS.ProcessEnv = {
+      ...process.env,
+      BODY_LIMIT: '128MB',
+      DASHBOARD_PASSWORD: 'hijacked',
+      DATA_DIR: '/repo/data',
+      GATEWAY_CORS_ORIGINS: 'https://hostile.example',
+      HOST: '0.0.0.0',
+      LOG_LEVEL: 'trace',
+      METRICS_TOKEN: 'leaked-token',
+      NODE_ENV: 'production',
+      PORT: 'not-a-port',
+      PROVIDER_ALLOW_PRIVATE_HOSTS: 'true',
+      PUBLIC_URL: 'https://hostile.example',
+      ROUTER_SECRET: 'leaked-secret',
+      SESSION_TTL_MS: '7d',
+      TRUST_PROXY: 'true',
+      WEB_DIST_DIR: '/tmp/hostile-web',
+      OKR_UNRELATED_INHERITED_VAR: 'kept',
+    };
+    const sanitized = sanitizeHarnessEnv(hostile);
+    for (const key of DOCUMENTED_SERVER_ENV_KEYS) expect(sanitized[key]).toBeUndefined();
+    expect(sanitized.OKR_UNRELATED_INHERITED_VAR).toBe('kept');
+
+    const env = harnessChildEnv(
+      { PORT: '23456', GATEWAY_CORS_ORIGINS: 'https://app.example', DATA_DIR: '/tmp/run' },
+      hostile,
+    );
+    // Pinned values win over the sanitized base; deliberate per-spawn overrides win last.
+    expect(env.DASHBOARD_PASSWORD).toBe('123456');
+    expect(env.TRUST_PROXY).toBe('false');
+    expect(env.ROUTER_SECRET).toBe('');
+    expect(env.PORT).toBe('23456');
+    expect(env.DATA_DIR).toBe('/tmp/run');
+    expect(env.GATEWAY_CORS_ORIGINS).toBe('https://app.example');
+    // Everything the harness did not deliberately set stays unset.
+    for (const key of ['PUBLIC_URL', 'SESSION_TTL_MS', 'BODY_LIMIT', 'WEB_DIST_DIR', 'METRICS_TOKEN', 'NODE_ENV']) {
+      expect(env[key]).toBeUndefined();
     }
   });
 
-  it('applies the pinned values in the live check and the screenshot harness', () => {
+  it('B-24: spawns the e2e server from the throw-away data dir with sanitized env and absolute paths', () => {
+    const source = readRepoFile('scripts/e2e.ts');
+    expect(source).toContain('harnessChildEnv(');
+    // The repository `.env` is read from `cwd`, so the server must not run from the repo.
+    expect(source).toContain('cwd: dataDir');
+    expect(source).toContain("harnessRepoPath('src/index.ts')");
+    expect(source).toContain('harnessTsxImport()');
+    expect(source).toContain('WEB_DIST_DIR: HARNESS_WEB_DIST_DIR');
+    // Relative argv/`--import tsx` resolution breaks from an isolated cwd.
+    expect(source).not.toContain("'--import', 'tsx', 'src/index.ts'");
+    for (const script of ['src/index.ts', 'scripts/mock-upstream.ts']) {
+      expect(source).toContain(`harnessRepoPath('${script}')`);
+    }
+    expect(harnessRepoPath('src/index.ts')).toBe(join(HARNESS_REPO_ROOT, 'src', 'index.ts'));
+    expect(harnessTsxImport()).toMatch(/^file:\/\/.*tsx.*loader\.mjs$/);
+    expect(HARNESS_WEB_DIST_DIR).toBe(join(HARNESS_REPO_ROOT, 'web', 'dist'));
+  });
+
+  it('B-24: applies the same isolation in the live check, screenshot harness and dist smoke', () => {
     const live = readRepoFile('scripts/live-check.ts');
-    expect(live).toContain('...LIVE_PINNED_ENV');
-    expect(spawnEnvArgs(live, 'src/index.ts')).toContain('...LIVE_PINNED_ENV');
+    expect(live).toContain('harnessChildEnv(');
+    expect(live).toContain("harnessRepoPath('src/index.ts')");
+    expect(live).toContain('cwd: dataDir');
+    expect(live).toContain('WEB_DIST_DIR: HARNESS_WEB_DIST_DIR');
 
     // Every child of the screenshot harness is spawned through `startProcess`, so the
-    // pinned values are applied once, in that helper.
+    // sanitized+pinned environment is applied once, in that helper.
     const shots = readRepoFile('scripts/screenshots.ts');
-    expect(shots).toContain('...SHOTS_PINNED_ENV');
+    expect(shots).toContain('harnessChildEnv(env)');
+    expect(shots).toContain("harnessRepoPath('src/index.ts')");
+    expect(shots).toContain("harnessRepoPath('scripts/mock-upstream.ts')");
+    expect(shots).toContain('{ cwd: dataDir }');
     const helperAt = shots.indexOf('function startProcess(');
     expect(helperAt).toBeGreaterThanOrEqual(0);
-    expect(shots.slice(helperAt, shots.indexOf('stdio:', helperAt))).toContain('...SHOTS_PINNED_ENV');
-    expect(shots.slice(helperAt, shots.indexOf('stdio:', helperAt))).toContain('...process.env');
+    expect(shots.slice(helperAt, shots.indexOf('stdio:', helperAt))).toContain('harnessChildEnv(env)');
+
+    const smoke = readRepoFile('scripts/smoke-dist.ts');
+    expect(smoke).toContain('harnessChildEnv(');
+    expect(smoke).toContain('cwd: dataDir');
+    expect(smoke).toContain("WEB_DIST_DIR: join(root, 'web', 'dist')");
   });
 
   it('does not start the e2e harness when the unit suite imports it', () => {
@@ -1867,6 +2201,14 @@ describe('D-01/D-02/D-14: CI workflow wiring', () => {
     expect(text).toContain('--single "$HEAD_SHA"');
     // The fallback must never call the linter with no arguments (the empty-range bug).
     expect(text).not.toMatch(/check-commit-messages\.mjs\s*$/m);
+  });
+
+  it('B-28: passes the PR body to the commit linter alongside the title', () => {
+    const commitJob = jobBlock(workflow(), 'commit-messages');
+    // A breaking PR title (`feat!: …`) must be checked against the PR body, because the
+    // squash merge writes title + body to `main` verbatim.
+    expect(commitJob).toContain('PR_TITLE: ${{ github.event.pull_request.title }}');
+    expect(commitJob).toContain('PR_BODY: ${{ github.event.pull_request.body }}');
   });
 
   it('T1: the dist smoke test lives in scripts/smoke-dist.ts, not inline YAML', () => {
@@ -2068,6 +2410,7 @@ describe('T9: the AGENTS.md script-knob table is complete', () => {
       'MOCK_NAME',
       'MOCK_PORT',
       'OKR_API_TARGET',
+      'PR_BODY',
       'PR_TITLE',
     ]);
     assertKnobsDocumented(readRepoFile('AGENTS.md'), names);

@@ -1,4 +1,4 @@
-import { loadConfig, loadDotEnv } from './config.js';
+import { loadConfig, loadDotEnv, SHIPPED_DEFAULT_DASHBOARD_PASSWORD } from './config.js';
 import { openDatabase } from './db/index.js';
 import { Repo } from './db/repos.js';
 import { EventBus } from './core/events.js';
@@ -33,7 +33,7 @@ async function main(): Promise<void> {
   seedDefaults(ctx);
   // SEC-09: the shipped default password opens every fresh install, so say so loudly.
   // A warning (not a failure) keeps first-run usable while making the risk visible.
-  if (verifyDashboardPassword(ctx, ctx.config.defaultDashboardPassword)) {
+  if (verifyDashboardPassword(ctx, SHIPPED_DEFAULT_DASHBOARD_PASSWORD)) {
     app.log.warn(
       'The dashboard password is still the built-in default. Change it in Settings > Security, or set DASHBOARD_PASSWORD before the first boot.',
     );

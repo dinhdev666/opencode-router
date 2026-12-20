@@ -144,10 +144,11 @@ describe('upstreamFetch redirects', () => {
     response.dispose();
   });
 
-  it('follows redirects only when explicitly asked', async () => {
+  it('never follows redirects, even if a legacy caller asks for follow', async () => {
     const hits: string[] = [];
     const target = await listen((req, res) => {
       hits.push(req.url ?? '');
+      hits.push(String(req.headers['x-api-key'] ?? 'no-key'));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{"ok":true}');
     });
@@ -163,11 +164,23 @@ describe('upstreamFetch redirects', () => {
       method: 'POST',
       body: { model: 'm' },
       timeoutMs: 2_000,
-      redirect: 'follow',
+      ...({ redirect: 'follow' } as object),
     });
-    expect(response.status).toBe(200);
-    expect(hits).toEqual(['/v1/chat/completions']);
+    expect(response.status).toBe(307);
+    expect(hits).toEqual([]);
     response.dispose();
+  });
+});
+
+describe('readTruncatedText', () => {
+  it('returns the leading prefix even when declared Content-Length exceeds the cap', async () => {
+    const body = '{"error":{"message":"useful provider detail that must survive"}}';
+    const response = new Response(body, {
+      status: 400,
+      headers: { 'content-length': '999999', 'content-type': 'application/json' },
+    });
+    const text = await readTruncatedText(response, 48);
+    expect(text).toBe(body.slice(0, 48));
   });
 });
 

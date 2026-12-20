@@ -4,8 +4,18 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
-import { verifyDashboardPassword } from '../core/seed.js';
-import { ADMIN_CREDENTIAL_BODY_LIMIT, ADMIN_VERSION, HttpError, asString, assertPasswordLength, audit, clientIp, jsonBody, userAgent } from './util.js';
+import { verifyDashboardPasswordAsync } from '../core/seed.js';
+import {
+  ADMIN_ROUTE_LIMITS,
+  ADMIN_VERSION,
+  HttpError,
+  asString,
+  assertPasswordLength,
+  audit,
+  clientIp,
+  jsonBody,
+  userAgent,
+} from './util.js';
 import { clearSessionCookie, createSession, resolveSession, setSessionCookie } from './session.js';
 
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
@@ -214,7 +224,7 @@ export function createAuthGuard(ctx: AppContext) {
 }
 
 export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): void {
-  scope.post('/login', { bodyLimit: ADMIN_CREDENTIAL_BODY_LIMIT }, async (request, reply) => {
+  scope.post('/login', ADMIN_ROUTE_LIMITS.credentials, async (request, reply) => {
     const ip = clientIp(request) ?? 'unknown';
     pruneAttempts();
     const limited = checkLoginRateLimit(ip);
@@ -238,7 +248,7 @@ export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): voi
     if (!password) throw new HttpError(400, 'invalid_request', 'password is required');
     assertPasswordLength(password, 'password');
 
-    if (!verifyDashboardPassword(ctx, password)) {
+    if (!(await verifyDashboardPasswordAsync(ctx, password))) {
       recordLoginFailure(ip);
       audit(ctx, 'auth.login.failed', ip, `userAgent=${userAgent(request) ?? '-'}`, request);
       throw new HttpError(401, 'invalid_password', 'Invalid password');
@@ -253,11 +263,15 @@ export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): voi
     return { ok: true, expiresAt: session.expiresAt, sessionId: session.id };
   });
 
-  scope.post('/logout', async (request, reply) => {
+  // B-11: logout is public and needs no body at all; a tiny route limit keeps an
+  // unauthenticated caller from making Fastify buffer up to the global media limit.
+  scope.post('/logout', ADMIN_ROUTE_LIMITS.logout, async (request, reply) => {
     const resolved = resolveSession(ctx, request);
     if (resolved) {
       ctx.repo.deleteSession(resolved.session.id);
-      audit(ctx, 'auth.logout', resolved.session.id, null, request);
+      // B-11: the public route has no `adminSession`, so pass the revoked session id
+      // explicitly (`session:<id>`) instead of falling back to the generic dashboard actor.
+      audit(ctx, 'auth.logout', resolved.session.id, null, request, `session:${resolved.session.id}`);
     }
     clearSessionCookie(ctx, request, reply);
     return { ok: true };

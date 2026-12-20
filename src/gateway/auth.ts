@@ -81,6 +81,11 @@ export function authenticate(ctx: AppContext, headers: IncomingHttpHeaders): Api
       code: 'invalid_api_key',
     });
   }
+  if (key.expiresAt !== null && key.expiresAt <= Date.now()) {
+    throw new ApiError('authentication_error', 'This API key has expired.', {
+      code: 'key_expired',
+    });
+  }
   touchApiKeyThrottled(ctx, key.id);
   return key;
 }

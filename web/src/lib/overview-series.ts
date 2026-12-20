@@ -5,7 +5,7 @@
 
 // Explicit `.js` extension: this module is also type-checked by the NodeNext test
 // config, where extensionless relative imports are rejected.
-import type { RequestLog, StatsSeriesPoint } from './types.js';
+import type { RequestLog, StatsSeriesPoint, StatsWindow } from './types.js';
 
 /** Bucket width used when the server series is empty and only the SSE feed is known. */
 export const FEED_FALLBACK_BUCKET_MS = 5_000;
@@ -47,4 +47,41 @@ export function mergeSeries(
       ? { ...point, requests: Math.max(point.requests, liveRequests), errors: Math.max(point.errors, liveErrors) }
       : point,
   );
+}
+
+/**
+ * I-06: the success-rate sparkline must plot success, not the error count. Each
+ * non-empty bucket contributes its success fraction (0..1); empty buckets have no rate
+ * and are skipped instead of being drawn as a fake 100%.
+ */
+export function successRateSeries(series: ReadonlyArray<StatsSeriesPoint>): number[] {
+  return series
+    .filter((point) => point.requests > 0)
+    .map((point) => Math.min(1, Math.max(0, (point.requests - point.errors) / point.requests)));
+}
+
+/** Server bucket width per stats window, mirrored from `src/admin/stats.ts`. */
+export const WINDOW_BUCKET_MS: Record<StatsWindow, number> = {
+  '1h': 60_000,
+  '6h': 300_000,
+  '24h': 600_000,
+  '7d': 3_600_000,
+  '30d': 21_600_000,
+};
+
+const BUCKET_PERIOD_LABEL: Record<StatsWindow, string> = {
+  '1h': 'minute',
+  '6h': '5 minutes',
+  '24h': '10 minutes',
+  '7d': 'hour',
+  '30d': '6 hours',
+};
+
+/** I-06: bucket-accurate period name for chart copy ("Requests per …"). */
+export function bucketPeriodLabel(windowKey: StatsWindow): string {
+  return BUCKET_PERIOD_LABEL[windowKey];
+}
+
+export function requestsSeriesTitle(windowKey: StatsWindow): string {
+  return `Requests per ${bucketPeriodLabel(windowKey)}`;
 }
