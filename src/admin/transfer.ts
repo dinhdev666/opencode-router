@@ -6,7 +6,7 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
-import { verifyDashboardPassword } from '../core/seed.js';
+import { verifyDashboardPasswordAsync } from '../core/seed.js';
 import {
   DEFAULT_SETTINGS,
   KNOWN_SETTING_KEYS,
@@ -24,10 +24,16 @@ import type {
   ProviderStatus,
 } from '../types.js';
 import { isValidScryptHash } from '../util/crypto.js';
+import {
+  parseModelCapabilitiesStrict,
+  parseModelReasoningStrict,
+} from '../util/models.js';
 import { resetRotationCursor } from '../gateway/rotation.js';
+import { bumpConfigGeneration } from './config-generation.js';
 import { clearHeartbeatMemo, clearStatsCache } from './stats.js';
 import {
   ADMIN_VERSION,
+  ADMIN_ROUTE_LIMITS,
   HttpError,
   MAX_PROVIDER_BASE_URL_CHARS,
   MAX_PROVIDER_ID_CHARS,
@@ -42,6 +48,7 @@ import {
   httpBaseUrl,
   jsonBody,
   keyAllowedModelsImportFrom,
+  keyExpiresAtImportFrom,
   keyNameFrom,
   keyRateLimitImportFrom,
   modelIdFrom,
@@ -57,12 +64,6 @@ import {
 /** Identifies the file so a JSON document from anywhere else is rejected up front. */
 export const SNAPSHOT_KIND = 'opencode-router.settings';
 export const SNAPSHOT_VERSION = 1;
-
-/**
- * Configuration-only payloads stay small (thousands of models fit in a few MiB), so the
- * import route caps the body well below the global media-friendly `BODY_LIMIT`.
- */
-const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
 
 const MAX_SNAPSHOT_PROVIDERS = 500;
 const MAX_SNAPSHOT_MODELS = 20_000;
@@ -147,38 +148,20 @@ function requireArray(value: unknown, field: string, max: number): unknown[] {
   return value;
 }
 
-function stringList(value: unknown, field: string): string[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 16) {
-    fail(400, 'invalid_request', `${field} must be an array of at most 16 strings`);
-  }
-  return value.map((entry, index) => requireField(entry, `${field}[${index}]`, 32));
-}
-
+/**
+ * B-14: import runs the exact same strict capabilities/reasoning validators as the
+ * manual routes and the provider normalizer, so an exported snapshot always round-trips.
+ */
 function parseCapabilities(value: unknown, field: string): ModelCapabilities {
-  if (value === undefined) {
-    return { tools: true, input: ['text'], output: ['text'], temperature: true };
-  }
-  if (!isRecord(value)) fail(400, 'invalid_request', `${field} must be an object`);
-  return {
-    tools: optionalFlag(value.tools, `${field}.tools`, true),
-    input: value.input === undefined ? ['text'] : stringList(value.input, `${field}.input`),
-    output: value.output === undefined ? ['text'] : stringList(value.output, `${field}.output`),
-    temperature: optionalFlag(value.temperature, `${field}.temperature`, true),
-  };
+  const parsed = parseModelCapabilitiesStrict(value, field);
+  if (!parsed.ok) fail(400, 'invalid_request', parsed.error);
+  return parsed.value;
 }
 
 function parseReasoning(value: unknown, field: string): ModelReasoning {
-  if (value === undefined) return { supported: false, efforts: [], defaultEffort: null };
-  if (!isRecord(value)) fail(400, 'invalid_request', `${field} must be an object`);
-  const defaultEffort = value.defaultEffort === undefined || value.defaultEffort === null
-    ? null
-    : requireField(value.defaultEffort, `${field}.defaultEffort`, 32);
-  return {
-    supported: optionalFlag(value.supported, `${field}.supported`, false),
-    efforts: stringList(value.efforts, `${field}.efforts`),
-    defaultEffort,
-  };
+  const parsed = parseModelReasoningStrict(value, field);
+  if (!parsed.ok) fail(400, 'invalid_request', parsed.error);
+  return parsed.value;
 }
 
 function parseSettings(value: unknown, currentHash: string): Record<string, string> {
@@ -336,6 +319,8 @@ function parseApiKeys(value: unknown): ApiKeyRow[] {
       // to "unlimited / every model" instead of being refused.
       rateLimitRpm: keyRateLimitImportFrom(entry.rateLimitRpm, `${field}.rateLimitRpm`),
       allowedModels: keyAllowedModelsImportFrom(entry.allowedModels, `${field}.allowedModels`),
+      // F-01: key expiry is part of the snapshot row; older snapshots omit it.
+      expiresAt: keyExpiresAtImportFrom(entry.expiresAt, `${field}.expiresAt`),
     };
   });
 }
@@ -471,7 +456,12 @@ export function assertPasswordAttemptAllowed(
  * Both directions re-ask for the dashboard password, because the snapshot it hands out —
  * or takes in — contains every credential the instance holds.
  */
-function confirmPassword(ctx: AppContext, request: FastifyRequest, reply: FastifyReply, action: string): void {
+async function confirmPassword(
+  ctx: AppContext,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  action: string,
+): Promise<void> {
   const sessionId = request.adminSession?.id ?? null;
   const now = Date.now();
   assertPasswordAttemptAllowed(ctx, sessionId, action, request, reply);
@@ -479,7 +469,7 @@ function confirmPassword(ctx: AppContext, request: FastifyRequest, reply: Fastif
   const password = asString(body.password);
   if (!password) fail(400, 'invalid_request', 'password is required');
   assertPasswordLength(password, 'password');
-  if (!verifyDashboardPassword(ctx, password)) {
+  if (!(await verifyDashboardPasswordAsync(ctx, password))) {
     recordTransferFailure(sessionId, now);
     audit(ctx, `${action}.denied`, null, 'invalid password', request);
     throw new HttpError(401, 'invalid_password', 'Invalid password');
@@ -488,8 +478,9 @@ function confirmPassword(ctx: AppContext, request: FastifyRequest, reply: Fastif
 }
 
 export function registerTransferRoutes(scope: FastifyInstance, ctx: AppContext): void {
-  scope.post('/settings/export', async (request, reply) => {
-    confirmPassword(ctx, request, reply, 'settings.export');
+  // Credentials-only body (I-04): the snapshot comes back in the response, not the request.
+  scope.post('/settings/export', ADMIN_ROUTE_LIMITS.credentials, async (request, reply) => {
+    await confirmPassword(ctx, request, reply, 'settings.export');
     const snapshot = buildSnapshot(ctx);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     audit(
@@ -507,10 +498,14 @@ export function registerTransferRoutes(scope: FastifyInstance, ctx: AppContext):
     return reply.send(JSON.stringify(snapshot, null, 2));
   });
 
-  scope.post('/settings/import', { bodyLimit: MAX_IMPORT_BYTES }, async (request, reply) => {
-    confirmPassword(ctx, request, reply, 'settings.import');
+  // I-04: the one admin mutation that legitimately carries a large JSON snapshot.
+  scope.post('/settings/import', ADMIN_ROUTE_LIMITS.import, async (request, reply) => {
+    await confirmPassword(ctx, request, reply, 'settings.import');
     const body = jsonBody(request);
     const snapshot = parseSnapshot(ctx, body.data);
+    // B-13: a restore replaces the whole catalog; any sync still probing upstream must
+    // abort when it resumes instead of writing pre-import results over this snapshot.
+    bumpConfigGeneration();
     const counts: SnapshotCounts = ctx.repo.restoreSnapshot(snapshot);
     // A5: the tables were replaced wholesale, so every process-level view of them must
     // be dropped in the same request: the ~2 s stats TTL caches, the round-robin cursor

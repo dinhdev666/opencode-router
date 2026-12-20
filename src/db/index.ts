@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { AppConfig } from '../config.js';
 import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
@@ -30,6 +30,7 @@ function schemaUserVersion(db: DatabaseSync): number | null {
 const API_KEY_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
   { name: 'rate_limit_rpm', definition: 'rate_limit_rpm INTEGER NOT NULL DEFAULT 0' },
   { name: 'allowed_models', definition: "allowed_models TEXT NOT NULL DEFAULT '[]'" },
+  { name: 'expires_at', definition: 'expires_at INTEGER' },
 ];
 
 /** Column names `PRAGMA table_info` reports, or `null` when the table does not exist yet. */
@@ -86,9 +87,15 @@ export function openDatabase(config: AppConfig): DbHandle {
   }
 
   const secretFile = resolve(config.dataDir, '.secret');
-  let secret = config.secret;
+  let secret = config.secret.trim();
   if (!secret && existsSync(secretFile)) {
     secret = readFileSync(secretFile, 'utf8').trim();
+    // Best-effort: tighten a pre-existing secret file opened by this process.
+    try {
+      chmodSync(secretFile, 0o600);
+    } catch {
+      /* Windows has no POSIX mode bits */
+    }
   }
   if (!secret) {
     secret = randomBytes(32).toString('hex');

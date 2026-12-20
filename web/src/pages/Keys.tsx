@@ -11,9 +11,9 @@ import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useResource, useNow } from '../lib/hooks';
-import { formatNumber, formatRelative } from '../lib/format';
+import { formatDateTime, formatNumber, formatRelative } from '../lib/format';
 import { clientPage, paginationPageCount } from '../lib/pagination.js';
-import { limitsFromFields, modelsToText } from '../lib/key-form.js';
+import { dateTimeLocalValue, limitsFromFields, modelsToText } from '../lib/key-form.js';
 import type { ApiKey } from '../lib/types';
 
 type PendingAction =
@@ -39,12 +39,15 @@ function KeyFieldsForm({
   name,
   rateLimit,
   models,
+  expiresAt,
   editNameError,
   editRateLimitError,
   editModelsError,
+  editExpiresAtError,
   onNameChange,
   onRateLimitChange,
   onModelsChange,
+  onExpiresAtChange,
 }: {
   nameId: string;
   rateLimitId: string;
@@ -52,12 +55,15 @@ function KeyFieldsForm({
   name: string;
   rateLimit: string;
   models: string;
+  expiresAt: string;
   editNameError: string | null;
   editRateLimitError: string | null;
   editModelsError: string | null;
+  editExpiresAtError: string | null;
   onNameChange: (value: string) => void;
   onRateLimitChange: (value: string) => void;
   onModelsChange: (value: string) => void;
+  onExpiresAtChange: (value: string) => void;
 }): ReactNode {
   return (
     <div className="space-y-4">
@@ -102,6 +108,20 @@ function KeyFieldsForm({
           onChange={(event) => onModelsChange(event.target.value)}
         />
       </Field>
+      <Field
+        label="Expires"
+        htmlFor={`${nameId}-expires`}
+        error={editExpiresAtError}
+        hint="Optional. Leave empty for a key that never expires."
+      >
+        <TextInput
+          id={`${nameId}-expires`}
+          type="datetime-local"
+          value={expiresAt}
+          invalid={Boolean(editExpiresAtError)}
+          onChange={(event) => onExpiresAtChange(event.target.value)}
+        />
+      </Field>
     </div>
   );
 }
@@ -119,21 +139,25 @@ export function KeysPage(): ReactNode {
   const [newName, setNewName] = useState('');
   const [newRateLimit, setNewRateLimit] = useState('');
   const [newModels, setNewModels] = useState('');
+  const [newExpiresAt, setNewExpiresAt] = useState('');
   // C-08: one error slot per field. A shared slot made a rejected rate limit mark all three
   // inputs invalid and describe them all with the same message node.
   const [nameError, setNameError] = useState<string | null>(null);
   const [rateLimitError, setRateLimitError] = useState<string | null>(null);
   const [modelsError, setModelsError] = useState<string | null>(null);
+  const [expiresAtError, setExpiresAtError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [freshKey, setFreshKey] = useState<{ plaintext: string; key: ApiKey; rotated: boolean } | null>(null);
   const [editing, setEditing] = useState<ApiKey | null>(null);
   const [editName, setEditName] = useState('');
   const [editRateLimit, setEditRateLimit] = useState('');
   const [editModels, setEditModels] = useState('');
+  const [editExpiresAt, setEditExpiresAt] = useState('');
   // C-08: the edit modal has its own slots so the create form's errors never leak into it.
   const [editNameError, setEditNameError] = useState<string | null>(null);
   const [editRateLimitError, setEditRateLimitError] = useState<string | null>(null);
   const [editModelsError, setEditModelsError] = useState<string | null>(null);
+  const [editExpiresAtError, setEditExpiresAtError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [pending, setPending] = useState<PendingAction>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -158,7 +182,9 @@ export function KeysPage(): ReactNode {
   const totalPages = paginationPageCount(filtered.length, pageSize);
   const safePage = Math.min(page, totalPages);
   const pageRows = clientPage(filtered, page, pageSize);
-  const activeCount = keys.filter((key) => key.enabled && !key.revokedAt).length;
+  const activeCount = keys.filter(
+    (key) => key.enabled && !key.revokedAt && (key.expiresAt === null || key.expiresAt > now),
+  ).length;
 
   const create = async (): Promise<void> => {
     // WEB-4: guard against two dispatches in the same render tick (double click / Enter).
@@ -168,10 +194,11 @@ export function KeysPage(): ReactNode {
       setNameError('Give the key a name so you can identify it later.');
       return;
     }
-    const parsed = limitsFromFields(newRateLimit, newModels);
+    const parsed = limitsFromFields(newRateLimit, newModels, newExpiresAt);
     setRateLimitError(parsed.errors.rateLimit ?? null);
     setModelsError(parsed.errors.allowedModels ?? null);
-    if (parsed.errors.rateLimit || parsed.errors.allowedModels) return;
+    setExpiresAtError(parsed.errors.expiresAt ?? null);
+    if (parsed.errors.rateLimit || parsed.errors.allowedModels || parsed.errors.expiresAt) return;
     creatingRef.current = true;
     setCreating(true);
     try {
@@ -181,9 +208,11 @@ export function KeysPage(): ReactNode {
       setNewName('');
       setNewRateLimit('');
       setNewModels('');
+      setNewExpiresAt('');
       setNameError(null);
       setRateLimitError(null);
       setModelsError(null);
+      setExpiresAtError(null);
       resource.refresh();
       toast.success('API key created', 'Copy the plaintext key now — it is shown only once.');
     } catch (cause) {
@@ -198,9 +227,11 @@ export function KeysPage(): ReactNode {
     setNewName('');
     setNewRateLimit('');
     setNewModels('');
+    setNewExpiresAt('');
     setNameError(null);
     setRateLimitError(null);
     setModelsError(null);
+    setExpiresAtError(null);
     setCreateOpen(true);
   };
 
@@ -211,9 +242,11 @@ export function KeysPage(): ReactNode {
     // blank for them so the form reads as "no restriction" instead of "0 requests".
     setEditRateLimit(key.rateLimitRpm > 0 ? String(key.rateLimitRpm) : '');
     setEditModels(modelsToText(key.allowedModels));
+    setEditExpiresAt(dateTimeLocalValue(key.expiresAt));
     setEditNameError(null);
     setEditRateLimitError(null);
     setEditModelsError(null);
+    setEditExpiresAtError(null);
   };
 
   const toggleEnabled = async (key: ApiKey): Promise<void> => {
@@ -237,10 +270,11 @@ export function KeysPage(): ReactNode {
       return;
     }
     setEditNameError(null);
-    const parsed = limitsFromFields(editRateLimit, editModels);
+    const parsed = limitsFromFields(editRateLimit, editModels, editExpiresAt);
     setEditRateLimitError(parsed.errors.rateLimit ?? null);
     setEditModelsError(parsed.errors.allowedModels ?? null);
-    if (parsed.errors.rateLimit || parsed.errors.allowedModels) return;
+    setEditExpiresAtError(parsed.errors.expiresAt ?? null);
+    if (parsed.errors.rateLimit || parsed.errors.allowedModels || parsed.errors.expiresAt) return;
     setSavingEdit(true);
     try {
       await api.keys.update(editing.id, { name, ...parsed.limits });
@@ -362,6 +396,7 @@ export function KeysPage(): ReactNode {
                     <th>Key</th>
                     <th>Status</th>
                     <th>Rate limit</th>
+                    <th>Expires</th>
                     <th>Models</th>
                     <th className="text-right">Requests</th>
                     <th>Last used</th>
@@ -398,6 +433,15 @@ export function KeysPage(): ReactNode {
                         {/* C3: the per-key request budget; 0 means unlimited. */}
                         <td className="num t-fg">
                           {key.rateLimitRpm > 0 ? `${formatNumber(key.rateLimitRpm)}/min` : <span className="t-subtle">Unlimited</span>}
+                        </td>
+                        <td className="num t-muted">
+                          {key.expiresAt === null ? (
+                            <span className="t-subtle">Never</span>
+                          ) : key.expiresAt <= now ? (
+                            <Pill tone="err">Expired</Pill>
+                          ) : (
+                            formatDateTime(key.expiresAt)
+                          )}
                         </td>
                         {/* C3: an empty allowlist means every model. */}
                         <td className="t-muted">
@@ -556,6 +600,23 @@ export function KeysPage(): ReactNode {
               }}
             />
           </Field>
+          <Field
+            label="Expires"
+            htmlFor="key-expires-at"
+            error={expiresAtError}
+            hint="Optional. Leave empty for a key that never expires."
+          >
+            <TextInput
+              id="key-expires-at"
+              type="datetime-local"
+              value={newExpiresAt}
+              invalid={Boolean(expiresAtError)}
+              onChange={(event) => {
+                setNewExpiresAt(event.target.value);
+                setExpiresAtError(null);
+              }}
+            />
+          </Field>
         </div>
       </Modal>
 
@@ -621,9 +682,11 @@ export function KeysPage(): ReactNode {
           name={editName}
           rateLimit={editRateLimit}
           models={editModels}
+          expiresAt={editExpiresAt}
           editNameError={editNameError}
           editRateLimitError={editRateLimitError}
           editModelsError={editModelsError}
+          editExpiresAtError={editExpiresAtError}
           onNameChange={(value) => {
             setEditName(value);
             setEditNameError(null);
@@ -635,6 +698,10 @@ export function KeysPage(): ReactNode {
           onModelsChange={(value) => {
             setEditModels(value);
             setEditModelsError(null);
+          }}
+          onExpiresAtChange={(value) => {
+            setEditExpiresAt(value);
+            setEditExpiresAtError(null);
           }}
         />
       </Modal>

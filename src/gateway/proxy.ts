@@ -333,8 +333,9 @@ function recordSurfaceSuccess(
   latencyMs: number,
   status: number,
 ): void {
-  ctx.repo.recordProviderSuccess(provider.id, latencyMs);
-  emitProviderTransition(ctx, provider, { state: 'ok', status, message: null });
+  if (ctx.repo.recordProviderSuccess(provider.id, latencyMs)) {
+    emitProviderTransition(ctx, provider, { state: 'ok', status, message: null });
+  }
 }
 
 /** G2: a pre-write or mid-stream failure is a real provider failure (cooldown + event). */
@@ -346,7 +347,13 @@ function recordSurfaceFailure(
 ): void {
   // A timed-out read is a network failure, so the status column stays `error`
   // (SPEC §2.2); a truncated/stream-protocol failure keeps its gateway-visible status.
-  const status = outcome.timedOut ? null : outcome.status;
+  // B-03: a mid-stream read failure is logged with the already-flushed upstream status
+  // (normally 200), but a 200 is not a cooling status. Categorise provider-fault stream
+  // failures as a null/transport failure so the provider actually backs off.
+  const status =
+    outcome.timedOut || outcome.errorCode === 'stream_error' || outcome.errorCode === 'upstream_frame_too_large'
+      ? null
+      : outcome.status;
   const message = outcome.errorMessage ?? 'The upstream response could not be forwarded.';
   ctx.repo.recordProviderFailure(provider.id, status, message, cooldownMs);
   emitProviderTransition(ctx, provider, { state: providerFailureState(status), status, message });
@@ -543,8 +550,6 @@ async function runAttempt(
       stream: options.stream,
       // GW-07: only the Anthropic Messages surface gets an anthropic-version default.
       anthropic: route.surface === 'messages',
-      // 3xx never followed: the provider key must not cross origins (FIX-08).
-      redirect: 'manual',
     });
     const latencyMs = Date.now() - startedAt;
 
@@ -1353,7 +1358,21 @@ async function handleProxyRequest(
     // streaming, whatever the client body says.
     stream = route.countTokens === true || route.buffered === true ? false : body.stream === true;
 
-    const allowUnknown = ctx.repo.getBool('model_allow_unknown');
+    // O02: one settings snapshot replaces a string of per-setting SELECTs on the hot path.
+    const settings = ctx.repo.allSettings();
+    const booleanSetting = (key: string, fallback = false): boolean => {
+      const value = settings[key];
+      return value === undefined ? fallback : value === 'true';
+    };
+    const integerSetting = (key: string, fallback: number): number => {
+      const raw = settings[key];
+      if (raw === undefined) return fallback;
+      const text = raw.trim();
+      if (!/^-?\d+$/.test(text)) return fallback;
+      const parsed = Number(text);
+      return Number.isSafeInteger(parsed) ? parsed : fallback;
+    };
+    const allowUnknown = booleanSetting('model_allow_unknown');
     const providers = ctx.repo.listProviders().filter((candidate) => candidate.enabled);
     if (providers.length === 0) {
       throw new ApiError(
@@ -1362,15 +1381,15 @@ async function handleProxyRequest(
         { code: 'no_provider_configured', status: 503 },
       );
     }
-    if (!ctx.repo.hasEnabledModel() && !allowUnknown) {
+    const modelRow = ctx.repo.getModel(modelId);
+    const model = modelRow && modelRow.enabled ? modelRow : null;
+    if (!model && !allowUnknown && !ctx.repo.hasEnabledModel()) {
       throw new ApiError(
         'api_error',
         'No models are enabled. Sync or enable models in the dashboard (Models tab).',
         { code: 'no_models_configured', status: 503 },
       );
     }
-    const modelRow = ctx.repo.getModel(modelId);
-    const model = modelRow && modelRow.enabled ? modelRow : null;
     if (!model && !allowUnknown) {
       throw new ApiError(
         'not_found_error',
@@ -1400,19 +1419,19 @@ async function handleProxyRequest(
     const queryIndex = request.url.indexOf('?');
     const upstreamPath = `${route.upstreamPath}${queryIndex === -1 ? '' : request.url.slice(queryIndex)}`;
 
-    const cooldownMs = Math.max(0, ctx.repo.getInt('provider_cooldown_ms', 60_000));
-    const maxRetries = Math.max(1, ctx.repo.getInt('max_retries', 3));
-    const timeoutMs = Math.max(1_000, ctx.repo.getInt('request_timeout_ms', 600_000));
+    const cooldownMs = Math.max(0, integerSetting('provider_cooldown_ms', 60_000));
+    const maxRetries = Math.max(1, integerSetting('max_retries', 3));
+    const timeoutMs = Math.max(1_000, integerSetting('request_timeout_ms', 600_000));
     // GW-05: the stream idle gap is its own setting (min 1s); `timeoutMs` stays the
     // total deadline enforced by upstreamFetch.
     const streamIdleMs = Math.max(
       MIN_STREAM_IDLE_MS,
-      ctx.repo.getInt('stream_idle_timeout_ms', DEFAULT_STREAM_IDLE_MS),
+      integerSetting('stream_idle_timeout_ms', DEFAULT_STREAM_IDLE_MS),
     );
-    const upstreamUserAgent = ctx.repo.getSetting('upstream_user_agent') ?? 'opencode-router/1.0';
+    const upstreamUserAgent = settings.upstream_user_agent ?? 'opencode-router/1.0';
     // A-06: opt-in ceiling for buffered (non-streaming) upstream response bodies.
     const upstreamResponseMaxBytes = parseUpstreamResponseMaxBytes(
-      ctx.repo.getSetting('upstream_response_max_bytes'),
+      settings.upstream_response_max_bytes,
     );
     // A3: an upstream *error* body only needs its leading characters (the mapped message
     // is clamped to 500), so it is read through the same cap bounded by a small ceiling.
@@ -1420,7 +1439,7 @@ async function handleProxyRequest(
       upstreamResponseMaxBytes > 0
         ? Math.min(upstreamResponseMaxBytes, ERROR_BODY_MAX_BYTES)
         : ERROR_BODY_MAX_BYTES;
-    const strategy = parseRotationStrategy(ctx.repo.getSetting('rotation_strategy'));
+    const strategy = parseRotationStrategy(settings.rotation_strategy ?? null);
     const requestHeaders = forwardHeaders(request.headers, { acceptJson: !stream || route.countTokens === true });
 
     // C1: computed once, then handed to both hijacked write paths (the `onSend` hook

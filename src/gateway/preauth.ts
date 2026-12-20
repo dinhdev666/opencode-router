@@ -83,13 +83,26 @@ function rejectUnauthenticated(
   state: GatewayRequestState,
   error: unknown,
 ): void {
-  const apiError =
-    error instanceof ApiError
-      ? error
-      : new ApiError('authentication_error', error instanceof Error ? error.message : String(error), {
-          code: 'invalid_api_key',
-        });
   const surface = surfaceForUrl(request.url);
+
+  // B-16: only an authored ApiError is an authentication verdict. A driver/runtime
+  // failure (SQLite busy, a throwing repository) is an internal error: log the detail
+  // server-side, keep the single request_logs row/event pair, and answer a masked 500
+  // instead of misreporting it as a 401 with the raw runtime message.
+  if (!(error instanceof ApiError)) {
+    ctx.logger?.error?.(
+      { err: error, requestId: state.requestId, url: request.url },
+      'gateway authentication failed unexpectedly',
+    );
+    const masked = new ApiError('api_error', 'Internal server error.', {
+      status: 500,
+      code: 'internal_error',
+    });
+    logRejectedRequest(ctx, request, state, surface, masked, { emitStart: true });
+    sendApiError(reply, surface, masked, state.requestId);
+    return;
+  }
+  const apiError = error;
 
   // G4: a per-IP token bucket bounds the write/event amplification of an unauthenticated
   // flood. Over budget the request answers 429 + Retry-After without a `request_logs`

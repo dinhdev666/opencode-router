@@ -138,10 +138,11 @@ describe('isSecureRequest (AD-09) and trustProxy', () => {
     expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'https' }), untrusted)).toBe(false);
     expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'https' }))).toBe(false);
 
-    const trusted = ctxWith({ trustProxy: true });
-    expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'https' }), trusted)).toBe(true);
-    expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'https, http' }), trusted)).toBe(true);
-    expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'http' }), trusted)).toBe(false);
+    // Fastify resolves request.protocol through the configured trustProxy list; this
+    // helper must not independently trust a raw header when a trust list is configured.
+    const trustedList = ctxWith({ trustProxy: ['10.0.0.1'] });
+    expect(isSecureRequest(request('http', { 'x-forwarded-proto': 'https' }), trustedList)).toBe(false);
+    expect(isSecureRequest(request('https'), trustedList)).toBe(true);
   });
 
   it('honours an https PUBLIC_URL as a TLS-terminating deployment', () => {
@@ -161,7 +162,7 @@ describe('isSecureRequest (AD-09) and trustProxy', () => {
 
   it('sets the Secure cookie attribute from the same check', () => {
     const trusted = ctxWith({ trustProxy: true });
-    expect(sessionCookieOptions(trusted, request('http', { 'x-forwarded-proto': 'https' })).secure).toBe(true);
+    expect(sessionCookieOptions(trusted, request('https')).secure).toBe(true);
     const untrusted = ctxWith({ trustProxy: false });
     expect(sessionCookieOptions(untrusted, request('http', { 'x-forwarded-proto': 'https' })).secure).toBe(false);
     expect(sessionCookieOptions(untrusted, request('https')).secure).toBe(true);

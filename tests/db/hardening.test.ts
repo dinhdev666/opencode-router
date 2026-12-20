@@ -61,8 +61,24 @@ describe('B-01: monotonic provider cooldown', () => {
 
     db.repo.recordProviderFailure('r', 400, 'bad request', 60_000);
     const row = db.repo.getProvider('r')!;
-    expect(row.cooldownUntil).toBeNull();
+    expect(row.cooldownUntil).not.toBeNull();
+    expect(row.cooldownUntil!).toBeGreaterThan(Date.now());
     expect(row.status).toBe('error');
+  });
+
+  it('B-02: a concurrent success does not erase an active cooldown', () => {
+    db.repo.createProvider({ id: 's', name: 's', baseUrl: 'http://x/v1', apiKey: 'k' });
+    db.repo.recordProviderFailure('s', 429, 'slow down', 60_000);
+    const until = db.repo.getProvider('s')!.cooldownUntil!;
+
+    db.repo.recordProviderSuccess('s', 12);
+    const row = db.repo.getProvider('s')!;
+    expect(row.cooldownUntil).toBe(until);
+    expect(row.status).toBe('cooldown');
+    expect(row.successCount).toBe(1);
+
+    db.repo.recordProviderSuccess('s', 15);
+    expect(db.repo.getProvider('s')!.cooldownUntil).toBe(until);
   });
 });
 
@@ -478,7 +494,7 @@ describe('A13: a newer data file keeps its schema version', () => {
  * create them, and the migration would have nothing to do).
  */
 const SCHEMA_SQL_V2 = SCHEMA_SQL.replace(
-  /revoked_at    INTEGER,\n  -- C3: per-key request budget[\s\S]*?allowed_models TEXT NOT NULL DEFAULT '\[\]'\n\);/,
+  /revoked_at    INTEGER,\n  -- C3: per-key request budget[\s\S]*?expires_at INTEGER\n\);/,
   'revoked_at    INTEGER\n);',
 );
 /** `PRAGMA table_info(api_keys)` column names. */
@@ -519,6 +535,7 @@ describe('C3: api_keys limits migrate an existing database (generation 3)', () =
       try {
         expect(apiKeyColumns(migrated)).toContain('rate_limit_rpm');
         expect(apiKeyColumns(migrated)).toContain('allowed_models');
+        expect(apiKeyColumns(migrated)).toContain('expires_at');
         expect(userVersionOf(migrated)).toBe(SCHEMA_VERSION);
 
         // Existing data survives untouched and picks up the documented defaults.
@@ -530,6 +547,7 @@ describe('C3: api_keys limits migrate an existing database (generation 3)', () =
           requestCount: 7,
           rateLimitRpm: 0,
           allowedModels: [],
+          expiresAt: null,
         });
         expect(repo.listApiKeys()).toHaveLength(1);
       } finally {

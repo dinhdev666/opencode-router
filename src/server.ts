@@ -12,6 +12,7 @@ import { surfaceForUrl } from './gateway/errors.js';
 import { rememberInlineScriptHashes, securityHeaders } from './gateway/security-headers.js';
 import { registerAdminRoutes } from './admin/index.js';
 import { resolveSession } from './admin/session.js';
+import { APP_VERSION } from './version.js';
 
 export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   const app = Fastify({
@@ -27,6 +28,9 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     routerOptions: { ignoreTrailingSlash: true },
   });
   ctx.logger = app.log;
+  ctx.events.setListenerErrorHandler((error, event) => {
+    app.log.warn({ err: error, event }, 'event listener threw');
+  });
 
   await app.register(fastifyCookie);
 
@@ -38,6 +42,48 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     for (const [name, value] of Object.entries(securityHeaders())) reply.header(name, value);
     if (request.url.startsWith('/admin/api/')) reply.header('cache-control', 'no-store');
     return payload;
+  });
+
+  // B-16: register the root error handler before every route/plugin. Registering it
+  // after `/health` and `/metrics` was observed to leave those routes on Fastify's
+  // default envelope, which echoed the raw SQLite/driver message to the client.
+  // The `/v1` and `/admin` scopes set their own handlers and still override this one.
+  app.setErrorHandler(async (error, request, reply) => {
+    if (error instanceof ApiError) {
+      // Authored errors carry client-safe text for both 4xx and any authored 5xx.
+      await reply.status(error.status).send(error.toJSON(surfaceForUrl(request.url)));
+      return;
+    }
+    const failure = error as Error & { statusCode?: number; code?: string };
+    const reported = failure.statusCode;
+    const status = typeof reported === 'number' && reported >= 400 && reported <= 599 ? reported : 500;
+    if (status >= 500) {
+      // Unexpected 5xx: detail stays in the server log, never in the response.
+      app.log.error({ err: error, url: request.url }, 'request failed');
+      if (request.url.startsWith('/v1/')) {
+        await reply
+          .status(status)
+          .send(
+            new ApiError('api_error', 'Internal server error.', {
+              status,
+              code: 'internal_error',
+            }).toJSON(surfaceForUrl(request.url)),
+          );
+        return;
+      }
+      await reply.status(status).send({
+        error: { message: 'Internal server error', code: 'internal_error' },
+      });
+      return;
+    }
+    const message = failure.message || 'Invalid request';
+    if (request.url.startsWith('/v1/')) {
+      await reply
+        .status(status)
+        .send(new ApiError('invalid_request_error', message).toJSON(surfaceForUrl(request.url)));
+      return;
+    }
+    await reply.status(status).send({ error: { message, code: failure.code ?? null } });
   });
 
   const webDist = ctx.config.webDistDir;
@@ -60,7 +106,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   app.get('/health', async () => ({
     status: 'ok',
     name: 'OpenCode Router',
-    version: '1.0.0',
+    version: APP_VERSION,
     uptimeMs: Date.now() - ctx.startedAt,
     startedAt: ctx.startedAt,
     providers: ctx.repo.listProviders().filter((provider) => provider.enabled).length,
@@ -180,26 +226,6 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       return;
     }
     await sendSpa(request, reply);
-  });
-
-  app.setErrorHandler(async (error, request, reply) => {
-    if (error instanceof ApiError) {
-      await reply.status(error.status).send(error.toJSON(surfaceForUrl(request.url)));
-      return;
-    }
-    const failure = error as Error & { statusCode?: number; code?: string };
-    const status = failure.statusCode ?? 500;
-    if (status >= 500) {
-      app.log.error({ err: error, url: request.url }, 'request failed');
-    }
-    const message = failure.message || 'Internal Server Error';
-    if (request.url.startsWith('/v1/')) {
-      await reply
-        .status(status)
-        .send(new ApiError(status >= 500 ? 'api_error' : 'invalid_request_error', message).toJSON(surfaceForUrl(request.url)));
-      return;
-    }
-    await reply.status(status).send({ error: { message, code: failure.code ?? null } });
   });
 
   return app;

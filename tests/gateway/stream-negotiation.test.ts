@@ -181,6 +181,28 @@ describe('deferred provider success and body-failure failover (G2)', () => {
     expect(await response.text()).toBe('data: {"id":"ok"}\n\n');
     expect(db.repo.getProvider('broken')!.failureCount).toBe(1);
   });
+
+  it('B-03: cools down a provider whose stream fails after the first forwarded frame', async () => {
+    const broken = await startUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"id":"partial"}\n\n');
+      setTimeout(() => res.socket?.destroy(), 30);
+    });
+    addProvider('broken-mid', broken.baseUrl, 1);
+    db.repo.setSetting('max_retries', '1');
+
+    const response = await gatewayFetch(CHAT, { method: 'POST', body: chatBody({ stream: true }) });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('"partial"');
+
+    const requestId = response.headers.get('x-opencode-router-request-id')!;
+    const row = logs().find((entry) => entry.id === requestId)!;
+    expect(row).toMatchObject({ status: 200, ok: false, errorCode: 'stream_error' });
+    const provider = db.repo.getProvider('broken-mid')!;
+    expect(provider.failureCount).toBe(1);
+    expect(provider.cooldownUntil).not.toBeNull();
+    expect(provider.cooldownUntil!).toBeGreaterThan(Date.now());
+  });
 });
 
 /* ------------------------------------------------------------------------- G5 */

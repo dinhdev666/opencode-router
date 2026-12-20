@@ -73,6 +73,36 @@ export function withEfforts(form: ModelForm, efforts: string[]): ModelForm {
   return { ...form, efforts, defaultEffort };
 }
 
+/** Mirrors the admin API's `optionalInt` model bounds: empty/null or a non-negative integer. */
+function numericFieldError(raw: string): string | undefined {
+  const value = raw.trim();
+  if (value === '') return undefined;
+  if (!/^\d+$/.test(value)) return 'Must be a non-negative whole number.';
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) return 'Must be a non-negative whole number.';
+  return undefined;
+}
+
+/**
+ * B-22: shared create/edit validation so the modal rejects the same negative, fractional
+ * and junk numeric values the admin API refuses instead of letting a save fail as a toast.
+ */
+export function validateModelDraft(draft: ModelForm, editing: boolean): Record<string, string> {
+  const next: Record<string, string> = {};
+  if (!editing && !draft.id.trim()) next.id = 'Model id is required, e.g. opencode/flint-40b-free';
+  const contextError = numericFieldError(draft.contextLength);
+  if (contextError) next.contextLength = contextError;
+  const outputError = numericFieldError(draft.maxOutputTokens);
+  if (outputError) next.maxOutputTokens = outputError;
+  if (draft.reasoningSupported && draft.efforts.length === 0) {
+    next.efforts = 'Pick at least one reasoning effort or disable reasoning.';
+  }
+  if (draft.reasoningSupported && draft.defaultEffort && !draft.efforts.includes(draft.defaultEffort)) {
+    next.defaultEffort = 'Pick a default effort from the supported list, or leave it on the provider default.';
+  }
+  return next;
+}
+
 /** Builds the create/PATCH body from the form; empty numeric fields become `null`, not 0. */
 export function buildPayload(draft: ModelForm): ModelPatch {
   const capabilities = {

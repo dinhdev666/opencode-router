@@ -14,6 +14,7 @@ import {
   seedDefaults,
 } from '../../src/core/seed.js';
 import { DEFAULT_SETTINGS, type Repo } from '../../src/db/repos.js';
+import { isValidScryptHash, verifyPassword } from '../../src/util/crypto.js';
 import { createTestDb, type TestDb } from '../helpers.js';
 
 let db: TestDb;
@@ -101,5 +102,49 @@ describe('legacy default migration', () => {
 
     expect(migrateLegacyDefaults(ctx()).sort()).toEqual(['auto_sync_models', 'log_retention_days']);
     expect(repo.getBool('auto_sync_models')).toBe(false);
+  });
+
+  it('B-04: does not rewrite a legacy value chosen explicitly after migration', () => {
+    for (const entry of LEGACY_DEFAULTS) repo.setSetting(entry.key, entry.from);
+    seedDefaults(ctx());
+    expect(migrations()).toHaveLength(LEGACY_DEFAULTS.length);
+
+    repo.setSetting('log_retention_days', '30');
+    repo.setSetting('auto_sync_models', 'true');
+    repo.setSetting('model_sync_interval_ms', '300000');
+    seedDefaults(ctx());
+
+    expect(repo.getSetting('log_retention_days')).toBe('30');
+    expect(repo.getSetting('auto_sync_models')).toBe('true');
+    expect(repo.getSetting('model_sync_interval_ms')).toBe('300000');
+    expect(migrations()).toHaveLength(LEGACY_DEFAULTS.length);
+  });
+});
+
+describe('newer schema safety (B-06)', () => {
+  it('does not delete settings or seed state when the database is newer than this build', () => {
+    db.repo.setSetting('future_release_setting', 'keep-me');
+    db.handle.db.exec('PRAGMA user_version = 99');
+
+    seedDefaults({ repo, config: { defaultDashboardPassword: '123456' }, db: db.handle } as unknown as AppContext);
+
+    expect(repo.getSetting('future_release_setting')).toBe('keep-me');
+    expect(repo.getSetting('dashboard_password_hash')).toBe('');
+    expect(db.handle.db.prepare("SELECT value FROM settings WHERE key = 'rotation_strategy'").get()).toBeUndefined();
+  });
+});
+
+describe('shipped default password warning basis (B-07)', () => {
+  it('does not treat a custom bootstrap password as the shipped default', () => {
+    const customCtx = {
+      repo,
+      config: { defaultDashboardPassword: 'a-strong-custom-password' },
+    } as unknown as AppContext;
+    seedDefaults(customCtx);
+    expect(repo.getSetting('dashboard_password_hash')).not.toBe('');
+    expect(isValidScryptHash(repo.getSetting('dashboard_password_hash')!)).toBe(true);
+    // The hash verifies the configured bootstrap password, not the shipped literal.
+    expect(verifyPassword('a-strong-custom-password', repo.getSetting('dashboard_password_hash')!)).toBe(true);
+    expect(verifyPassword('123456', repo.getSetting('dashboard_password_hash')!)).toBe(false);
   });
 });

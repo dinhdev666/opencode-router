@@ -52,8 +52,9 @@ for chat/responses/embeddings, Anthropic style `{"type":"error","error":{"type",
 | HTTP | `code` | Meaning |
 | --- | --- | --- |
 | 401 | `missing_api_key` | no `Authorization: Bearer`/`x-api-key` header (non-Bearer schemes count as missing) |
-| 401 | `no_api_key_configured` | no gateway key exists yet → create one in the dashboard |
+| 401 | `no_api_key_configured` | no usable gateway key exists (none created, or all are disabled/revoked/expired) → create one in the dashboard |
 | 401 | `invalid_api_key` | unknown, disabled or revoked key |
+| 401 | `key_expired` | the key is valid but its `expiresAt` deadline has passed (`expiresAt <= now`); the rejection still writes one Logs row. If no usable key exists at all (for example the only key expired), the active-key pre-check answers `no_api_key_configured` instead |
 | 429 | `too_many_requests` | authentication-failure throttle: this IP sent too many rejected requests (carries `Retry-After`; no Logs row is written) |
 | 429 | `rate_limit_exceeded` | the API key exhausted its configured per-minute request budget (carries `Retry-After`; one Logs row) |
 | 403 | `model_not_allowed` | the API key's model allowlist does not include the requested model (no provider attempt) |
@@ -99,6 +100,11 @@ Each gateway key can also carry a per-minute request budget and a model allowlis
 A key over its budget answers `429 rate_limit_exceeded` with `Retry-After`; a model outside its allowlist
 answers `403 model_not_allowed` before any provider is contacted. Both still write exactly one Logs row.
 
+**Key expiry.** A key created or edited with `expiresAt` (ISO timestamp or epoch ms; `null`/omitted means
+never expires) is rejected once `expiresAt <= Date.now()` with `401 key_expired`, message `This API key has
+expired.` Expired keys are not counted as active for readiness or bootstrap counts. Rotating a key keeps its
+expiry; a revoked key cannot be re-enabled or rotated (`409 key_revoked` on the admin API).
+
 **Parameter compatibility.** Some OpenAI-compatible providers reject a parameter they do not implement with
 `400` code `unsupported_parameter`. `prompt_cache_key` is a cache-routing hint that cannot change the model
 output, so when a provider rejects it **and you sent it**, the router drops exactly that field from the
@@ -125,6 +131,13 @@ and trace headers are forwarded through an allowlist. `anthropic-version: 2023-0
 the messages/count_tokens surfaces, and a streaming request without an `accept` header is forwarded as
 `text/event-stream`. Upstream redirects are refused (`redirect: 'manual'`): a `3xx` response is a fatal
 upstream error instead of being followed with the provider key.
+
+Upstream error `code` values are untrusted input: control characters are stripped, configured provider
+credentials and `Bearer`/`sk-`/`x-api-key`-shaped tokens are scrubbed, and the value is clamped to 128
+characters (an empty result becomes `null`) before it reaches the error envelope, `request_logs.error_code`
+or `request_attempts.error_code`. Upstream error messages are likewise clamped to 500 characters and
+scrubbed. Error bodies are read as a bounded prefix even when the provider declares an oversized
+`Content-Length`, so leading error detail survives without buffering the whole body.
 
 ---
 
@@ -293,7 +306,9 @@ request (successes and rejections alike).
  "startedAt":1765000000000,"providers":1,"models":12,"apiKeys":true}
 ```
 
-`uptimeMs` is the real process uptime (`now - startedAt`), not a placeholder.
+`uptimeMs` is the real process uptime (`now - startedAt`), not a placeholder. `version` is read at runtime
+from the repository's `package.json` (`APP_VERSION`), shared with admin bootstrap/session/settings and
+snapshot metadata; the release workflow requires the published tag to match that manifest version.
 
 ## Token usage accounting
 

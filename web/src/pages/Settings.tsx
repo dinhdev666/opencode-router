@@ -32,14 +32,26 @@ import { ReadinessChecklist } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useReadiness, setupSteps } from '../lib/readiness';
 import { useAuth } from '../lib/auth';
-import { api, extractErrorMessage, setUnauthorizedRedirectsSuspended, ADMIN_BASE } from '../lib/api';
-import { useDocumentTitle, useResource } from '../lib/hooks';
+import { ApiError, api, extractErrorMessage, setUnauthorizedRedirectsSuspended } from '../lib/api';
+import { useDebounced, useDocumentTitle, useResource } from '../lib/hooks';
 import { formatDateTime, formatDuration, formatNumber, formatUptime, titleCase } from '../lib/format';
 import { RelativeTime } from '../lib/relative-time.js';
-import { settingsValues, type SessionInfo, type SettingsImportResult, type SettingsSnapshot, type SettingsValues } from '../lib/types';
+import {
+  settingsValues,
+  type AuditQuery,
+  type DiagnosticCheck,
+  type DiagnosticsResponse,
+  type DiagnosticStatus,
+  type SessionInfo,
+  type SettingsImportResult,
+  type SettingsSnapshot,
+  type SettingsValues,
+} from '../lib/types';
 import { DEFAULTS, NUMERIC_SPECS, computeDirtyKeys, validateSettings } from '../lib/settings-form';
 import { sameValues, toDisplaySettings, toServerSettings } from '../lib/settings-units';
 import { downloadBlob } from '../lib/download.js';
+import { passwordChangeErrorField, transferErrorField } from '../lib/form-errors';
+import { summariseSyncResult } from '../lib/sync-summary';
 import {
   MAX_SNAPSHOT_BYTES,
   decodeSnapshotContent,
@@ -59,35 +71,6 @@ function isTrue(value: string | undefined): boolean {
 
 /* ------------------------------------------------ diagnostics panel (C-06, B-20) */
 
-type DiagnosticStatus = 'ok' | 'warn' | 'fail';
-
-interface DiagnosticCheck {
-  id: string;
-  status: DiagnosticStatus;
-  detail: string;
-}
-
-interface DiagnosticsPayload {
-  scheduler: {
-    running: boolean;
-    lastSyncAt: number | null;
-    lastSyncError: string | null;
-    nextSyncInMs: number | null;
-    lastRecoveryAt: number | null;
-  };
-  storage: {
-    dbPath: string;
-    walSizeBytes: number | null;
-    dbSizeBytes: number | null;
-    busyTimeoutMs: number | null;
-    logRows: number | null;
-    attemptRows: number | null;
-    sessionRows: number | null;
-    oldestLogTs: number | null;
-  };
-  checks: DiagnosticCheck[];
-}
-
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
 }
@@ -101,7 +84,7 @@ function asNumber(value: unknown): number | null {
  * or an unexpected body. Both must hide the panel rather than break the page, and an
  * unknown check status is downgraded to `warn` so it can never look healthy by accident.
  */
-function parseDiagnostics(payload: unknown): DiagnosticsPayload | null {
+function parseDiagnostics(payload: unknown): DiagnosticsResponse | null {
   const root = asRecord(payload);
   const scheduler = asRecord(root?.scheduler);
   const storage = asRecord(root?.storage);
@@ -189,6 +172,12 @@ function downloadSnapshotFile(text: string, filename: string): void {
   downloadBlob(new Blob([text], { type: 'application/json' }), filename);
 }
 
+function auditEpoch(value: string): number | undefined {
+  if (!value) return undefined;
+  const parsed = new Date(value).getTime();
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 export function SettingsPage(): ReactNode {
   useDocumentTitle('Settings · OpenCode Router');
   const toast = useToast();
@@ -196,17 +185,37 @@ export function SettingsPage(): ReactNode {
   const { bootstrap, refresh: refreshReadiness } = useReadiness();
   const { refresh: refreshAuth } = useAuth();
   const resource = useResource((signal) => api.settings.get(signal), []);
-  const audit = useResource((signal) => api.settings.audit(60, signal), []);
-  // C-06: optional endpoint. A 404 (older server) or any unexpected body yields null,
-  // which hides the panel instead of surfacing an error on the Settings page.
+  const [auditAction, setAuditAction] = useState('');
+  const [auditActor, setAuditActor] = useState('');
+  const [auditFrom, setAuditFrom] = useState('');
+  const [auditUntil, setAuditUntil] = useState('');
+  const [auditOffset, setAuditOffset] = useState(0);
+  const [auditExporting, setAuditExporting] = useState<'json' | 'csv' | null>(null);
+  const debouncedAuditAction = useDebounced(auditAction, 300);
+  const debouncedAuditActor = useDebounced(auditActor, 300);
+  const auditFilterQuery = useMemo<AuditQuery>(
+    () => ({
+      action: debouncedAuditAction.trim() || undefined,
+      actor: debouncedAuditActor.trim() || undefined,
+      since: auditEpoch(auditFrom),
+      until: auditEpoch(auditUntil),
+    }),
+    [debouncedAuditAction, debouncedAuditActor, auditFrom, auditUntil],
+  );
+  const auditLimit = 50;
+  const audit = useResource(
+    (signal) => api.settings.audit({ ...auditFilterQuery, limit: auditLimit, offset: auditOffset }, signal),
+    [JSON.stringify(auditFilterQuery), auditOffset],
+  );
+  // C-06/I-06: optional endpoint through the typed API layer. A 404 (older server) hides
+  // the panel; every other failure is surfaced with a Retry action instead of swallowed.
   const diagnostics = useResource(async (signal) => {
-    const response = await fetch(`${ADMIN_BASE}/diagnostics`, {
-      credentials: 'include',
-      headers: { accept: 'application/json' },
-      signal,
-    });
-    if (!response.ok) return null;
-    return parseDiagnostics((await response.json()) as unknown);
+    try {
+      return parseDiagnostics(await api.diagnostics(signal));
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 404) return null;
+      throw cause;
+    }
   }, []);
   const diagnosticsPayload = diagnostics.data;
 
@@ -215,7 +224,14 @@ export function SettingsPage(): ReactNode {
   const [confirmReload, setConfirmReload] = useState(false);
   const [saving, setSaving] = useState(false);
   const [passwordForm, setPasswordForm] = useState({ current: '', next: '', confirm: '' });
-  const [passwordError, setPasswordError] = useState<string | null>(null);
+  // B-22: field-level vs form-level errors are kept apart so a wrong current password no
+  // longer renders under "New password" (and only that field is marked invalid).
+  const [passwordErrors, setPasswordErrors] = useState<{
+    current?: string;
+    next?: string;
+    confirm?: string;
+    form?: string;
+  }>({});
   const [changingPassword, setChangingPassword] = useState(false);
   /** WEB-4: in-flight ref so a same-tick double submit cannot send two password changes. */
   const changingPasswordRef = useRef(false);
@@ -235,6 +251,7 @@ export function SettingsPage(): ReactNode {
   const [transferAction, setTransferAction] = useState<'export' | 'import' | null>(null);
   const [transferPassword, setTransferPassword] = useState('');
   const [transferError, setTransferError] = useState<string | null>(null);
+  const [transferFormError, setTransferFormError] = useState<string | null>(null);
   const [transferBusy, setTransferBusy] = useState(false);
   const [transferFile, setTransferFile] = useState<{ name: string; size: number; snapshot: SettingsSnapshot } | null>(null);
   const [transferParseError, setTransferParseError] = useState<string | null>(null);
@@ -333,12 +350,11 @@ export function SettingsPage(): ReactNode {
     // incorrect" right after a success because the first call already rotated it.
     if (changingPasswordRef.current) return;
     const { current, next, confirm } = passwordForm;
-    if (next.length < 4) {
-      setPasswordError('New password must be at least 4 characters.');
-      return;
-    }
-    if (next !== confirm) {
-      setPasswordError('The confirmation does not match.');
+    const nextErrors: { next?: string; confirm?: string } = {};
+    if (next.length < 4) nextErrors.next = 'New password must be at least 4 characters.';
+    if (next !== confirm) nextErrors.confirm = 'The confirmation does not match.';
+    if (Object.keys(nextErrors).length > 0) {
+      setPasswordErrors(nextErrors);
       return;
     }
     changingPasswordRef.current = true;
@@ -346,12 +362,13 @@ export function SettingsPage(): ReactNode {
     try {
       await api.settings.password(current, next);
       setPasswordForm({ current: '', next: '', confirm: '' });
-      setPasswordError(null);
+      setPasswordErrors({});
       refreshAuth();
       resource.refresh();
       toast.success('Password updated', 'Other dashboard sessions were invalidated.');
     } catch (cause) {
-      setPasswordError(extractErrorMessage(cause));
+      const message = extractErrorMessage(cause);
+      setPasswordErrors(passwordChangeErrorField(cause) === 'current' ? { current: message } : { form: message });
     } finally {
       changingPasswordRef.current = false;
       setChangingPassword(false);
@@ -447,15 +464,33 @@ export function SettingsPage(): ReactNode {
     try {
       const result = await api.models.sync();
       refreshReadiness();
-      toast.success(
-        'Model sync complete',
-        `${formatNumber(result.added)} added · ${formatNumber(result.updated)} updated · ${formatNumber(result.removed)} removed`,
-      );
+      // B-21: a 200 with failed providers / an unrecognized catalog is not a success.
+      const summary = summariseSyncResult(result);
+      toast[summary.tone](summary.title, summary.message);
     } catch (cause) {
       toast.error('Sync failed', extractErrorMessage(cause));
     } finally {
       syncingRef.current = false;
       setSyncing(false);
+    }
+  };
+
+  const exportAudit = async (format: 'json' | 'csv'): Promise<void> => {
+    setAuditExporting(format);
+    try {
+      const result = await api.settings.auditExport(format, auditFilterQuery);
+      if (result.truncated) {
+        toast.warning(
+          'Audit export truncated',
+          'Only the first 5000 matching entries were written — narrow the filters.',
+        );
+      } else {
+        toast.success('Audit export ready', result.filename);
+      }
+    } catch (cause) {
+      toast.error('Audit export failed', extractErrorMessage(cause));
+    } finally {
+      setAuditExporting(null);
     }
   };
 
@@ -465,6 +500,7 @@ export function SettingsPage(): ReactNode {
     setTransferAction(action);
     setTransferPassword('');
     setTransferError(null);
+    setTransferFormError(null);
     setTransferFile(null);
     setTransferParseError(null);
     setTransferConfirm('');
@@ -475,6 +511,7 @@ export function SettingsPage(): ReactNode {
     setTransferAction(null);
     setTransferPassword('');
     setTransferError(null);
+    setTransferFormError(null);
     setTransferFile(null);
     setTransferParseError(null);
     setTransferConfirm('');
@@ -514,6 +551,7 @@ export function SettingsPage(): ReactNode {
   const exportSnapshot = async (): Promise<void> => {
     setTransferBusy(true);
     setTransferError(null);
+    setTransferFormError(null);
     try {
       const result = await api.settings.exportSnapshot(transferPassword);
       // The server names the file; the body's `exportedAt` is only the fallback and is
@@ -523,7 +561,9 @@ export function SettingsPage(): ReactNode {
       closeTransfer();
       toast.success('Backup downloaded', `${filename} — store it somewhere safe.`);
     } catch (cause) {
-      setTransferError(extractErrorMessage(cause));
+      const message = extractErrorMessage(cause);
+      if (transferErrorField(cause) === 'password') setTransferError(message);
+      else setTransferFormError(message);
     } finally {
       setTransferBusy(false);
     }
@@ -534,6 +574,7 @@ export function SettingsPage(): ReactNode {
     if (!transferFile || !transferConfirmValid) return;
     setTransferBusy(true);
     setTransferError(null);
+    setTransferFormError(null);
     try {
       const result = await api.settings.importSnapshot(transferPassword, transferFile.snapshot);
       setTransferResult(result);
@@ -547,7 +588,9 @@ export function SettingsPage(): ReactNode {
           `${formatNumber(result.imported.apiKeys)} key(s) · ${formatNumber(result.imported.settings)} setting(s) restored`,
       );
     } catch (cause) {
-      setTransferError(extractErrorMessage(cause));
+      const message = extractErrorMessage(cause);
+      if (transferErrorField(cause) === 'password') setTransferError(message);
+      else setTransferFormError(message);
       return;
     } finally {
       setTransferBusy(false);
@@ -559,6 +602,11 @@ export function SettingsPage(): ReactNode {
 
   const steps = setupSteps(bootstrap);
   const counts = resource.data?.counts ?? {};
+  // I-06: "Refresh system info" also reloads diagnostics so both panels agree.
+  const refreshSystem = (): void => {
+    resource.refresh();
+    diagnostics.refresh();
+  };
   // An empty check list must not summarise as healthy.
   const diagnosticsWorst: DiagnosticStatus | null =
     diagnosticsPayload && diagnosticsPayload.checks.length > 0
@@ -942,36 +990,52 @@ export function SettingsPage(): ReactNode {
               <p className="hint">No dashboard password is stored yet — the built-in default is active until you change it.</p>
             ) : null}
             <div className="space-y-3">
-              <Field label="Current password" htmlFor="pw-current" required>
+              <Field label="Current password" htmlFor="pw-current" required error={passwordErrors.current}>
                 <TextInput
                   id="pw-current"
                   type="password"
                   autoComplete="current-password"
                   value={passwordForm.current}
-                  onChange={(event) => setPasswordForm({ ...passwordForm, current: event.target.value })}
+                  invalid={Boolean(passwordErrors.current)}
+                  onChange={(event) => {
+                    setPasswordForm({ ...passwordForm, current: event.target.value });
+                    setPasswordErrors((current) => ({ ...current, current: undefined, form: undefined }));
+                  }}
                 />
               </Field>
               <div className="grid gap-3 sm:grid-cols-2">
-                <Field label="New password" htmlFor="pw-next" required error={passwordError}>
+                <Field label="New password" htmlFor="pw-next" required error={passwordErrors.next}>
                   <TextInput
                     id="pw-next"
                     type="password"
                     autoComplete="new-password"
                     value={passwordForm.next}
-                    invalid={Boolean(passwordError)}
-                    onChange={(event) => setPasswordForm({ ...passwordForm, next: event.target.value })}
+                    invalid={Boolean(passwordErrors.next)}
+                    onChange={(event) => {
+                      setPasswordForm({ ...passwordForm, next: event.target.value });
+                      setPasswordErrors((current) => ({ ...current, next: undefined, form: undefined }));
+                    }}
                   />
                 </Field>
-                <Field label="Confirm new password" htmlFor="pw-confirm" required>
+                <Field label="Confirm new password" htmlFor="pw-confirm" required error={passwordErrors.confirm}>
                   <TextInput
                     id="pw-confirm"
                     type="password"
                     autoComplete="new-password"
                     value={passwordForm.confirm}
-                    onChange={(event) => setPasswordForm({ ...passwordForm, confirm: event.target.value })}
+                    invalid={Boolean(passwordErrors.confirm)}
+                    onChange={(event) => {
+                      setPasswordForm({ ...passwordForm, confirm: event.target.value });
+                      setPasswordErrors((current) => ({ ...current, confirm: undefined, form: undefined }));
+                    }}
                   />
                 </Field>
               </div>
+              {passwordErrors.form ? (
+                <p className="field-error" role="alert">
+                  {passwordErrors.form}
+                </p>
+              ) : null}
               <Button
                 variant="secondary"
                 icon={<ShieldCheck className="h-3.5 w-3.5" aria-hidden />}
@@ -1085,7 +1149,7 @@ export function SettingsPage(): ReactNode {
               label="Refresh system info"
               size="sm"
               icon={<RefreshCw className="h-3.5 w-3.5" />}
-              onClick={resource.refresh}
+              onClick={refreshSystem}
             />
           }
         >
@@ -1214,6 +1278,23 @@ export function SettingsPage(): ReactNode {
             </div>
           </div>
         </SectionCard>
+      ) : diagnostics.error ? (
+        <SectionCard
+          className="mb-4"
+          title="Diagnostics"
+          description="Server self-checks, scheduler state and storage facts"
+          icon={<Activity className="h-4 w-4" aria-hidden />}
+          action={
+            <IconButton
+              label="Refresh diagnostics"
+              size="sm"
+              icon={<RefreshCw className={`h-3.5 w-3.5 ${diagnostics.refreshing ? 'spin' : ''}`} />}
+              onClick={diagnostics.refresh}
+            />
+          }
+        >
+          <ErrorNote message={diagnostics.error.message} onRetry={diagnostics.refresh} />
+        </SectionCard>
       ) : null}
 
       {/* Backup & restore: both directions are password-gated by the admin API, so the
@@ -1278,50 +1359,159 @@ export function SettingsPage(): ReactNode {
 
       <SectionCard
         title="Audit log"
-        description="Every mutating dashboard action"
+        description={`Every mutating dashboard action${audit.data ? ` · ${formatNumber(audit.data.total)} matching` : ''}`}
         icon={<ScrollText className="h-4 w-4" aria-hidden />}
         bodyClassName="p-0"
         action={
-          <IconButton label="Refresh audit log" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={audit.refresh} />
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<Download className="h-3.5 w-3.5" aria-hidden />}
+              loading={auditExporting === 'json'}
+              disabled={auditExporting !== null}
+              onClick={() => void exportAudit('json')}
+            >
+              JSON
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<Download className="h-3.5 w-3.5" aria-hidden />}
+              loading={auditExporting === 'csv'}
+              disabled={auditExporting !== null}
+              onClick={() => void exportAudit('csv')}
+            >
+              CSV
+            </Button>
+            <IconButton label="Refresh audit log" size="sm" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={audit.refresh} />
+          </div>
         }
       >
+        <div className="grid gap-3 border-b p-4 md:grid-cols-2 xl:grid-cols-4" style={{ borderColor: 'var(--border)' }}>
+          <Field label="Action prefix" htmlFor="audit-action">
+            <TextInput
+              id="audit-action"
+              mono
+              placeholder="provider."
+              value={auditAction}
+              onChange={(event) => {
+                setAuditAction(event.target.value);
+                setAuditOffset(0);
+              }}
+            />
+          </Field>
+          <Field label="Actor" htmlFor="audit-actor">
+            <TextInput
+              id="audit-actor"
+              mono
+              placeholder="session:…"
+              value={auditActor}
+              onChange={(event) => {
+                setAuditActor(event.target.value);
+                setAuditOffset(0);
+              }}
+            />
+          </Field>
+          <Field label="From" htmlFor="audit-from">
+            <TextInput
+              id="audit-from"
+              type="datetime-local"
+              value={auditFrom}
+              onChange={(event) => {
+                setAuditFrom(event.target.value);
+                setAuditOffset(0);
+              }}
+            />
+          </Field>
+          <Field label="Until" htmlFor="audit-until">
+            <TextInput
+              id="audit-until"
+              type="datetime-local"
+              value={auditUntil}
+              onChange={(event) => {
+                setAuditUntil(event.target.value);
+                setAuditOffset(0);
+              }}
+            />
+          </Field>
+        </div>
+        {audit.error ? <ErrorNote className="m-4" message={audit.error.message} onRetry={audit.refresh} /> : null}
         {audit.loading && !audit.data ? (
-          <SkeletonTable rows={5} cols={4} />
+          <SkeletonTable rows={5} cols={5} />
         ) : (audit.data?.items ?? []).length === 0 ? (
-          <EmptyState icon={<ScrollText className="h-5 w-5" aria-hidden />} title="No audit entries yet" description="Creating keys, editing providers and changing settings are recorded here." />
+          <EmptyState
+            icon={<ScrollText className="h-5 w-5" aria-hidden />}
+            title={
+              auditAction || auditActor || auditFrom || auditUntil
+                ? 'No matching audit entries'
+                : 'No audit entries yet'
+            }
+            description={
+              auditAction || auditActor || auditFrom || auditUntil
+                ? 'Widen or clear the audit filters to see more history.'
+                : 'Creating keys, editing providers and changing settings are recorded here.'
+            }
+          />
         ) : (
-          <div className="table-wrap max-h-[420px]">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Actor</th>
-                  <th>Action</th>
-                  <th>Target</th>
-                  <th>Detail</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(audit.data?.items ?? []).map((item) => (
-                  <tr key={item.id}>
-                    <td className="whitespace-nowrap t-muted num" title={formatDateTime(item.ts)}>
-                      <RelativeTime ts={item.ts} intervalMs={60_000} />
-                    </td>
-                    <td>
-                      <Pill tone="neutral">{item.actor}</Pill>
-                    </td>
-                    <td className="mono t-fg">{item.action}</td>
-                    <td className="mono t-muted">{item.target ?? '—'}</td>
-                    <td className="t-subtle">
-                      <span className="line-clamp-1" title={item.detail ?? undefined}>
-                        {item.detail ?? '—'}
-                      </span>
-                    </td>
+          <>
+            <div className="table-wrap max-h-[420px]">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Actor</th>
+                    <th>Action</th>
+                    <th>Target</th>
+                    <th>Detail</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {(audit.data?.items ?? []).map((item) => (
+                    <tr key={item.id}>
+                      <td className="whitespace-nowrap t-muted num" title={formatDateTime(item.ts)}>
+                        <RelativeTime ts={item.ts} intervalMs={60_000} />
+                      </td>
+                      <td>
+                        <Pill tone="neutral">{item.actor}</Pill>
+                      </td>
+                      <td className="mono t-fg">{item.action}</td>
+                      <td className="mono t-muted">{item.target ?? '—'}</td>
+                      <td className="t-subtle">
+                        <span className="line-clamp-1" title={item.detail ?? undefined}>
+                          {item.detail ?? '—'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex items-center justify-between gap-3 border-t px-4 py-3" style={{ borderColor: 'var(--border)' }}>
+              <span className="hint">
+                Page {Math.floor(auditOffset / auditLimit) + 1} of{' '}
+                {Math.max(1, Math.ceil((audit.data?.total ?? 0) / auditLimit))}
+              </span>
+              <div className="flex gap-1.5">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={auditOffset === 0}
+                  onClick={() => setAuditOffset((value) => Math.max(0, value - auditLimit))}
+                >
+                  Previous
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={auditOffset + auditLimit >= (audit.data?.total ?? 0)}
+                  onClick={() => setAuditOffset((value) => value + auditLimit)}
+                >
+                  Next
+                </Button>
+              </div>
+            </div>
+          </>
         )}
       </SectionCard>
 
@@ -1417,6 +1607,17 @@ export function SettingsPage(): ReactNode {
             </p>
           </div>
 
+          {transferFormError ? (
+            <div
+              className="flex items-start gap-2.5 rounded-xl border px-3.5 py-3"
+              style={{ borderColor: 'var(--err-border)', background: 'var(--err-bg)' }}
+              role="alert"
+            >
+              <TriangleAlert className="mt-0.5 h-4 w-4 flex-none" style={{ color: 'var(--err)' }} aria-hidden />
+              <p className="text-[12.5px] t-muted">{transferFormError}</p>
+            </div>
+          ) : null}
+
           <Field
             label="Dashboard password"
             htmlFor="transfer-password"
@@ -1433,6 +1634,7 @@ export function SettingsPage(): ReactNode {
               onChange={(next) => {
                 setTransferPassword(next);
                 setTransferError(null);
+                setTransferFormError(null);
               }}
             />
           </Field>

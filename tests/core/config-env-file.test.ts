@@ -108,6 +108,46 @@ describe('TRUST_PROXY default (T15)', () => {
     setEnv('TRUST_PROXY', '10.0.0.0/8, 127.0.0.1');
     expect(loadConfig().trustProxy).toEqual(['10.0.0.0/8', '127.0.0.1']);
   });
+
+  it('rejects numeric hop counts and malformed proxy entries instead of misinterpreting them', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+    for (const value of ['1', '2', '127.0.0.1/999', 'not-an-ip']) {
+      setEnv('TRUST_PROXY', value);
+      expect(() => loadConfig(), value).toThrow(/TRUST_PROXY/);
+    }
+  });
+});
+
+describe('bootstrap password, secret and public URL validation (B-07)', () => {
+  it('treats empty or whitespace DASHBOARD_PASSWORD as unset and trims a custom value', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+    setEnv('DASHBOARD_PASSWORD', '   ');
+    expect(loadConfig().defaultDashboardPassword).toBe('123456');
+    setEnv('DASHBOARD_PASSWORD', '  custom-secret  ');
+    expect(loadConfig().defaultDashboardPassword).toBe('custom-secret');
+  });
+
+  it('trims ROUTER_SECRET and treats whitespace-only as unset', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+    setEnv('ROUTER_SECRET', '   ');
+    expect(loadConfig().secret).toBe('');
+    setEnv('ROUTER_SECRET', '  env-secret  ');
+    expect(loadConfig().secret).toBe('env-secret');
+  });
+
+  it('validates PUBLIC_URL and normalizes empty to null', () => {
+    const dir = tempDir();
+    setEnv('DATA_DIR', dir);
+    setEnv('PUBLIC_URL', '   ');
+    expect(loadConfig().publicUrl).toBeNull();
+    setEnv('PUBLIC_URL', 'https://router.example.com');
+    expect(loadConfig().publicUrl).toBe('https://router.example.com');
+    setEnv('PUBLIC_URL', 'ftp://router.example.com');
+    expect(() => loadConfig()).toThrow(/PUBLIC_URL/);
+  });
 });
 
 describe('strict integer env parsing (P12(3))', () => {

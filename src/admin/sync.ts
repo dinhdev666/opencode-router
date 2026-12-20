@@ -10,11 +10,13 @@ import { upstreamErrorFrom } from '../util/errors.js';
 import { extractModels, type NormalizedModel } from '../util/models.js';
 import {
   ERROR_BODY_MAX_BYTES,
+  redactUrl,
   readJsonBody,
   readTruncatedText,
   upstreamFetch,
 } from '../util/upstream.js';
 import { HttpError, assertPublicProviderUrl, audit } from './util.js';
+import { currentConfigGeneration } from './config-generation.js';
 
 const SYNC_TIMEOUT_MS = 20_000;
 
@@ -142,7 +144,9 @@ export async function runProviderSyncRoute(
 
 /** Detailed upstream error text; kept for logs only, never sent to clients. */
 function errorMessageFrom(status: number, body: string, baseUrl: string, secrets: readonly string[] = []): string {
-  return upstreamErrorFrom(status, body, baseUrl, secrets).message;
+  // B-30: a provider URL with a query-string token must not reach server logs through
+  // the default upstream error text.
+  return upstreamErrorFrom(status, body, redactUrl(baseUrl), secrets).message;
 }
 
 /** GETs `{baseUrl}/models` and reports success, latency and parsed models. */
@@ -235,8 +239,9 @@ export function recordProbeSuccess(
   latencyMs: number,
   status: number,
 ): void {
-  ctx.repo.recordProviderSuccess(providerId, latencyMs);
-  ctx.events.emitProvider({ providerId, state: 'ok', status, message: null, ts: Date.now() });
+  if (ctx.repo.recordProviderSuccess(providerId, latencyMs)) {
+    ctx.events.emitProvider({ providerId, state: 'ok', status, message: null, ts: Date.now() });
+  }
 }
 
 /** Persists a failed probe (counters + cooldown) and announces the new state. */
@@ -287,6 +292,22 @@ class SyncProbeFailure extends Error {
 }
 
 /**
+ * B-13: the probe round-trip outlived the provider/catalog it was started for (delete
+ * or snapshot import). No catalog row or sync setting was written; the route reports a
+ * deterministic 409 instead of a misleading success.
+ */
+export class ConfigChangedError extends HttpError {
+  constructor() {
+    super(
+      409,
+      'config_changed',
+      'Provider configuration changed while syncing models; nothing was written',
+    );
+    this.name = 'ConfigChangedError';
+  }
+}
+
+/**
  * Probes a stored provider and persists the outcome (status counters, cooldown
  * and the `provider:update` SSE event) so the dashboard reflects reality.
  *
@@ -332,12 +353,19 @@ async function syncProviderModels(ctx: AppContext, provider: ProviderRow): Promi
   // here too (a legacy row may predate the guard, the scheduler calls this directly).
   assertPublicProviderUrl(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
 
+  // B-13: capture the catalog generation before the awaited probe. Both the provider
+  // row and this token are re-checked inside the write transaction below.
+  const generationAtStart = currentConfigGeneration();
+  const configChanged = (): boolean =>
+    currentConfigGeneration() !== generationAtStart || ctx.repo.getProvider(provider.id) === null;
+
   const probe = await probeProvider(
     { baseUrl: provider.baseUrl, apiKey: provider.apiKey },
     SYNC_TIMEOUT_MS,
     probeMaxBytes(ctx),
   );
   if (!probe.ok) {
+    if (configChanged()) throw new ConfigChangedError();
     ctx.logger?.warn?.(
       { providerId: provider.id, status: probe.status, detail: probe.detail },
       'provider model sync probe failed',
@@ -350,6 +378,7 @@ async function syncProviderModels(ctx: AppContext, provider: ProviderRow): Promi
     throw new SyncProbeFailure(probe, provider.id, provider.name);
   }
 
+  if (configChanged()) throw new ConfigChangedError();
   if (!probe.catalogLocated) {
     // AD-16: a 2xx without a model array (`{}`, HTML, `{data:null}`) is a failed sync,
     // not an empty catalog: keep every row and leave `models_synced_at` untouched.
@@ -373,6 +402,9 @@ async function syncProviderModels(ctx: AppContext, provider: ProviderRow): Promi
   // OPT-10: the caller already holds the row snapshot, so each upsert skips its own
   // `getModel`; the whole write set is one transaction (no partially synced catalog).
   const counts = ctx.repo.transaction(() => {
+    // Re-check inside the synchronous transaction: a delete/import that completed
+    // during the probe must win, and a deleted provider must never gain ghost models.
+    if (configChanged()) throw new ConfigChangedError();
     const existing = ctx.repo.listModels();
     const byId = new Map(existing.map((model) => [model.id, model]));
     const upstreamIds = new Set<string>();
@@ -460,6 +492,7 @@ export async function syncAllEnabledProviders(
   ctx: AppContext,
   options: { concurrency?: number } = {},
 ): Promise<SyncAllResult> {
+  const generationAtStart = currentConfigGeneration();
   const providers = ctx.repo.listProviders().filter((provider) => provider.enabled);
   const concurrency = Math.max(
     1,
@@ -534,8 +567,10 @@ export async function syncAllEnabledProviders(
   // A single enabled provider keeps the existing `models_sync_provider_id` semantics
   // (written by `syncProviderModels` itself). With several providers no single id is
   // meaningful, so the stamp is refreshed and the provider attribution cleared.
-  if (providers.length > 1 && succeeded.length > 0) {
+  if (providers.length > 1 && succeeded.length > 0 && currentConfigGeneration() === generationAtStart) {
     ctx.repo.transaction(() => {
+      // B-13: an import that landed while the workers ran owns the restored sync stamps.
+      if (currentConfigGeneration() !== generationAtStart) return;
       ctx.repo.setSetting(SETTING_MODELS_SYNCED_AT, String(syncedAt));
       ctx.repo.setSetting(SETTING_MODELS_SYNC_PROVIDER_ID, succeeded.length === 1 ? succeeded[0]!.providerId : '');
     });

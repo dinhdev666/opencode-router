@@ -105,25 +105,27 @@ export function RankedBars({
     <ul className="space-y-2.5">
       {data.map((datum, index) => (
         <li key={`${datum.label}-${index}`}>
-          <button
-            type="button"
-            className="w-full rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-[var(--accent-soft)] disabled:cursor-default"
-            disabled={true}
-          >
+          {/* I-06: ranked bars are data, not actions — plain semantic list content avoids
+              unfocusable disabled buttons and the misleading "button, unavailable" announcement. */}
+          <div className="w-full rounded-lg px-1.5 py-1 text-left">
             <div className="flex items-baseline justify-between gap-3">
               <span className="min-w-0 truncate text-[12.5px] t-fg" title={datum.label}>
                 {datum.label}
               </span>
               <span className="flex-none text-[12px] t-muted num">{formatValue(datum.value)}</span>
             </div>
-            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full" style={{ background: 'var(--accent-soft)' }}>
+            <div
+              className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full"
+              style={{ background: 'var(--accent-soft)' }}
+              aria-hidden
+            >
               <div
                 className="h-full rounded-full transition-[width] duration-500"
                 style={{ width: `${(datum.value / max) * 100}%`, background: toneColor[datum.tone ?? 'accent'] }}
               />
             </div>
             {datum.hint ? <p className="hint mt-1">{datum.hint}</p> : null}
-          </button>
+          </div>
         </li>
       ))}
     </ul>

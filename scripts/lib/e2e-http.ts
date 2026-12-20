@@ -24,18 +24,27 @@ export const E2E_REQUEST_TIMEOUT_MS = ((): number => {
 })();
 
 /**
- * Parses a TCP port from the environment. `Number('abc')` is `NaN`, which used to boot
+ * Parses a TCP port from a raw override. `Number('abc')` is `NaN`, which used to boot
  * the server/mock with `PORT=NaN` and fail with a confusing readiness timeout instead of
- * naming the bad override (T17). Exported so the validation is unit-testable.
+ * naming the bad override (T17). Shared by the env knobs (`portFromEnv`) and CLI args
+ * (`--port`, `--mockPort`, `--cdpPort` in `scripts/screenshots.ts`) so every harness
+ * rejects a bad port the same way, naming the knob.
  */
-export function portFromEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
+export function parsePort(name: string, raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw.trim().length === 0) return fallback;
-  const parsed = Number(raw.trim());
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65_535) {
+  const text = raw.trim();
+  // Digits only: `Number('1e3')`/`Number('0x10')` are integers too, and accepting them
+  // would let a typo silently pick an unexpected port instead of naming the bad knob.
+  const parsed = Number(text);
+  if (!/^\d+$/.test(text) || !Number.isInteger(parsed) || parsed < 1 || parsed > 65_535) {
     throw new Error(`${name} must be a port number, got "${raw}"`);
   }
   return parsed;
+}
+
+/** Parses a validated TCP port from the environment; see `parsePort`. */
+export function portFromEnv(name: string, fallback: number): number {
+  return parsePort(name, process.env[name], fallback);
 }
 
 /**

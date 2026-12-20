@@ -41,23 +41,25 @@ pnpm install               # install dependencies (Node 22+, pnpm 10+; see .nvmr
 pnpm dev                   # API with watch (port 20125, serves web/dist)
 pnpm dev:web               # dashboard dev server (proxies /admin, /v1 and /health)
 pnpm verify                # one local gate mirroring CI (typecheck → test → check:docs → check:env-example → self-tests → lint:commits → build → smoke → test:e2e)
-pnpm verify --fast         # same gate without build + test:e2e (pre-commit loop; `smoke` prints SKIP without dist/)
+pnpm verify --fast         # same gate without build + test:e2e (pre-commit loop; `smoke` prints SKIP without dist/ and is skipped when dist/ is older than src/)
 pnpm typecheck             # server + web + tests/scripts type checks (tsconfig.test.json)
 pnpm test                  # vitest unit suite
 pnpm check:docs            # doc-drift check: env vars, routes, settings vs docs/SPEC.md + docs/API.md + .env.example
-pnpm check:env-example     # .env.example ↔ src/config.ts parity + documented-default comparison
-pnpm test:e2e              # full acceptance: real server + deterministic mock upstreams
+pnpm check:env-example     # .env.example ↔ every env var read under src/** parity + documented-default comparison
+pnpm test:e2e              # full acceptance: real server + deterministic mock upstreams (pretest:e2e builds the dashboard first)
 pnpm test:live             # smoke test against a real provider (skips on upstream 429)
-pnpm build                 # tsc -> dist/ and vite -> web/dist/
+pnpm build                 # clean dist/, tsc -p tsconfig.build.json (src/** only) -> dist/, vite -> web/dist/
 pnpm start                 # run the compiled server (node dist/src/index.js)
 pnpm smoke                 # boot dist/src/index.js on a free port: /health, /dashboard → /login, clean SIGTERM
 pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check; fails (not SKIP) without Chrome
 ```
 
 `pnpm verify` spawns each stage as its own process-group leader and forwards `SIGINT`/`SIGTERM` to the whole
-group (escalating to `SIGKILL` after a grace period) while waiting for it to exit, so Ctrl-C cannot leave an
-e2e server or a mock upstream on the fixed ports. The `lint:commits` stage prints an explicit SKIP (exit 0)
-when the checkout has no `origin/main` ref and fails on any real violation.
+group (escalating to `SIGKILL` after a grace period) and keeps that escalation armed after the leader exits
+until every process in the group is gone, so Ctrl-C cannot leave an e2e server or a mock upstream on the fixed
+ports. In `--fast`, `smoke` is skipped when `dist/src/index.js` is older than any `src/**` file or build config.
+The `lint:commits` stage prints an explicit SKIP (exit 0) when the checkout has no `origin/main` ref and fails
+on any real violation.
 
 Negative self-tests (they build throw-away fixtures and must reject every bad case; CI runs
 them in the `Lint & test` job):
@@ -75,7 +77,8 @@ node scripts/checks/check-commit-messages.mjs --self-test-invert "bad type via -
 
 `--self-test-invert <case>` deliberately flips one case's expectation, so it must exit
 non-zero with `[inverted expectation]` in the output — that proves the self-test is able to
-fail. An unknown case name (a typo) fails and prints the valid names instead of passing.
+fail. An unknown case name (a typo) fails and prints the valid names instead of passing. Fixture floors are
+docs 20, env 7 and commits 13 cases; every expected case name must register and run.
 
 Commit linting locally:
 
@@ -108,6 +111,7 @@ Every knob read by a script (this list is complete; defaults in parentheses):
 | `scripts/live-check.ts` | `LIVE_REQUEST_TIMEOUT_MS` (60000) | Per-request deadline for the live check |
 | `scripts/screenshots.ts` | `CHROME_PATH` | Chrome/Chromium binary (default: the macOS Chrome path) |
 | `scripts/checks/check-commit-messages.mjs` | `PR_TITLE` (unset) | PR title linted alongside the commits (set by CI from `github.event.pull_request.title`) |
+| `scripts/checks/check-commit-messages.mjs` | `PR_BODY` (unset) | PR body checked for a `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer when the PR title uses `!`; a missing body counts as no footer (set by CI from `github.event.pull_request.body`) |
 | `web/vite.config.ts` | `OKR_API_TARGET` (`http://127.0.0.1:20125`) | Dev proxy target for `/admin`, `/v1` and `/health`; preview proxies `/admin` and `/v1` (`pnpm dev:web`). Never read by `src/**`, so it is not a server env var and is absent from `.env.example` |
 
 `scripts/screenshots.ts` flags: `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193),
@@ -129,10 +133,12 @@ Before opening a PR run `pnpm verify` (or at least
 | `src/util/` | crypto, errors, upstream fetch, SSE, model normalization |
 | `src/gateway/` | `/v1/*` auth, rotation, pass-through proxy (`proxy.ts`, `payload-rewrite.ts`, `model-affinity.ts`), `/v1/models` |
 | `src/admin/` | `/admin/api/*` (auth, providers, models, keys, logs, settings), scheduler |
+| `src/version.ts` | `APP_VERSION` read from `package.json` for `/health`, admin responses and snapshots |
 | `web/` | React 19 + Tailwind dashboard (Vite root, builds to `web/dist`) |
 | `scripts/` | harnesses (`e2e.ts`, `live-check.ts`, `mock-upstream.ts`, `screenshots.ts`, `smoke-dist.ts`), the `verify.ts` gate |
 | `scripts/lib/` | shared harness/checker helpers (`e2e-http.ts`, `harness.ts`, `self-test.ts`) |
-| `scripts/checks/` | the enforcement checkers: doc drift (`check-docs.ts`), `.env.example` parity (`check-env-example.ts`), commit messages (`check-commit-messages.mjs`) |
+| `scripts/checks/` | the enforcement checkers: doc drift (`check-docs.ts`), `.env.example` parity (`check-env-example.ts`), commit messages (`check-commit-messages.mjs`), release tag selection (`highest-stable-tag.mjs`) |
+| `tsconfig.build.json` | server-only build project (`src/**`); used by `pnpm build` and the Dockerfile, while `tsconfig.test.json` still typechecks tests/scripts |
 | `tests/` | vitest unit tests grouped by area (`admin/`, `gateway/`, `web/`, `db/`, `util/`, `core/`, `repo/`); shared fixtures in `helpers.ts`, shared harnesses in `support/` |
 | `docs/` | `SPEC.md` (contract), `API.md` (gateway reference), screenshots |
 | `.github/workflows/` | CI |
@@ -144,7 +150,7 @@ Before opening a PR run `pnpm verify` (or at least
 - Errors returned to clients must use the surface-appropriate shape
   (`ApiError.toJSON(surface)`); never leak stack traces.
 - UI: follow the existing glassmorphism design system (Tailwind tokens in
-  `web/src/styles.css`), Lucide icons, Inter font, dark/light parity. Keep UI copy and
+  `web/src/styles.css`), Lucide icons, Inter font, system/light/dark parity. Keep UI copy and
   code comments in English.
 - Comments explain *why*, not *what*.
 
@@ -167,7 +173,9 @@ and is written to `main` verbatim by the squash merge, so it is always linted ag
 pushes to `main` as well as PRs. An explicitly supplied base/head range that contains zero commits fails
 instead of passing an empty check, and a lone positional revision is rejected instead of being silently
 dropped. Without an `origin/main` ref the no-argument range prints an explicit SKIP (exit 0); `--single`
-combined with positional revisions is an error.
+combined with positional revisions is an error. A `!` subject requires a `BREAKING CHANGE:`/`BREAKING-CHANGE:`
+footer in the commit body; for a PR title the footer must be in the PR body (`PR_BODY`), and a missing body
+counts as empty.
 
 ## PR workflow
 

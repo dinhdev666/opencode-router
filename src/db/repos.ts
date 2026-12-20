@@ -138,6 +138,16 @@ export interface LogQuery {
   until?: number | null;
 }
 
+/** F-03: bounded audit-log query shared by the admin listing and export routes. */
+export interface AuditQuery {
+  action?: string | null;
+  actor?: string | null;
+  since?: number | null;
+  until?: number | null;
+  limit?: number;
+  offset?: number;
+}
+
 export interface StatsOverview {
   windowMs: number;
   totals: {
@@ -280,6 +290,19 @@ export class Repo {
     return removed;
   }
 
+  /** Small key/value metadata table used for one-time boot migrations. */
+  getSchemaMeta(key: string): string | null {
+    const row = this.stmt('SELECT value FROM schema_meta WHERE key = ?').get(key) as Row | undefined;
+    return row ? String(row.value) : null;
+  }
+
+  setSchemaMeta(key: string, value: string): void {
+    this.stmt(
+      `INSERT INTO schema_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(key, value);
+  }
+
   /**
    * Settings backup restore (admin export/import). Replaces settings, providers, models
    * and API keys with the snapshot inside one transaction; request logs, audit rows and
@@ -347,8 +370,8 @@ export class Repo {
 
       const insertKey = this.stmt(
         `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count,
-           last_used_at, created_at, revoked_at, rate_limit_rpm, allowed_models)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           last_used_at, created_at, revoked_at, rate_limit_rpm, allowed_models, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const key of data.apiKeys) {
         insertKey.run(
@@ -367,6 +390,7 @@ export class Repo {
           // restore that is otherwise valid.
           key.rateLimitRpm ?? 0,
           JSON.stringify(key.allowedModels ?? []),
+          key.expiresAt ?? null,
         );
       }
 
@@ -526,12 +550,28 @@ export class Repo {
     });
   }
 
-  recordProviderSuccess(id: string, latencyMs: number): void {
+  /**
+   * Records a completed upstream success. B-02: an in-flight success must not erase a
+   * newer cooldown recorded by another request, so status/cooldown/lastError are only
+   * cleared when the stored cooldown is absent or already elapsed. Returns true when the
+   * provider is healthy after the update (the caller can emit a state transition).
+   */
+  recordProviderSuccess(id: string, latencyMs: number): boolean {
+    const now = Date.now();
     this.stmt(
-        `UPDATE providers SET status='ok', cooldown_until=NULL, last_error=NULL, last_checked_at=?,
-           last_latency_ms=?, success_count=success_count+1, updated_at=? WHERE id=?`,
+        `UPDATE providers SET
+           success_count = success_count + 1,
+           last_latency_ms = ?,
+           last_checked_at = ?,
+           updated_at = ?,
+           status = CASE WHEN cooldown_until IS NOT NULL AND cooldown_until > ? THEN status ELSE 'ok' END,
+           cooldown_until = CASE WHEN cooldown_until IS NOT NULL AND cooldown_until > ? THEN cooldown_until ELSE NULL END,
+           last_error = CASE WHEN cooldown_until IS NOT NULL AND cooldown_until > ? THEN last_error ELSE NULL END
+         WHERE id=?`,
       )
-      .run(Date.now(), latencyMs, Date.now(), id);
+      .run(latencyMs, now, now, now, now, now, id);
+    const row = this.getProvider(id);
+    return row !== null && (row.cooldownUntil === null || row.cooldownUntil <= now);
   }
 
   /**
@@ -573,23 +613,38 @@ export class Repo {
     // `cooldownMs <= 0` therefore pins the provider to `now` only when nothing is
     // active; a non-cooling failure still clears the column as before.
     const nextCooldown = coolDown ? now + cooldownMs : null;
-    this.stmt(
-      `UPDATE providers SET status=?,
-           cooldown_until=CASE
-             WHEN ? IS NULL THEN NULL
-             WHEN cooldown_until IS NOT NULL AND cooldown_until > ? THEN cooldown_until
-             ELSE ? END,
-           last_error=?, last_checked_at=?, failure_count=failure_count+1, updated_at=? WHERE id=?`,
-    ).run(
-      rateLimited ? 'cooldown' : 'error',
-      nextCooldown,
-      now,
-      nextCooldown,
-      error.slice(0, 500),
-      now,
-      now,
-      id,
-    );
+    if (coolDown) {
+      this.stmt(
+        `UPDATE providers SET status=?,
+             cooldown_until=CASE
+               WHEN cooldown_until IS NOT NULL AND cooldown_until > ? THEN cooldown_until
+               ELSE ? END,
+             last_error=?, last_checked_at=?, failure_count=failure_count+1, updated_at=? WHERE id=?`,
+      ).run(
+        rateLimited ? 'cooldown' : 'error',
+        now,
+        nextCooldown,
+        error.slice(0, 500),
+        now,
+        now,
+        id,
+      );
+    } else {
+      this.stmt(
+        `UPDATE providers SET status=?,
+             cooldown_until=CASE
+               WHEN cooldown_until IS NOT NULL AND cooldown_until > ? THEN cooldown_until
+               ELSE NULL END,
+             last_error=?, last_checked_at=?, failure_count=failure_count+1, updated_at=? WHERE id=?`,
+      ).run(
+        rateLimited ? 'cooldown' : 'error',
+        now,
+        error.slice(0, 500),
+        now,
+        now,
+        id,
+      );
+    }
   }
 
   /* -------------------------------------------------------------------- models */
@@ -823,6 +878,7 @@ export class Repo {
       revokedAt: numOrNull(row.revoked_at),
       rateLimitRpm: num(row.rate_limit_rpm),
       allowedModels: parseAllowedModels(row.allowed_models),
+      expiresAt: numOrNull(row.expires_at),
     };
   }
 
@@ -835,10 +891,12 @@ export class Repo {
    * A7: gateway auth only asks whether one active key exists. `COUNT(*)` scanned every
    * matching row on the per-request hot path; `EXISTS` stops at the first index hit.
    */
-  hasActiveApiKey(): boolean {
+  hasActiveApiKey(now = Date.now()): boolean {
     const row = this.stmt(
-      'SELECT EXISTS(SELECT 1 FROM api_keys WHERE enabled = 1 AND revoked_at IS NULL) AS c')
-      .get() as Row;
+      `SELECT EXISTS(SELECT 1 FROM api_keys
+        WHERE enabled = 1 AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > ?)) AS c`,
+    ).get(now) as Row;
     return num(row.c) > 0;
   }
 
@@ -849,10 +907,12 @@ export class Repo {
   }
 
   /** Cheaper than `listApiKeys().length` for the gateway hot path. */
-  countActiveApiKeys(): number {
+  countActiveApiKeys(now = Date.now()): number {
     const row = this.stmt(
-      'SELECT COUNT(*) AS c FROM api_keys WHERE enabled = 1 AND revoked_at IS NULL')
-      .get() as Row;
+      `SELECT COUNT(*) AS c FROM api_keys
+        WHERE enabled = 1 AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > ?)`,
+    ).get(now) as Row;
     return num(row.c);
   }
 
@@ -876,9 +936,9 @@ export class Repo {
     const id = uuid();
     const now = Date.now();
     this.stmt(
-        `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count, created_at,
-           rate_limit_rpm, allowed_models)
-         VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?)`,
+      `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count, created_at,
+           rate_limit_rpm, allowed_models, expires_at)
+         VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -889,6 +949,7 @@ export class Repo {
         now,
         limits.rateLimitRpm ?? 0,
         JSON.stringify(limits.allowedModels ?? []),
+        limits.expiresAt ?? null,
       );
     return { row: this.getApiKey(id)!, plaintext };
   }
@@ -917,7 +978,7 @@ export class Repo {
     const existing = this.getApiKey(id);
     if (!existing) return null;
     this.stmt(
-      `UPDATE api_keys SET name = ?, enabled = ?, revoked_at = ?, rate_limit_rpm = ?, allowed_models = ?
+      `UPDATE api_keys SET name = ?, enabled = ?, revoked_at = ?, rate_limit_rpm = ?, allowed_models = ?, expires_at = ?
        WHERE id = ?`)
       .run(
         patch.name ?? existing.name,
@@ -925,6 +986,7 @@ export class Repo {
         patch.revoked ? Date.now() : patch.revoked === false ? null : existing.revokedAt,
         patch.rateLimitRpm ?? existing.rateLimitRpm,
         JSON.stringify(patch.allowedModels ?? existing.allowedModels),
+        patch.expiresAt === undefined ? existing.expiresAt : patch.expiresAt,
         id,
       );
     return this.getApiKey(id);
@@ -1134,7 +1196,9 @@ export class Repo {
   deleteLogsBefore(ts: number): number {
     return this.transaction(() => {
       const res = this.stmt('DELETE FROM request_logs WHERE ts < ?').run(ts);
-      this.stmt('DELETE FROM request_attempts WHERE ts < ?').run(ts);
+      // Attempts are timestamped at completion, logs at request start. Parent identity
+      // is the only consistent deletion predicate for the child timeline.
+      this.stmt('DELETE FROM request_attempts WHERE request_id NOT IN (SELECT id FROM request_logs)').run();
       return Number(res.changes);
     });
   }
@@ -1441,6 +1505,41 @@ export class Repo {
       'SELECT * FROM audit_logs ORDER BY ts DESC LIMIT ?')
       .all(Math.min(Math.max(limit, 1), 500)) as Row[];
     return rows.map((r) => this.mapAudit(r));
+  }
+
+  /**
+   * F-03: filtered/paginated audit reads. `action` is a literal prefix (for example
+   * `provider.`), while `actor` is an exact match; values are parameterized and LIKE
+   * metacharacters are escaped.
+   */
+  listAuditPage(query: AuditQuery, maxLimit = 500): { rows: AuditRow[]; total: number } {
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (query.action) {
+      where.push("action LIKE ? ESCAPE '\\'");
+      params.push(`${escapeLike(query.action)}%`);
+    }
+    if (query.actor) {
+      where.push('actor = ?');
+      params.push(query.actor);
+    }
+    if (query.since !== null && query.since !== undefined) {
+      where.push('ts >= ?');
+      params.push(query.since);
+    }
+    if (query.until !== null && query.until !== undefined) {
+      where.push('ts <= ?');
+      params.push(query.until);
+    }
+    const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const totalRow = this.stmt(`SELECT COUNT(*) AS c FROM audit_logs ${clause}`).get(...params) as Row;
+    const upper = Math.max(1, Math.min(Math.floor(maxLimit), 5_000));
+    const limit = Math.min(Math.max(query.limit ?? 100, 1), upper);
+    const offset = Math.min(Math.max(query.offset ?? 0, 0), 1_000_000);
+    const rows = this.stmt(
+      `SELECT * FROM audit_logs ${clause} ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?`,
+    ).all(...params, limit, offset) as Row[];
+    return { rows: rows.map((r) => this.mapAudit(r)), total: num(totalRow.c) };
   }
 
   /**

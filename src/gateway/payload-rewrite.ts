@@ -67,10 +67,12 @@ export function stripTopLevelXOpencode(buffer: Buffer): Buffer {
  */
 export function rewriteSseFrame(frame: string): string {
   if (!frame.includes('x_opencode')) return frame;
+  const bom = frame.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const content = bom ? frame.slice(1) : frame;
   // SSE allows LF, CRLF and bare CR line endings; `nextBoundary` accepts all of them
   // as terminators, so detection must split on all of them too (G2). Splitting keeps
   // the line count, so the untouched-frame path still returns the original bytes.
-  const lines = frame.split(/\r\n|\r|\n/);
+  const lines = content.split(/\r\n|\r|\n/);
   const dataIndexes: number[] = [];
   for (let index = 0; index < lines.length; index += 1) {
     if (lines[index]!.startsWith('data:')) dataIndexes.push(index);
@@ -85,7 +87,9 @@ export function rewriteSseFrame(frame: string): string {
     lines[dataIndexes[0]!] = `data: ${JSON.stringify(stripped)}`;
     // Drop the remaining data lines; a single canonical line stands for the frame.
     for (let index = dataIndexes.length - 1; index >= 1; index -= 1) lines.splice(dataIndexes[index]!, 1);
-    return lines.join('\n');
+    // Keep the leading BOM byte sequence on rewritten frames as well: it belongs to the
+    // stream, not to the provider metadata being removed.
+    return `${bom}${lines.join('\n')}`;
   } catch {
     return frame;
   }

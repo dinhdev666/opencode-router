@@ -39,6 +39,10 @@ jobs:
       - name: Lint commit messages and PR title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          # B-28: a breaking PR title (`feat!: …`) must carry the footer in the PR body,
+          # because the squash merge writes title + body to `main` verbatim and the
+          # push-to-main run lints that commit with its real body.
+          PR_BODY: ${{ github.event.pull_request.body }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |

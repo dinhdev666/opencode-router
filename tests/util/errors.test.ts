@@ -75,6 +75,29 @@ describe('message clamping (A-05)', () => {
   });
 });
 
+describe('upstream error code sanitization (B-01)', () => {
+  it('clamps and strips control characters from upstream error.code', () => {
+    const huge = `bad\u0000\u0007${'e'.repeat(100_000)}`;
+    const error = upstreamErrorFrom(400, JSON.stringify({ error: { message: 'bad request', code: huge } }), 'p1');
+    expect(error.code).not.toBeNull();
+    expect(error.code!.length).toBeLessThanOrEqual(128);
+    expect(error.code).not.toMatch(/[\u0000-\u001F\u007F]/);
+  });
+
+  it('scrubs configured secrets and credential shapes from upstream error.code', () => {
+    const key = 'sk-provider-super-secret-1234';
+    const error = upstreamErrorFrom(
+      401,
+      JSON.stringify({ error: { message: 'bad credential', code: `Bearer ${key}` } }),
+      'p1',
+      [key],
+    );
+    expect(error.code).not.toContain(key);
+    expect(error.code).toContain('[redacted]');
+    expect(JSON.stringify(error.toJSON('chat'))).not.toContain(key);
+  });
+});
+
 describe('scrubSecrets (A-05)', () => {
   it('A-05: replaces the configured provider key with [redacted]', () => {
     const key = 'sk-live-super-secret-value';

@@ -71,18 +71,22 @@ export interface ApiKeyRow {
   rateLimitRpm: number;
   /** C3: exact model ids this key may call; an empty array allows every model. */
   allowedModels: string[];
+  /** F-01: optional expiry timestamp (epoch ms); null/undefined means no expiry. */
+  expiresAt: number | null;
 }
 
 /** Optional C3 limits accepted by `Repo.createApiKey`. */
 export interface ApiKeyLimitsInput {
   rateLimitRpm?: number;
   allowedModels?: string[];
+  expiresAt?: number | null;
 }
 
 /** The request-budget / allowlist half of `Repo.updateApiKey`'s patch. */
 export interface ApiKeyLimitsPatch {
   rateLimitRpm?: number;
   allowedModels?: string[];
+  expiresAt?: number | null;
 }
 
 export interface RequestLogRow {

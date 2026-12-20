@@ -4,6 +4,7 @@ import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { ReadinessProvider } from '../../lib/readiness';
+import { routeBoundaryKey } from '../../lib/route-key';
 
 /** Ambient background layers shared by every authenticated page. */
 export function AmbientBackground(): ReactNode {
@@ -36,10 +37,12 @@ export function AppShell(): ReactNode {
             tabIndex={-1}
             className="mx-auto w-full max-w-[1440px] flex-1 px-4 pb-20 pt-5 sm:px-6"
           >
-            {/* WEB-12: a crash inside one page must not blank the shell. The boundary is
-                keyed by location so navigating away remounts it and clears the error;
-                the outer boundary in main.tsx stays as the last resort for the shell. */}
-            <ErrorBoundary key={location.key} layout="section">
+            {/* WEB-12: a crash inside one page must not blank the shell. B-18: key the
+                boundary by route identity (pathname), not `location.key` — every `replace`
+                query update mints a new key and remounted the whole page, dropping Logs
+                input focus and local state. The outer boundary in main.tsx stays as the
+                last resort for the shell. */}
+            <ErrorBoundary key={routeBoundaryKey(location)} layout="section">
               <Outlet />
             </ErrorBoundary>
           </main>

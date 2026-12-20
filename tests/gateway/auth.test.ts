@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AppContext } from '../../src/core/context.js';
+import { EventBus } from '../../src/core/events.js';
 import { authenticate, extractApiKey, resetApiKeyTouchThrottle } from '../../src/gateway/auth.js';
 import { forwardHeaders } from '../../src/gateway/forward-headers.js';
 import { createTestDb, type TestDb } from '../helpers.js';
+import { buildGatewayApp } from '../support/gateway-app.js';
 
 describe('extractApiKey (GW-13)', () => {
   it('accepts Bearer tokens', () => {
@@ -108,5 +110,56 @@ describe('forwardHeaders (GW-07)', () => {
     expect(forwardHeaders({ accept: 'text/event-stream' }, { acceptJson: true }).accept).toBe(
       'text/event-stream',
     );
+  });
+});
+
+describe('B-16 gateway pre-auth internal errors', () => {
+  it('masks a throwing repository as a 500 api_error, not a 401 with the raw runtime message', async () => {
+    const db = createTestDb('okr-preauth-b16-');
+    const events = new EventBus();
+    let starts = 0;
+    let ends = 0;
+    events.onRequestStart(() => {
+      starts += 1;
+    });
+    events.onRequestEnd(() => {
+      ends += 1;
+    });
+    const { app, origin } = await buildGatewayApp({ db, events });
+    try {
+      db.repo.hasActiveApiKey = () => {
+        throw new Error('SQLITE_BUSY: database is locked at /data/secret.db');
+      };
+      const response = await fetch(`${origin}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer okr-whatever' },
+        body: JSON.stringify({ model: 'test/model', messages: [{ role: 'user', content: 'ping' }] }),
+      });
+      expect(response.status).toBe(500);
+      const body = (await response.json()) as {
+        error: { message: string; type: string; code: string };
+      };
+      expect(body.error.message).toBe('Internal server error.');
+      expect(body.error.type).toBe('api_error');
+      expect(body.error.code).toBe('internal_error');
+      expect(JSON.stringify(body)).not.toContain('SQLITE');
+      expect(JSON.stringify(body)).not.toContain('secret.db');
+
+      // Exactly one request_logs row and one start/end event pair, both masked.
+      const { rows, total } = db.repo.listLogs({ limit: 10 });
+      expect(total).toBe(1);
+      expect(rows[0]).toMatchObject({
+        status: 500,
+        ok: false,
+        errorCode: 'internal_error',
+        errorMessage: 'Internal server error.',
+      });
+      expect(JSON.stringify(rows[0])).not.toContain('SQLITE');
+      expect(starts).toBe(1);
+      expect(ends).toBe(1);
+    } finally {
+      await app.close();
+      db.cleanup();
+    }
   });
 });

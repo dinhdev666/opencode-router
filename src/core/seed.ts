@@ -1,5 +1,6 @@
-import { hashPassword, verifyPassword } from '../util/crypto.js';
+import { hashPassword, verifyPassword, verifyPasswordAsync } from '../util/crypto.js';
 import type { AppContext } from './context.js';
+import { SCHEMA_VERSION } from '../db/schema.js';
 
 /** Minimal-logging default: request logs older than this are purged. */
 export const DEFAULT_LOG_RETENTION_DAYS = '3';
@@ -20,16 +21,42 @@ export const LEGACY_DEFAULTS: ReadonlyArray<{ key: string; from: string; to: str
   { key: 'model_sync_interval_ms', from: '300000', to: DEFAULT_MODEL_SYNC_INTERVAL_MS },
 ];
 
-/** Applies every legacy-default migration that still matches; returns the migrated keys. */
+const LEGACY_MIGRATION_MARKER = (key: string): string => `migration.legacy_default.${key}`;
+
+/**
+ * Applies every legacy-default migration once. A schema_meta marker records that the
+ * one-time upgrade decision was made, so a legacy-looking value explicitly chosen later
+ * is never rewritten again.
+ */
 export function migrateLegacyDefaults(ctx: AppContext): string[] {
   const migrated: string[] = [];
   for (const entry of LEGACY_DEFAULTS) {
-    if (ctx.repo.getSetting(entry.key) !== entry.from) continue;
-    ctx.repo.setSetting(entry.key, entry.to);
-    ctx.repo.audit('system', 'settings.default.migrated', entry.key, `${entry.from} -> ${entry.to}`);
-    migrated.push(entry.key);
+    const marker = LEGACY_MIGRATION_MARKER(entry.key);
+    if (ctx.repo.getSchemaMeta(marker) !== null) continue;
+    const matchesLegacy = ctx.repo.getSetting(entry.key) === entry.from;
+    ctx.repo.transaction(() => {
+      if (matchesLegacy) {
+        ctx.repo.setSetting(entry.key, entry.to);
+        ctx.repo.audit('system', 'settings.default.migrated', entry.key, `${entry.from} -> ${entry.to}`);
+      }
+      ctx.repo.setSchemaMeta(marker, '1');
+    });
+    if (matchesLegacy) migrated.push(entry.key);
   }
   return migrated;
+}
+
+/** True when the data file was written by a newer build than this one. */
+function schemaIsNewer(ctx: AppContext): boolean {
+  const db = (ctx.db as { db?: { prepare?: (sql: string) => { get?: () => unknown } } } | undefined)?.db;
+  if (!db || typeof db.prepare !== 'function') return false;
+  try {
+    const row = db.prepare('PRAGMA user_version').get?.() as Record<string, unknown> | undefined;
+    const parsed = Number(row === undefined ? undefined : Object.values(row)[0]);
+    return Number.isFinite(parsed) && parsed > SCHEMA_VERSION;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -37,6 +64,10 @@ export function migrateLegacyDefaults(ctx: AppContext): string[] {
  */
 export function seedDefaults(ctx: AppContext): void {
   const { repo } = ctx;
+  // B-06: settings written by a newer build are not “unknown leftovers”. On a newer
+  // schema this older binary must not delete rows, rewrite legacy defaults or seed new
+  // state; diagnostics still reports the version mismatch at read time.
+  if (schemaIsNewer(ctx)) return;
   // P05: a database upgraded from the first release can still hold settings rows this build
   // dropped (`log_store_bodies`). `Repo.allSettings()` would merge such a row into an export
   // and the import parser rejects unknown keys, so the instance's own snapshot would fail to
@@ -95,6 +126,12 @@ export function verifyDashboardPassword(ctx: AppContext, password: string): bool
   const hash = ctx.repo.getSetting('dashboard_password_hash') ?? '';
   if (!hash) return password === ctx.config.defaultDashboardPassword;
   return verifyPassword(password, hash);
+}
+
+export async function verifyDashboardPasswordAsync(ctx: AppContext, password: string): Promise<boolean> {
+  const hash = ctx.repo.getSetting('dashboard_password_hash') ?? '';
+  if (!hash) return password === ctx.config.defaultDashboardPassword;
+  return verifyPasswordAsync(password, hash);
 }
 
 export function setDashboardPassword(ctx: AppContext, password: string): void {

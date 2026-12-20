@@ -6,14 +6,16 @@ import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import type { AttemptRow, RequestLogRow } from '../types.js';
 import {
+  ADMIN_ROUTE_LIMITS,
   HttpError,
-  asInt,
+  asStrictInt,
   asString,
   audit,
   csvEscape,
   fail,
   jsonBody,
   parseLogQuery,
+  queryOf,
 } from './util.js';
 import { clearHeartbeatMemo, clearStatsCache } from './stats.js';
 
@@ -85,12 +87,14 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
   });
 
   scope.get('/logs/export', async (request, reply) => {
-    const rawFormat = asString((request.query as Record<string, unknown>).format) ?? 'json';
+    // B-17: parseLogQuery also rejects a repeated `format` parameter (O04), so the
+    // export cannot silently ignore the second value.
+    const query = parseLogQuery(request);
+    const rawFormat = asString(queryOf(request).format) ?? 'json';
     const format = rawFormat.toLowerCase();
     if (format !== 'json' && format !== 'csv') {
       fail(400, 'invalid_request', 'format must be json or csv');
     }
-    const query = parseLogQuery(request);
     query.limit = 500;
     query.offset = 0;
     const { rows, total } = ctx.repo.listLogs(query);
@@ -120,7 +124,7 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     return { log: row, attempts: stored.length > 0 ? stored : synthesizedAttempt(row) };
   });
 
-  scope.delete('/logs', async (request) => {
+  scope.delete('/logs', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const removed = ctx.repo.clearLogs();
     // A10: the TTL caches still hold the pre-mutation aggregate for up to 2 s.
     clearStatsCache();
@@ -129,9 +133,10 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     return { ok: true, removed };
   });
 
-  scope.post('/logs/prune', async (request) => {
+  scope.post('/logs/prune', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
-    const parsed = asInt(body.days);
+    // B-17: strict integer parsing (fractions and "1e2" are rejected, not truncated).
+    const parsed = asStrictInt(body.days);
     if (parsed === null || parsed < 1 || parsed > 3650) {
       fail(400, 'invalid_request', 'days must be an integer between 1 and 3650');
     }

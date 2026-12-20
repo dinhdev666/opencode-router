@@ -11,7 +11,7 @@ import { MAX_PAGE_SIZE } from './pagination.js';
 const LOG_SURFACES = ['all', 'chat', 'responses', 'messages', 'embeddings'] as const;
 const LOG_OK_FILTERS = ['all', 'ok', 'error'] as const;
 const LOG_STREAM_FILTERS = ['all', 'stream', 'buffered'] as const;
-const LOG_RANGE_FILTERS = ['any', '15m', '1h', '24h', '7d'] as const;
+const LOG_RANGE_FILTERS = ['any', '15m', '1h', '24h', '7d', 'custom'] as const;
 /** Time column rendering: relative ("3m ago") or the absolute timestamp. */
 const LOG_TIME_MODES = ['relative', 'absolute'] as const;
 
@@ -35,12 +35,18 @@ export const LOG_OFFSET_MAX = 1_000_000;
 /** Route of the filtered Logs view; drill-down links share this base. */
 export const LOGS_ROUTE = '/dashboard/logs';
 
-export const LOG_RANGE_MS: Record<Exclude<LogRangeFilter, 'any'>, number> = {
+export const LOG_RANGE_MS: Record<Exclude<LogRangeFilter, 'any' | 'custom'>, number> = {
   '15m': 15 * 60_000,
   '1h': 60 * 60_000,
   '24h': 24 * 60 * 60_000,
   '7d': 7 * 24 * 60 * 60_000,
 };
+
+/**
+ * F-02: mirrors `MAX_TIMESTAMP_MS` in `src/admin/util.ts` (9999-12-31T23:59:59.999Z).
+ * The admin API rejects a `since`/`until` outside 0..this bound with a 400.
+ */
+export const LOG_TIMESTAMP_MAX = 253_402_300_799_999;
 
 /** Every filter the Logs page owns. */
 export interface LogFilters {
@@ -48,6 +54,9 @@ export interface LogFilters {
   ok: LogOkFilter;
   stream: LogStreamFilter;
   range: LogRangeFilter;
+  /** F-02: absolute range bounds in epoch ms, URL-owned; only used by `range=custom`. */
+  from: string;
+  to: string;
   model: string;
   providerId: string;
   keyId: string;
@@ -64,6 +73,8 @@ export const DEFAULT_LOG_FILTERS: LogFilters = {
   ok: 'all',
   stream: 'all',
   range: 'any',
+  from: '',
+  to: '',
   model: '',
   providerId: '',
   keyId: '',
@@ -105,6 +116,70 @@ export function normalizeLogPage(value: number, pageSize: number): number {
   return value;
 }
 
+/** Strict epoch-ms parser for the `from`/`to` URL values and `since`/`until` bounds. */
+export function parseEpochMs(raw: string): number | null {
+  const value = raw.trim();
+  if (!/^\d+$/.test(value)) return null;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > LOG_TIMESTAMP_MAX) return null;
+  return parsed;
+}
+
+function pad(value: number, length = 2): string {
+  return String(value).padStart(length, '0');
+}
+
+/** Renders epoch ms as the local `datetime-local` input value. */
+export function epochMsToLocalInput(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0 || ms > LOG_TIMESTAMP_MAX) return '';
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return '';
+  const base = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.getSeconds() === 0 ? base : `${base}:${pad(date.getSeconds())}`;
+}
+
+const LOCAL_DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+
+/** Parses a `datetime-local` value as local wall-clock time into epoch ms. */
+export function localInputToEpochMs(value: string): number | null {
+  const match = LOCAL_DATE_TIME.exec(value.trim());
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second] = match;
+  const parts = [year, month, day, hour, minute, second ?? '0'].map((part) => Number(part));
+  const [y, mo, d, h, mi, s] = parts as [number, number, number, number, number, number];
+  const date = new Date(y, mo - 1, d, h, mi, s, 0);
+  // Reject rolled-over values such as 2026-02-31 instead of silently importing March 3.
+  if (
+    date.getFullYear() !== y ||
+    date.getMonth() !== mo - 1 ||
+    date.getDate() !== d ||
+    date.getHours() !== h ||
+    date.getMinutes() !== mi ||
+    date.getSeconds() !== s
+  ) {
+    return null;
+  }
+  const ms = date.getTime();
+  return ms >= 0 && ms <= LOG_TIMESTAMP_MAX ? ms : null;
+}
+
+export type AbsoluteRangeValidation =
+  | { ok: true; since: number; until: number }
+  | { ok: false; error: string };
+
+/** F-02: validates the custom absolute range before it reaches the admin API. */
+export function validateAbsoluteRange(from: string, to: string): AbsoluteRangeValidation {
+  if (from.trim() === '' || to.trim() === '') {
+    return { ok: false, error: 'Choose both a start and an end time for the custom range.' };
+  }
+  const since = parseEpochMs(from);
+  if (since === null) return { ok: false, error: 'Start time is not a valid date and time.' };
+  const until = parseEpochMs(to);
+  if (until === null) return { ok: false, error: 'End time is not a valid date and time.' };
+  if (since >= until) return { ok: false, error: 'Start time must be before the end time.' };
+  return { ok: true, since, until };
+}
+
 export function parseLogFilters(params: URLSearchParams): LogFilters {
   const pageSize = normalizeLogPageSize(Number(params.get('size')));
   return {
@@ -112,6 +187,8 @@ export function parseLogFilters(params: URLSearchParams): LogFilters {
     ok: pickOption(params.get('ok'), LOG_OK_FILTERS, 'all'),
     stream: pickOption(params.get('stream'), LOG_STREAM_FILTERS, 'all'),
     range: pickOption(params.get('range'), LOG_RANGE_FILTERS, 'any'),
+    from: params.get('from') ?? '',
+    to: params.get('to') ?? '',
     // Kept raw (not trimmed) so the controlled inputs echo exactly what was typed.
     model: params.get('model') ?? '',
     providerId: params.get('provider') ?? '',
@@ -131,6 +208,8 @@ export function serializeLogFilters(filters: LogFilters): URLSearchParams {
   if (filters.ok !== 'all') params.set('ok', filters.ok);
   if (filters.stream !== 'all') params.set('stream', filters.stream);
   if (filters.range !== 'any') params.set('range', filters.range);
+  if (filters.from) params.set('from', filters.from);
+  if (filters.to) params.set('to', filters.to);
   if (filters.model) params.set('model', filters.model);
   if (filters.providerId) params.set('provider', filters.providerId);
   if (filters.keyId) params.set('key', filters.keyId);
@@ -163,6 +242,7 @@ export interface LogQueryRecord {
   keyId?: string;
   search?: string;
   since?: number;
+  until?: number;
 }
 
 /**
@@ -187,6 +267,16 @@ export function logFiltersToQuery(filters: LogFilters, now: number = Date.now())
   if (filters.providerId) query.providerId = filters.providerId;
   if (filters.keyId) query.keyId = filters.keyId;
   if (filters.search.trim()) query.search = filters.search.trim();
-  if (filters.range !== 'any') query.since = now - LOG_RANGE_MS[filters.range];
+  if (filters.range === 'custom') {
+    const range = validateAbsoluteRange(filters.from, filters.to);
+    // An invalid range stays a UI error; never send a bound the admin API would reject
+    // (or, worse, silently drop the range and return every row).
+    if (range.ok) {
+      query.since = range.since;
+      query.until = range.until;
+    }
+  } else if (filters.range !== 'any') {
+    query.since = now - LOG_RANGE_MS[filters.range];
+  }
   return query;
 }

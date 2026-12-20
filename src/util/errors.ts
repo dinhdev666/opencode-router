@@ -101,6 +101,8 @@ export function isRetryableStatus(status: number): boolean {
 
 /** Longest upstream error message persisted to `request_logs`/`providers.last_error`. */
 export const MAX_ERROR_MESSAGE_LENGTH = 500;
+/** Longest provider-supplied error code accepted from an untrusted upstream. */
+export const MAX_ERROR_CODE_LENGTH = 128;
 
 const REDACTED = '[redacted]';
 // Credential shapes an upstream may echo back: auth header echoes, `Bearer …` and
@@ -138,6 +140,19 @@ export function sanitizeErrorMessage(text: string, secrets: readonly string[] = 
 }
 
 /**
+ * B-01: upstream `error.code` is untrusted and leaves the server in responses,
+ * request_logs and request_attempts. Strip control characters, scrub credentials and
+ * bound the value just like error messages.
+ */
+export function sanitizeErrorCode(code: string | null | undefined, secrets: readonly string[] = []): string | null {
+  if (typeof code !== 'string') return null;
+  const printable = code.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (printable.length === 0) return null;
+  const scrubbed = scrubSecrets(printable, secrets);
+  return scrubbed.length > MAX_ERROR_CODE_LENGTH ? scrubbed.slice(0, MAX_ERROR_CODE_LENGTH) : scrubbed;
+}
+
+/**
  * A5: builds the `unknown_endpoint` message from the parsed pathname only (never the raw
  * `request.url`, whose query string is unbounded attacker input) and clamps it.
  */
@@ -172,7 +187,9 @@ export function upstreamErrorFrom(
       else if (inner && typeof inner.type === 'string') type = 'api_error';
       if (inner && typeof inner.message === 'string') message = inner.message;
     }
-    if (typeof nested.code === 'string' || typeof nested.code === 'number') code = String(nested.code);
+    if (typeof nested.code === 'string' || typeof nested.code === 'number') {
+      code = sanitizeErrorCode(String(nested.code), secrets);
+    }
   } catch {
     if (body.trim().length > 0) message = body.trim();
   }

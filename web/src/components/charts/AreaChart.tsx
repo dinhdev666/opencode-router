@@ -316,12 +316,12 @@ export function AreaChart({
           <p className="t-subtle num">{labelFor(hovered.t)}</p>
           <p className="mt-0.5 flex items-center gap-1.5 t-fg">
             <span className="dot" style={{ background: 'var(--fg)' }} aria-hidden />
-            {primaryLabel} <span className="num font-medium">{formatCompact(hovered.value)}</span>
+            {primaryLabel} <span className="num font-medium">{formatValue(hovered.value)}</span>
           </p>
           {hovered.secondary !== undefined ? (
             <p className="mt-0.5 flex items-center gap-1.5 t-muted">
               <span className="dot" style={{ background: 'var(--err)' }} aria-hidden />
-              {secondaryLabel} <span className="num">{formatCompact(hovered.secondary)}</span>
+              {secondaryLabel} <span className="num">{formatValue(hovered.secondary ?? 0)}</span>
             </p>
           ) : null}
         </div>

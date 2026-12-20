@@ -1,17 +1,29 @@
 import { useCallback, useSyncExternalStore } from 'react';
+import {
+  THEME_STORAGE_KEY,
+  readStoredThemePreference,
+  resolveTheme,
+  type Theme,
+  type ThemePreference,
+} from './theme-preference.js';
 
-export type Theme = 'dark' | 'light';
+export type { Theme, ThemePreference } from './theme-preference.js';
 
-const STORAGE_KEY = 'okr-theme';
+const STORAGE_KEY = THEME_STORAGE_KEY;
 const listeners = new Set<() => void>();
 
-function readStored(): Theme | null {
+/** Persisted preference, or `null` when the operator never chose one. */
+function readStored(): ThemePreference | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw === 'light' || raw === 'dark' ? raw : null;
+    return readStoredThemePreference(localStorage);
   } catch {
     return null;
   }
+}
+
+/** Current preference; absence (and anything unknown) means follow the OS. */
+function currentPreference(): ThemePreference {
+  return readStored() ?? 'system';
 }
 
 function systemTheme(): Theme {
@@ -23,7 +35,7 @@ function systemTheme(): Theme {
 }
 
 function getTheme(): Theme {
-  return readStored() ?? systemTheme();
+  return resolveTheme(currentPreference(), systemTheme());
 }
 
 function emit(): void {
@@ -38,19 +50,19 @@ function syncMetaColor(theme: Theme): void {
 }
 
 /**
- * Applies the theme to <html> (`.dark` class), keeps the `theme-color` meta in sync
- * and optionally persists the choice. The OS-derived theme is applied but never
- * stored: the dashboard keeps following the OS until the user picks a theme explicitly.
+ * Applies the resolved theme to <html> (`.dark` class), keeps the `theme-color` meta in
+ * sync and optionally persists the preference. F-04: `system`, `light` and `dark` are all
+ * persistable choices; legacy stored `light`/`dark` values remain valid explicit choices.
  */
-function apply(theme: Theme, persist: boolean): void {
+function apply(theme: Theme, persistPreference: ThemePreference | null): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   root.classList.toggle('dark', theme === 'dark');
   root.dataset.theme = theme;
   syncMetaColor(theme);
-  if (persist) {
+  if (persistPreference !== null) {
     try {
-      localStorage.setItem(STORAGE_KEY, theme);
+      localStorage.setItem(STORAGE_KEY, persistPreference);
     } catch {
       /* storage unavailable (private mode) — theme still applies for this session */
     }
@@ -58,28 +70,23 @@ function apply(theme: Theme, persist: boolean): void {
   emit();
 }
 
-/** Applies an explicit user choice and remembers it. */
-function applyTheme(theme: Theme): void {
-  apply(theme, true);
-}
-
-/** Undoes the OS-theme subscription installed by `initTheme` (safe to call when unset). */
+/** Undoes the OS-theme subscription installed by `initTheme`/system mode (safe when unset). */
 let detachSystemTheme: (() => void) | null = null;
 
 /**
- * A19: the OS-preference listener used to be an anonymous closure added on every
- * `initTheme()` (HMR, any future re-init), stacking permanent media-query listeners. Keep
- * the teardown so re-initialising detaches the previous one instead of leaking it.
+ * A19: the OS-preference listener scans on every `initTheme()` (HMR, any future re-init),
+ * stacking permanent media-query listeners. Keep the teardown so re-initialising or
+ * switching to an explicit theme detaches the previous one instead of leaking it.
  */
 function watchSystemTheme(): void {
-  detachSystemTheme?.();
-  detachSystemTheme = null;
+  disposeTheme();
   if (typeof window === 'undefined') return;
   try {
     const media = window.matchMedia('(prefers-color-scheme: light)');
     const onChange = (): void => {
-      if (readStored()) return;
-      apply(systemTheme(), false);
+      // F-04: only system mode follows the OS; an explicit light/dark choice wins.
+      if (currentPreference() !== 'system') return;
+      apply(systemTheme(), null);
     };
     media.addEventListener('change', onChange);
     detachSystemTheme = () => media.removeEventListener('change', onChange);
@@ -94,14 +101,24 @@ export function disposeTheme(): void {
   detachSystemTheme = null;
 }
 
+/** Applies and persists an explicit preference, including a return to `system`. */
+function applyPreference(preference: ThemePreference): void {
+  // Subscribe to OS changes only in system mode; explicit choices detach the listener.
+  if (preference === 'system') watchSystemTheme();
+  else disposeTheme();
+  apply(resolveTheme(preference, systemTheme()), preference);
+}
+
 /** Called once from main.tsx before React renders. */
 export function initTheme(): Theme {
   disposeTheme();
   const stored = readStored();
-  const theme = stored ?? systemTheme();
-  // Only an explicit choice is persisted, so a later OS switch still wins while unset.
-  apply(theme, stored !== null);
-  if (stored === null) watchSystemTheme();
+  const preference = stored ?? 'system';
+  const theme = resolveTheme(preference, systemTheme());
+  // Never rewrite storage here: legacy light/dark stay untouched and an unchosen install
+  // keeps following the OS without persisting a preference until the operator picks one.
+  apply(theme, null);
+  if (preference === 'system') watchSystemTheme();
   return theme;
 }
 
@@ -110,15 +127,27 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-export function useTheme(): { theme: Theme; setTheme: (theme: Theme) => void; toggle: () => void } {
+export function useTheme(): {
+  theme: Theme;
+  preference: ThemePreference;
+  setTheme: (theme: Theme) => void;
+  setPreference: (preference: ThemePreference) => void;
+  toggle: () => void;
+} {
+  const preference = useSyncExternalStore(
+    subscribe,
+    () => currentPreference(),
+    () => 'system' as ThemePreference,
+  );
   const theme = useSyncExternalStore(
     subscribe,
     () => getTheme(),
     () => 'dark' as Theme,
   );
-  const set = useCallback((next: Theme) => applyTheme(next), []);
+  const setTheme = useCallback((next: Theme) => applyPreference(next), []);
+  const setPreference = useCallback((next: ThemePreference) => applyPreference(next), []);
   const toggle = useCallback(() => {
-    applyTheme(getTheme() === 'dark' ? 'light' : 'dark');
+    applyPreference(getTheme() === 'dark' ? 'light' : 'dark');
   }, []);
-  return { theme, setTheme: set, toggle };
+  return { theme, preference, setTheme, setPreference, toggle };
 }

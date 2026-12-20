@@ -50,8 +50,8 @@ export interface UpstreamRequest {
   stream?: boolean;
   /** True for the Anthropic Messages surface: `anthropic-version` gets a default. */
   anthropic?: boolean;
-  /** `manual` (default) refuses to follow redirects so credentials never leave the origin. */
-  redirect?: 'manual' | 'follow';
+  // Redirects are never followed: both authorization and x-api-key would otherwise be
+  // replayable across origins (fetch strips only authorization on cross-origin redirects).
 }
 
 /**
@@ -169,7 +169,7 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
       headers,
       body: req.rawBody ?? (req.body === undefined ? undefined : JSON.stringify(req.body)),
       signal: controller.signal,
-      redirect: req.redirect ?? 'manual',
+      redirect: 'manual',
     });
     return {
       status: response.status,
@@ -231,6 +231,7 @@ async function cancelBody(response: Response): Promise<void> {
 async function readBodyBytes(
   response: Response,
   maxBytes: number,
+  prefixMode = false,
 ): Promise<{ body: Buffer; exceeded: boolean }> {
   const cap = normaliseCap(maxBytes);
   if (cap === 0) return { body: Buffer.from(await response.arrayBuffer()), exceeded: false };
@@ -240,7 +241,7 @@ async function readBodyBytes(
   // below (which is correctness-preserving, just not optimised).
   const declaredRaw = response.headers.get('content-length');
   const declared = declaredRaw !== null && /^\d+$/.test(declaredRaw.trim()) ? Number(declaredRaw.trim()) : Number.NaN;
-  if (Number.isFinite(declared) && declared > cap) {
+  if (!prefixMode && Number.isFinite(declared) && declared > cap) {
     await cancelBody(response);
     return { body: Buffer.alloc(0), exceeded: true };
   }
@@ -300,7 +301,9 @@ export async function readCappedBody(response: Response, maxBytes: number): Prom
  * upstream error bodies, where only the leading characters are ever surfaced.
  */
 export async function readTruncatedText(response: Response, maxBytes: number): Promise<string> {
-  const { body } = await readBodyBytes(response, maxBytes);
+  // Error-body diagnostics need the leading bytes even when a broken upstream declares a
+  // huge Content-Length; stream just the prefix and cancel at the cap.
+  const { body } = await readBodyBytes(response, maxBytes, true);
   return body.toString('utf8');
 }
 

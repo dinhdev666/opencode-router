@@ -6,6 +6,7 @@ import type { AppContext } from '../core/context.js';
 import { SETTING_MODELS_SYNC_PROVIDER_ID, SETTING_MODELS_SYNCED_AT } from '../db/repos.js';
 import type { ModelRow } from '../types.js';
 import {
+  ADMIN_ROUTE_LIMITS,
   HttpError,
   asBool,
   asString,
@@ -44,7 +45,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     providers: ctx.repo.listProviders().map((provider) => ({ id: provider.id, name: provider.name })),
   }));
 
-  scope.post('/models', async (request) => {
+  scope.post('/models', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
     // A9: same validators as the snapshot import, so a created row always re-imports.
     const id = modelIdFrom(body.id);
@@ -74,7 +75,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
   });
 
   // Model ids contain slashes (`opencode/flint-40b-free`), so the tail is a wildcard.
-  scope.patch('/models/*', async (request) => {
+  scope.patch('/models/*', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { '*': string })['*'];
     loadModel(ctx, id);
     const body = jsonBody(request);
@@ -114,7 +115,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     return { model: updated };
   });
 
-  scope.delete('/models/*', async (request) => {
+  scope.delete('/models/*', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const id = (request.params as { '*': string })['*'];
     loadModel(ctx, id);
     ctx.repo.deleteModel(id);
@@ -122,7 +123,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     return { ok: true };
   });
 
-  scope.post('/models/bulk', async (request) => {
+  scope.post('/models/bulk', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
     const action = asString(body.action);
     if (action !== 'enable' && action !== 'disable' && action !== 'delete') {
@@ -141,7 +142,7 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
     return { updated };
   });
 
-  scope.post('/models/sync', async (request) => {
+  scope.post('/models/sync', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
     const requestedId = asString(body.providerId);
     if (requestedId === null) {

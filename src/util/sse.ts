@@ -16,13 +16,13 @@ export class SseParser {
   push(chunk: string): SseMessage[] {
     this.buffer += chunk;
     const messages: SseMessage[] = [];
-    let index = this.buffer.indexOf('\n\n');
-    while (index !== -1) {
-      const raw = this.buffer.slice(0, index);
-      this.buffer = this.buffer.slice(index + 2);
+    let boundary = nextFrameBoundary(this.buffer);
+    while (boundary !== null) {
+      const raw = this.buffer.slice(0, boundary.index);
+      this.buffer = this.buffer.slice(boundary.index + boundary.length);
       const parsed = parseFrame(raw);
       if (parsed) messages.push({ ...parsed, raw });
-      index = this.buffer.indexOf('\n\n');
+      boundary = nextFrameBoundary(this.buffer);
     }
     return messages;
   }
@@ -33,9 +33,33 @@ export class SseParser {
       return [];
     }
     const parsed = parseFrame(this.buffer);
+    const raw = this.buffer;
     this.buffer = '';
-    return parsed ? [{ ...parsed, raw: parsed.data }] : [];
+    return parsed ? [{ ...parsed, raw }] : [];
   }
+}
+
+/** Earliest SSE blank-line boundary (\n\n, \r\n\r\n, \r\n\n, \n\r\n or \r\r). */
+function nextFrameBoundary(buffer: string): { index: number; length: number } | null {
+  for (let index = 0; index < buffer.length; index += 1) {
+    const first = buffer[index];
+    const second = buffer[index + 1];
+    if (first === '\n') {
+      if (second === '\n') return { index, length: 2 };
+      if (second === '\r' && buffer[index + 2] === '\n') return { index, length: 3 };
+    } else if (first === '\r') {
+      if (second === '\r') return { index, length: 2 };
+      if (second === '\n') {
+        if (buffer[index + 2] === '\r' && buffer[index + 3] === '\n') return { index, length: 4 };
+        if (buffer[index + 2] === '\n') return { index, length: 3 };
+      }
+    }
+  }
+  return null;
+}
+
+function stripLeadingBom(value: string): string {
+  return value.startsWith('\uFEFF') ? value.slice(1) : value;
 }
 
 function parseFrame(raw: string): { event: string | null; data: string } | null {
@@ -45,7 +69,7 @@ function parseFrame(raw: string): { event: string | null; data: string } | null 
   // payload parser must split on all three too. Splitting on `\n` only joined a
   // bare-CR multi-line frame into one bogus data line whose JSON never parsed, so its
   // usage was silently logged as zero.
-  for (const line of raw.split(/\r\n|\r|\n/)) {
+  for (const line of stripLeadingBom(raw).split(/\r\n|\r|\n/)) {
     if (line.startsWith('event:')) event = line.slice(6).trim();
     else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
     // The SSE spec treats a field with no colon as a field with an empty value.

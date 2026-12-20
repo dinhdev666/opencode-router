@@ -8,7 +8,8 @@
  */
 import { statSync } from 'node:fs';
 import type { AppContext } from '../core/context.js';
-import { verifyDashboardPassword } from '../core/seed.js';
+import { verifyDashboardPassword, verifyDashboardPasswordAsync } from '../core/seed.js';
+import { SHIPPED_DEFAULT_DASHBOARD_PASSWORD } from '../config.js';
 import { SCHEMA_VERSION } from '../db/schema.js';
 import { ADMIN_VERSION } from './util.js';
 import { getSchedulerStatus, type SchedulerStatus } from './scheduler.js';
@@ -108,15 +109,11 @@ function newestRecordedTs(ctx: AppContext): number | null {
   return newest > 0 ? newest : null;
 }
 
-function buildChecks(ctx: AppContext): DiagnosticCheck[] {
+function buildChecks(ctx: AppContext, defaultPasswordInUse: boolean): DiagnosticCheck[] {
   const checks: DiagnosticCheck[] = [];
   const now = Date.now();
 
   // 1. Default dashboard password.
-  const defaultPasswordInUse = safeRead(
-    () => verifyDashboardPassword(ctx, ctx.config.defaultDashboardPassword),
-    false,
-  );
   checks.push({
     id: 'password.default',
     status: defaultPasswordInUse ? 'warn' : 'ok',
@@ -202,7 +199,7 @@ function buildChecks(ctx: AppContext): DiagnosticCheck[] {
   return checks;
 }
 
-export function buildDiagnostics(ctx: AppContext): DiagnosticsReport {
+function buildReport(ctx: AppContext, defaultPasswordInUse: boolean): DiagnosticsReport {
   const storage: DiagnosticsReport['storage'] = {
     dbPath: ctx.config.dbPath,
     walSizeBytes: fileSize(`${ctx.config.dbPath}-wal`),
@@ -216,6 +213,26 @@ export function buildDiagnostics(ctx: AppContext): DiagnosticsReport {
   return {
     scheduler: getSchedulerStatus(ctx),
     storage,
-    checks: buildChecks(ctx),
+    checks: buildChecks(ctx, defaultPasswordInUse),
   };
+}
+
+/** Synchronous variant retained for startup/tests and read-only diagnostic scripts. */
+export function buildDiagnostics(ctx: AppContext): DiagnosticsReport {
+  const defaultPasswordInUse = safeRead(
+    () => verifyDashboardPassword(ctx, SHIPPED_DEFAULT_DASHBOARD_PASSWORD),
+    false,
+  );
+  return buildReport(ctx, defaultPasswordInUse);
+}
+
+/** Request-path variant: scrypt verification runs off the event loop. */
+export async function buildDiagnosticsAsync(ctx: AppContext): Promise<DiagnosticsReport> {
+  let defaultPasswordInUse = false;
+  try {
+    defaultPasswordInUse = await verifyDashboardPasswordAsync(ctx, SHIPPED_DEFAULT_DASHBOARD_PASSWORD);
+  } catch {
+    defaultPasswordInUse = false;
+  }
+  return buildReport(ctx, defaultPasswordInUse);
 }

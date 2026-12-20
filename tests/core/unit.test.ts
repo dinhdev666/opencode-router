@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pruneLogs } from '../../src/core/seed.js';
@@ -14,10 +14,12 @@ import {
   hmacSign,
   isValidScryptHash,
   verifyPassword,
+  verifyPasswordAsync,
 } from '../../src/util/crypto.js';
 import { ApiError, isRetryableStatus, upstreamErrorFrom } from '../../src/util/errors.js';
 import { extractModels, normalizeProviderModel, resolveEffort } from '../../src/util/models.js';
 import { SseParser, formatSseJson } from '../../src/util/sse.js';
+import { APP_VERSION } from '../../src/version.js';
 import { createTestDb, testConfig, type TestDb } from '../helpers.js';
 
 let db: TestDb;
@@ -43,6 +45,13 @@ describe('crypto', () => {
     expect(verifyPassword('123456', 'garbage')).toBe(false);
   });
 
+  it('async verification matches the synchronous verifier', async () => {
+    const hash = hashPassword('async-password');
+    await expect(verifyPasswordAsync('async-password', hash)).resolves.toBe(true);
+    await expect(verifyPasswordAsync('wrong', hash)).resolves.toBe(false);
+    await expect(verifyPasswordAsync('async-password', 'garbage')).resolves.toBe(false);
+  });
+
   it('never accepts a malformed hash (P03)', () => {
     const salt = Buffer.from('salt').toString('base64url');
     const key = Buffer.from('hash').toString('base64url');
@@ -61,11 +70,10 @@ describe('crypto', () => {
   });
 
   it('validates the scrypt parameter band for snapshot import (P03)', () => {
-    // Exactly what `hashPassword` writes is accepted, and so is a hash produced elsewhere
-    // that this build can still verify.
+    // Exactly what `hashPassword` writes is accepted.
     expect(isValidScryptHash(hashPassword('operator-password'))).toBe(true);
-    const salt = Buffer.from('salt').toString('base64url');
-    const key = Buffer.from('hash').toString('base64url');
+    const salt = Buffer.alloc(16, 1).toString('base64url');
+    const key = Buffer.alloc(32, 2).toString('base64url');
     expect(isValidScryptHash(`scrypt$16384$8$1$${salt}$${key}`)).toBe(true);
 
     const invalid = [
@@ -80,6 +88,9 @@ describe('crypto', () => {
       'scrypt$16384$8$1$c2FsdA$!!!', // malformed base64url
       'scrypt$16384$8$1$c2FsdA$aGFzaA$', // empty trailing part
       'argon2$16384$8$1$c2FsdA$aGFzaA', // wrong algorithm
+      'scrypt$16384$8$1$A$A', // syntactically valid base64url, decodes to empty
+      `scrypt$16384$8$1$${Buffer.from('salt').toString('base64url')}$${key}`, // short salt
+      `scrypt$16384$8$1$${salt}$${Buffer.from('hash').toString('base64url')}`, // short key
     ];
     for (const stored of invalid) expect(isValidScryptHash(stored), stored).toBe(false);
   });
@@ -98,6 +109,12 @@ describe('crypto', () => {
 });
 
 describe('database bootstrap', () => {
+  it('reads the runtime version from package.json', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+      version: string;
+    };
+    expect(APP_VERSION).toBe(pkg.version);
+  });
   it('creates a persisted secret file', () => {
     expect(handle.secret).toHaveLength(64);
     expect(existsSync(join(dataDir, '.secret'))).toBe(true);

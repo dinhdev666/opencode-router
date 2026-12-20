@@ -94,12 +94,15 @@ export interface ApiKey {
   rateLimitRpm: number;
   /** C3: exact model ids this key may call; an empty array allows every model. */
   allowedModels: string[];
+  /** F-01: optional expiry timestamp (epoch ms); null means no expiry. */
+  expiresAt: number | null;
 }
 
 /** C3 limits accepted by `POST /admin/api/keys`. */
 export interface ApiKeyLimitsInput {
   rateLimitRpm?: number;
   allowedModels?: string[];
+  expiresAt?: number | null;
 }
 
 /** C3 limits accepted by `PATCH /admin/api/keys/:id`; omitted fields keep their value. */
@@ -162,6 +165,23 @@ export interface AuditItem {
   action: string;
   target: string | null;
   detail: string | null;
+}
+
+/** F-03: query accepted by the audit listing/export endpoints. */
+export interface AuditQuery {
+  action?: string;
+  actor?: string;
+  since?: number;
+  until?: number;
+  limit?: number;
+  offset?: number;
+}
+
+export interface AuditListResponse {
+  items: AuditItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface StatsSeriesPoint {
@@ -373,6 +393,22 @@ export interface LogDetailResponse {
   attempts: Attempt[];
 }
 
+/** B-21: one entry of the additive per-provider report from `POST /models/sync`. */
+export interface SyncProviderOutcome {
+  providerId: string;
+  providerName: string;
+  ok: boolean;
+  /** Set when the upstream answered 2xx without a recognizable model list. */
+  warning: string | null;
+  /** Client-safe failure message; the upstream detail stays server-side. */
+  error: string | null;
+  added: number;
+  updated: number;
+  removed: number;
+  total: number;
+  latencyMs: number;
+}
+
 export interface SyncResult {
   added: number;
   updated: number;
@@ -380,6 +416,43 @@ export interface SyncResult {
   total: number;
   providerId?: string | null;
   syncedAt?: number;
+  /** Round-trip time measured by the server for a single-provider sync. */
+  latencyMs?: number;
+  /** B-21: present when the upstream answered without a recognizable model list. */
+  warning?: string;
+  /** B-21: per-provider outcomes when the bare `/models/sync` route ran. */
+  providers?: SyncProviderOutcome[];
+}
+
+/* ------------------------------------------------------- diagnostics (C-06) */
+
+export type DiagnosticStatus = 'ok' | 'warn' | 'fail';
+
+export interface DiagnosticCheck {
+  id: string;
+  status: DiagnosticStatus;
+  detail: string;
+}
+
+export interface DiagnosticsResponse {
+  scheduler: {
+    running: boolean;
+    lastSyncAt: number | null;
+    lastSyncError: string | null;
+    nextSyncInMs: number | null;
+    lastRecoveryAt: number | null;
+  };
+  storage: {
+    dbPath: string;
+    walSizeBytes: number | null;
+    dbSizeBytes: number | null;
+    busyTimeoutMs: number | null;
+    logRows: number | null;
+    attemptRows: number | null;
+    sessionRows: number | null;
+    oldestLogTs: number | null;
+  };
+  checks: DiagnosticCheck[];
 }
 
 export interface TestResult {

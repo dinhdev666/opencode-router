@@ -80,6 +80,8 @@ describe('C-20 Logs filter serialisation', () => {
     ok: 'error',
     stream: 'stream',
     range: '24h',
+    from: '',
+    to: '',
     model: 'flint 40b',
     providerId: 'p-1',
     keyId: 'k-1',

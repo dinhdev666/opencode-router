@@ -9,7 +9,14 @@ import {
   type ReactNode,
 } from 'react';
 import { CircleCheck, CircleX, Info, TriangleAlert, X } from 'lucide-react';
-import { TOAST_LIFETIME, nextToasts, type ToastTone } from '../../lib/toast-policy';
+import {
+  TOAST_LIFETIME,
+  isToastPaused,
+  nextToastInteraction,
+  nextToasts,
+  type ToastInteractionSource,
+  type ToastTone,
+} from '../../lib/toast-policy';
 
 interface ToastItem {
   id: number;
@@ -33,6 +40,9 @@ interface TimerEntry {
   /** Time left when the toast was paused (used to resume without restarting the delay). */
   remainingMs: number;
   lifetimeMs: number;
+  /** I-06: hover and focus are independent pause sources. */
+  hovered: boolean;
+  focused: boolean;
 }
 
 const ToastContext = createContext<ToastApi | null>(null);
@@ -70,25 +80,48 @@ export function ToastProvider({ children }: { children: ReactNode }): ReactNode 
   const scheduleDismiss = useCallback((id: number, tone: ToastTone): void => {
     const lifetimeMs = TOAST_LIFETIME[tone];
     const timer = window.setTimeout(() => dismissRef.current(id), lifetimeMs);
-    timers.current.set(id, { timer, expiresAt: Date.now() + lifetimeMs, remainingMs: lifetimeMs, lifetimeMs });
+    timers.current.set(id, {
+      timer,
+      expiresAt: Date.now() + lifetimeMs,
+      remainingMs: lifetimeMs,
+      lifetimeMs,
+      hovered: false,
+      focused: false,
+    });
   }, []);
 
   /** Pausing keeps the remaining delay so the operator can read a long error message. */
-  const pause = useCallback((id: number): void => {
-    const entry = timers.current.get(id);
-    if (!entry || entry.timer === null) return;
+  const pauseTimer = useCallback((entry: TimerEntry): void => {
+    if (entry.timer === null) return;
     window.clearTimeout(entry.timer);
     entry.timer = null;
     entry.remainingMs = Math.max(0, entry.expiresAt - Date.now());
   }, []);
 
-  const resume = useCallback((id: number): void => {
-    const entry = timers.current.get(id);
-    if (!entry || entry.timer !== null) return;
+  const resumeTimer = useCallback((id: number, entry: TimerEntry): void => {
+    if (entry.timer !== null || entry.hovered || entry.focused) return;
     const remaining = entry.remainingMs > 0 ? entry.remainingMs : entry.lifetimeMs;
     entry.expiresAt = Date.now() + remaining;
     entry.timer = window.setTimeout(() => dismissRef.current(id), remaining);
   }, []);
+
+  /**
+   * I-06: track pointer hover and keyboard focus separately. Leaving with the mouse while
+   * focus is still inside the toast must keep it paused, and blurring while hovered must
+   * not restart the countdown either.
+   */
+  const hold = useCallback(
+    (id: number, source: ToastInteractionSource, active: boolean): void => {
+      const entry = timers.current.get(id);
+      if (!entry) return;
+      const next = nextToastInteraction({ hovered: entry.hovered, focused: entry.focused }, source, active);
+      entry.hovered = next.hovered;
+      entry.focused = next.focused;
+      if (isToastPaused(next)) pauseTimer(entry);
+      else resumeTimer(id, entry);
+    },
+    [pauseTimer, resumeTimer],
+  );
 
   const push = useCallback(
     (tone: ToastTone, title: string, message?: string) => {
@@ -141,12 +174,14 @@ export function ToastProvider({ children }: { children: ReactNode }): ReactNode 
             key={toast.id}
             className="toast"
             role="status"
-            onMouseEnter={() => pause(toast.id)}
-            onMouseLeave={() => resume(toast.id)}
-            onFocus={() => pause(toast.id)}
+            onMouseEnter={() => hold(toast.id, 'hover', true)}
+            onMouseLeave={() => hold(toast.id, 'hover', false)}
+            onFocus={() => hold(toast.id, 'focus', true)}
             onBlur={(event) => {
               // Moving focus between the toast body and its dismiss button is not a leave.
-              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) resume(toast.id);
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                hold(toast.id, 'focus', false);
+              }
             }}
           >
             <span className="mt-0.5 flex-none">{ICONS[toast.tone]}</span>

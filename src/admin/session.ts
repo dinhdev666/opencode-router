@@ -10,6 +10,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import type { SessionRow } from '../types.js';
 import { hmacSign, safeEqual, uuid } from '../util/crypto.js';
+import { boundUserAgent } from './util.js';
 
 export const SESSION_COOKIE = 'okr_session';
 
@@ -73,11 +74,6 @@ export function trustProxyEnabled(ctx?: AppContext): boolean {
 
 export function isSecureRequest(request: FastifyRequest, ctx?: AppContext): boolean {
   if (request.protocol === 'https') return true;
-  if (trustProxyEnabled(ctx)) {
-    const forwarded = request.headers['x-forwarded-proto'];
-    const value = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    if (typeof value === 'string' && value.split(',')[0]?.trim().toLowerCase() === 'https') return true;
-  }
   // A deployment that advertises an https PUBLIC_URL is served over TLS even when
   // the socket is plain http (TLS terminated in front), so never drop `Secure`.
   return ctx?.config.publicUrl?.startsWith('https://') ?? false;
@@ -118,7 +114,8 @@ export function createSession(ctx: AppContext, request: FastifyRequest): Session
     id: uuid(),
     ttlMs: ctx.config.sessionTtlMs,
     clientIp: request.ip ?? null,
-    userAgent: typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : null,
+    // B-12: sessions outlive the request, so never persist the raw unbounded header.
+    userAgent: boundUserAgent(request.headers['user-agent']),
   });
 }
 
