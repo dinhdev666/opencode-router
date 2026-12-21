@@ -213,7 +213,11 @@ export const api = {
     return request<LoginResponse>('/login', { method: 'POST', body: { password }, redirectOn401: false });
   },
   logout(): Promise<{ ok: true }> {
-    return request<{ ok: true }>('/logout', { method: 'POST', redirectOn401: false });
+    return request<{ ok: true }>('/logout', {
+      method: 'POST',
+      redirectOn401: false,
+      signal: AbortSignal.timeout(8_000),
+    });
   },
   session(signal?: AbortSignal): Promise<SessionResponse> {
     return request<SessionResponse>('/session', { signal, redirectOn401: false });
@@ -253,6 +257,15 @@ export const api = {
     },
     test(id: string): Promise<TestResult> {
       return request<TestResult>(`/providers/${encodeURIComponent(id)}/test`, { method: 'POST' });
+    },
+    testModel(
+      id: string,
+      model: string,
+    ): Promise<{ ok: boolean; status: number; latencyMs: number; error: string | null; kind: string }> {
+      return request(`/providers/${encodeURIComponent(id)}/test-model`, {
+        method: 'POST',
+        body: { model },
+      });
     },
     /**
      * Probes a draft endpoint. With `id` and no `apiKey` the server reuses the
@@ -410,11 +423,11 @@ export const api = {
      * `fetch` so its `content-disposition` filename survives; the body is handed back
      * untouched and must never be logged.
      */
-    async exportSnapshot(password: string): Promise<{ snapshot: unknown; filename: string }> {
+    async exportSnapshot(password: string, encrypt = false): Promise<{ snapshot: unknown; filename: string }> {
       const response = await fetchExport('/settings/export', {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ password, encrypt }),
       });
       const payload = await readBody(response);
       if (!response.ok) throw errorFrom(payload, response.status);
@@ -428,6 +441,9 @@ export const api = {
     /** Replaces providers, models, gateway keys and settings with a snapshot. */
     importSnapshot(password: string, data: unknown): Promise<SettingsImportResult> {
       return request<SettingsImportResult>('/settings/import', { method: 'POST', body: { password, data } });
+    },
+    testAlert(): Promise<{ ok: true }> {
+      return request<{ ok: true }>('/alerts/test', { method: 'POST' });
     },
   },
 };

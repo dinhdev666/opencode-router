@@ -6,6 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../core/context.js';
 import type { ApiKeyLimitsPatch, ApiKeyRow } from '../types.js';
 import { generateApiKey } from '../util/crypto.js';
+import { currentKeyRateLimiter } from '../gateway/key-limits.js';
 import {
   ADMIN_ROUTE_LIMITS,
   HttpError,
@@ -20,6 +21,9 @@ import {
   keyNameFrom,
   keyRateLimitCreateFrom,
   keyRateLimitFrom,
+  keyQuotaLimitFrom,
+  MAX_KEY_DAILY_REQUEST_LIMIT,
+  MAX_KEY_TOKEN_LIMIT,
 } from './util.js';
 
 interface ApiKeyView {
@@ -38,6 +42,9 @@ interface ApiKeyView {
   allowedModels: string[];
   /** F-01: optional expiry timestamp; null means the key never expires. */
   expiresAt: number | null;
+  dailyRequestLimit: number;
+  dailyTokenLimit: number;
+  monthlyTokenLimit: number;
 }
 
 function apiKeyView(row: ApiKeyRow): ApiKeyView {
@@ -54,6 +61,9 @@ function apiKeyView(row: ApiKeyRow): ApiKeyView {
     rateLimitRpm: row.rateLimitRpm,
     allowedModels: row.allowedModels,
     expiresAt: row.expiresAt,
+    dailyRequestLimit: row.dailyRequestLimit,
+    dailyTokenLimit: row.dailyTokenLimit,
+    monthlyTokenLimit: row.monthlyTokenLimit,
   };
 }
 
@@ -64,7 +74,21 @@ function loadKey(ctx: AppContext, id: string): ApiKeyRow {
 }
 
 export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void {
-  scope.get('/keys', async () => ({ keys: ctx.repo.listApiKeys().map(apiKeyView) }));
+  scope.get('/keys', async () => {
+    const now = new Date();
+    const day = `day:${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}`;
+    const month = `month:${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+    return {
+      keys: ctx.repo.listApiKeys().map((row) => {
+        const dayUsage = ctx.repo.getApiKeyUsage(row.id, day);
+        const monthUsage = ctx.repo.getApiKeyUsage(row.id, month);
+        return {
+          ...apiKeyView(row),
+          usage: { day: dayUsage, month: { tokens: monthUsage.tokens } },
+        };
+      }),
+    };
+  });
 
   scope.post('/keys', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
@@ -75,7 +99,20 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     const rateLimitRpm = keyRateLimitCreateFrom(body.rateLimitRpm);
     const allowedModels = keyAllowedModelsCreateFrom(body.allowedModels);
     const expiresAt = keyExpiresAtCreateFrom(body.expiresAt);
-    const { row, plaintext } = ctx.repo.createApiKey(name, { rateLimitRpm, allowedModels, expiresAt });
+    const dailyRequestLimit =
+      keyQuotaLimitFrom(body.dailyRequestLimit, 'dailyRequestLimit', MAX_KEY_DAILY_REQUEST_LIMIT) ?? 0;
+    const dailyTokenLimit =
+      keyQuotaLimitFrom(body.dailyTokenLimit, 'dailyTokenLimit', MAX_KEY_TOKEN_LIMIT) ?? 0;
+    const monthlyTokenLimit =
+      keyQuotaLimitFrom(body.monthlyTokenLimit, 'monthlyTokenLimit', MAX_KEY_TOKEN_LIMIT) ?? 0;
+    const { row, plaintext } = ctx.repo.createApiKey(name, {
+      rateLimitRpm,
+      allowedModels,
+      expiresAt,
+      dailyRequestLimit,
+      dailyTokenLimit,
+      monthlyTokenLimit,
+    });
     audit(ctx, 'key.create', row.id, `name=${name} prefix=${row.keyPrefix}`, request);
     return { key: apiKeyView(row), plaintext };
   });
@@ -98,6 +135,20 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     if (allowedModels !== undefined) patch.allowedModels = allowedModels;
     const expiresAt = keyExpiresAtFrom(body.expiresAt);
     if (expiresAt !== undefined) patch.expiresAt = expiresAt;
+    const dailyRequestLimit = keyQuotaLimitFrom(
+      body.dailyRequestLimit,
+      'dailyRequestLimit',
+      MAX_KEY_DAILY_REQUEST_LIMIT,
+    );
+    if (dailyRequestLimit !== undefined) patch.dailyRequestLimit = dailyRequestLimit;
+    const dailyTokenLimit = keyQuotaLimitFrom(body.dailyTokenLimit, 'dailyTokenLimit', MAX_KEY_TOKEN_LIMIT);
+    if (dailyTokenLimit !== undefined) patch.dailyTokenLimit = dailyTokenLimit;
+    const monthlyTokenLimit = keyQuotaLimitFrom(
+      body.monthlyTokenLimit,
+      'monthlyTokenLimit',
+      MAX_KEY_TOKEN_LIMIT,
+    );
+    if (monthlyTokenLimit !== undefined) patch.monthlyTokenLimit = monthlyTokenLimit;
     if (Object.keys(patch).length === 0) fail(400, 'invalid_request', 'No supported fields to update');
     // B-15: a revoked key cannot authenticate again, so reporting `enabled:true` would
     // claim a usable credential. The dashboard maps this documented `409 key_revoked`
@@ -150,6 +201,7 @@ export function registerKeyRoutes(scope: FastifyInstance, ctx: AppContext): void
     const id = (request.params as { id: string }).id;
     const removed = ctx.repo.deleteApiKey(id);
     if (!removed) throw new HttpError(404, 'key_not_found', `API key "${id}" not found`);
+    currentKeyRateLimiter().forget(id);
     audit(ctx, 'key.delete', id, `removed=${removed}`, request);
     return { ok: true };
   });

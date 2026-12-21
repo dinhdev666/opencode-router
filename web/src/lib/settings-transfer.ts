@@ -14,12 +14,13 @@ import type { SettingsSnapshot } from './types.js';
 /** The server always emits v1 of the envelope; importing anything else is refused client-side. */
 export const SNAPSHOT_KIND = 'opencode-router.settings';
 export const SNAPSHOT_VERSION = 1;
+export const ENCRYPTED_SNAPSHOT_KIND = 'opencode-router.settings.encrypted';
 
 /**
  * Local ceiling for a picked file. The admin route rejects a larger body with 413, but
  * reading a multi-hundred-megabyte file into memory first would already hurt the tab.
  */
-export const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+export const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 
 /** Server filename shape, mirrored client-side when the response omits `content-disposition`. */
 export function snapshotFilename(exportedAt: number): string {
@@ -46,6 +47,11 @@ export type SnapshotParseResult =
   | { ok: true; snapshot: SettingsSnapshot }
   | { ok: false; error: string };
 
+export type BackupParseResult =
+  | { ok: true; snapshot: SettingsSnapshot; encrypted: false }
+  | { ok: true; envelope: Record<string, unknown>; encrypted: true }
+  | { ok: false; error: string };
+
 /**
  * Validates the envelope the admin API accepts. Only the fields the server actually
  * requires are checked: a snapshot round-tripped through a newer router must still import.
@@ -56,10 +62,16 @@ export function parseSnapshot(value: unknown): SnapshotParseResult {
   if (root.kind !== SNAPSHOT_KIND || root.version !== SNAPSHOT_VERSION) {
     return { ok: false, error: 'The file is not an OpenCode Router settings snapshot (or a version this dashboard cannot read).' };
   }
-  for (const field of ['settings', 'providers', 'models', 'apiKeys'] as const) {
-    if (root[field] === undefined) {
-      return { ok: false, error: `The snapshot is incomplete: “${field}” is missing.` };
+  if (asRecord(root.settings) === null) {
+    return { ok: false, error: 'The snapshot is malformed: “settings” must be an object.' };
+  }
+  for (const field of ['providers', 'models', 'apiKeys'] as const) {
+    if (!Array.isArray(root[field])) {
+      return { ok: false, error: `The snapshot is malformed: “${field}” must be an array.` };
     }
+  }
+  if (typeof root.exportedAt !== 'number' || !Number.isFinite(root.exportedAt)) {
+    return { ok: false, error: 'The snapshot is malformed: “exportedAt” must be a valid timestamp.' };
   }
   // The arrays are passed on untouched: the dashboard must not normalise the snapshot it
   // is about to hand to the server.
@@ -80,6 +92,15 @@ export function readSnapshotBody(body: string | unknown): SnapshotParseResult {
     }
   }
   return parseSnapshot(parsed);
+}
+
+export function parseBackup(value: unknown): BackupParseResult {
+  const root = asRecord(value);
+  if (root?.kind === ENCRYPTED_SNAPSHOT_KIND) {
+    return { ok: true, envelope: root, encrypted: true };
+  }
+  const parsed = parseSnapshot(value);
+  return parsed.ok ? { ...parsed, encrypted: false } : parsed;
 }
 
 /**
@@ -106,6 +127,29 @@ export function decodeSnapshotContent(content: string): SnapshotParseResult {
     return { ok: false, error: 'The selected file could not be decoded as UTF-8.' };
   }
   return readSnapshotBody(text);
+}
+
+export function decodeBackupContent(content: string): BackupParseResult {
+  const comma = content.indexOf(',');
+  const payload = content.startsWith('data:') && comma >= 0 ? content.slice(comma + 1) : content;
+  let binary: string;
+  try {
+    binary = atob(payload);
+  } catch {
+    return { ok: false, error: 'The selected file could not be decoded.' };
+  }
+  let text: string;
+  try {
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, error: 'The selected file could not be decoded as UTF-8.' };
+  }
+  try {
+    return parseBackup(JSON.parse(text) as unknown);
+  } catch {
+    return { ok: false, error: 'The selected file is not valid JSON.' };
+  }
 }
 
 /** The server filename, or the same shape derived from the snapshot's own `exportedAt`. */

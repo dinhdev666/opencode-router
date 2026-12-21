@@ -41,19 +41,23 @@ export class SseParser {
 
 /** Earliest SSE blank-line boundary (\n\n, \r\n\r\n, \r\n\n, \n\r\n or \r\r). */
 function nextFrameBoundary(buffer: string): { index: number; length: number } | null {
-  for (let index = 0; index < buffer.length; index += 1) {
-    const first = buffer[index];
-    const second = buffer[index + 1];
-    if (first === '\n') {
-      if (second === '\n') return { index, length: 2 };
-      if (second === '\r' && buffer[index + 2] === '\n') return { index, length: 3 };
-    } else if (first === '\r') {
-      if (second === '\r') return { index, length: 2 };
-      if (second === '\n') {
-        if (buffer[index + 2] === '\r' && buffer[index + 3] === '\n') return { index, length: 4 };
-        if (buffer[index + 2] === '\n') return { index, length: 3 };
-      }
+  const tokenLength = (at: number): number => {
+    if (at >= buffer.length) return 0;
+    const char = buffer[at];
+    if (char === '\n') return 1;
+    if (char === '\r') return buffer[at + 1] === '\n' ? 2 : 1;
+    return 0;
+  };
+  let index = 0;
+  while (index < buffer.length) {
+    const first = tokenLength(index);
+    if (first === 0) {
+      index += 1;
+      continue;
     }
+    const second = tokenLength(index + first);
+    if (second > 0) return { index, length: first + second };
+    index += first;
   }
   return null;
 }

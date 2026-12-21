@@ -22,9 +22,6 @@ importers:
       fastify:
         specifier: ^5.6.1
         version: 5.12.8
-      pino-pretty:
-        specifier: ^13.1.2
-        version: 13.2.0
     devDependencies:
       '@fontsource-variable/inter':
         specifier: ^5.3.1
@@ -47,6 +44,9 @@ importers:
       lucide-react:
         specifier: ^0.545.0
         version: 0.545.0(react@19.3.1)
+      pino-pretty:
+        specifier: ^13.1.2
+        version: 13.2.0
       react:
         specifier: ^19.2.0
         version: 19.3.1

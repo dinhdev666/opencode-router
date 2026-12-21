@@ -5,6 +5,7 @@
  * snapshot, and both directions require the dashboard password again.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import type { AppContext } from '../core/context.js';
 import { verifyDashboardPasswordAsync } from '../core/seed.js';
 import {
@@ -29,10 +30,15 @@ import {
   parseModelReasoningStrict,
 } from '../util/models.js';
 import { resetRotationCursor } from '../gateway/rotation.js';
+import { resetKeyRateLimiter } from '../gateway/key-limits.js';
+import { resetAuthFailureThrottle } from '../gateway/ip-throttle.js';
+import { resetApiKeyTouchThrottle } from '../gateway/auth.js';
+import { resetModelAffinity } from '../gateway/model-affinity.js';
 import { bumpConfigGeneration } from './config-generation.js';
 import { clearHeartbeatMemo, clearStatsCache } from './stats.js';
 import {
   ADMIN_VERSION,
+  ADMIN_IMPORT_BODY_LIMIT,
   ADMIN_ROUTE_LIMITS,
   HttpError,
   MAX_PROVIDER_BASE_URL_CHARS,
@@ -43,6 +49,7 @@ import {
   assertNoControlChars,
   assertPasswordLength,
   assertPublicProviderUrl,
+  assertPublicProviderUrlResolved,
   audit,
   fail,
   httpBaseUrl,
@@ -51,6 +58,13 @@ import {
   keyExpiresAtImportFrom,
   keyNameFrom,
   keyRateLimitImportFrom,
+  keyQuotaLimitFrom,
+  modelAliasesFrom,
+  providerConcurrencyFrom,
+  providerHeadersFrom,
+  providerWeightFrom,
+  MAX_KEY_DAILY_REQUEST_LIMIT,
+  MAX_KEY_TOKEN_LIMIT,
   modelIdFrom,
   modelNameFrom,
   optionalStrictInt,
@@ -68,6 +82,66 @@ export const SNAPSHOT_VERSION = 1;
 const MAX_SNAPSHOT_PROVIDERS = 500;
 const MAX_SNAPSHOT_MODELS = 20_000;
 const MAX_SNAPSHOT_KEYS = 1_000;
+const ENCRYPTED_KIND = 'opencode-router.settings.encrypted';
+const ENCRYPTED_VERSION = 1;
+const BACKUP_N = 16_384;
+const BACKUP_R = 8;
+const BACKUP_P = 1;
+
+function encryptSnapshot(snapshot: SettingsSnapshot, password: string): Record<string, unknown> {
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const key = scryptSync(password, salt, 32, { N: BACKUP_N, r: BACKUP_R, p: BACKUP_P });
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(`${ENCRYPTED_KIND}:${ENCRYPTED_VERSION}`));
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(snapshot), 'utf8'), cipher.final()]);
+  return {
+    kind: ENCRYPTED_KIND,
+    version: ENCRYPTED_VERSION,
+    kdf: { name: 'scrypt', N: BACKUP_N, r: BACKUP_R, p: BACKUP_P, salt: salt.toString('base64url') },
+    cipher: 'aes-256-gcm',
+    iv: iv.toString('base64url'),
+    tag: cipher.getAuthTag().toString('base64url'),
+    data: ciphertext.toString('base64url'),
+  };
+}
+
+function decryptSnapshot(envelope: Record<string, unknown>, password: string): unknown {
+  if (envelope.version !== ENCRYPTED_VERSION || envelope.cipher !== 'aes-256-gcm') {
+    fail(400, 'invalid_request', 'Unsupported encrypted backup format');
+  }
+  const kdf = envelope.kdf as Record<string, unknown> | undefined;
+  if (
+    !kdf ||
+    kdf.name !== 'scrypt' ||
+    kdf.N !== BACKUP_N ||
+    kdf.r !== BACKUP_R ||
+    kdf.p !== BACKUP_P ||
+    typeof kdf.salt !== 'string' ||
+    typeof envelope.iv !== 'string' ||
+    typeof envelope.tag !== 'string' ||
+    typeof envelope.data !== 'string'
+  ) {
+    fail(400, 'invalid_request', 'Malformed encrypted backup');
+  }
+  try {
+    const key = scryptSync(password, Buffer.from(kdf.salt, 'base64url'), 32, {
+      N: BACKUP_N,
+      r: BACKUP_R,
+      p: BACKUP_P,
+    });
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.iv, 'base64url'));
+    decipher.setAAD(Buffer.from(`${ENCRYPTED_KIND}:${ENCRYPTED_VERSION}`));
+    decipher.setAuthTag(Buffer.from(envelope.tag, 'base64url'));
+    const plaintext = Buffer.concat([
+      decipher.update(Buffer.from(envelope.data, 'base64url')),
+      decipher.final(),
+    ]).toString('utf8');
+    return JSON.parse(plaintext) as unknown;
+  } catch {
+    fail(400, 'invalid_request', 'Encrypted backup could not be decrypted with this password');
+  }
+}
 
 /**
  * Settings the admin API persists on its own (model-sync bookkeeping). They are not part
@@ -247,11 +321,15 @@ function parseProviders(value: unknown, ctx: AppContext): ProviderRow[] {
       failureCount: requireCount(entry.failureCount, `${field}.failureCount`, 0),
       createdAt: requireTimestamp(entry.createdAt, `${field}.createdAt`, now),
       updatedAt: requireTimestamp(entry.updatedAt, `${field}.updatedAt`, now),
+      headers: providerHeadersFrom(entry.headers) ?? {},
+      modelAliases: modelAliasesFrom(entry.modelAliases) ?? {},
+      maxConcurrency: providerConcurrencyFrom(entry.maxConcurrency) ?? 0,
+      weight: providerWeightFrom(entry.weight) ?? 1,
     };
   });
 }
 
-function parseModels(value: unknown): ModelRow[] {
+function parseModels(value: unknown, providerIds: ReadonlySet<string>): ModelRow[] {
   const entries = requireArray(value, 'data.models', MAX_SNAPSHOT_MODELS);
   const seen = new Set<string>();
   return entries.map((entry, index) => {
@@ -267,12 +345,19 @@ function parseModels(value: unknown): ModelRow[] {
     }
     const now = Date.now();
     const rawName = entry.name === undefined || entry.name === null ? null : modelNameFrom(entry.name, `${field}.name`);
+    const providerId = entry.providerId === undefined || entry.providerId === null
+      ? null
+      : requireField(entry.providerId, `${field}.providerId`, MAX_PROVIDER_ID_CHARS);
+    if (providerId !== null && !providerIds.has(providerId)) {
+      fail(400, 'invalid_request', `${field}.providerId references an unknown provider`);
+    }
+    if (source === 'sync' && providerId === null) {
+      fail(400, 'invalid_request', `${field}.providerId is required for synced models`);
+    }
     return {
       id,
       name: rawName ?? id,
-      providerId: entry.providerId === undefined || entry.providerId === null
-        ? null
-        : requireField(entry.providerId, `${field}.providerId`, MAX_PROVIDER_ID_CHARS),
+      providerId,
       contextLength: optionalTimestamp(entry.contextLength, `${field}.contextLength`),
       maxOutputTokens: optionalTimestamp(entry.maxOutputTokens, `${field}.maxOutputTokens`),
       capabilities: parseCapabilities(entry.capabilities, `${field}.capabilities`),
@@ -302,6 +387,11 @@ function parseApiKeys(value: unknown): ApiKeyRow[] {
     seenIds.add(id);
     seenHashes.add(keyHash);
     const now = Date.now();
+    const revokedAt = optionalTimestamp(entry.revokedAt, `${field}.revokedAt`);
+    const enabled = optionalFlag(entry.enabled, `${field}.enabled`, true);
+    if (enabled && revokedAt !== null) {
+      fail(400, 'invalid_request', `${field} cannot be enabled after it was revoked`);
+    }
     return {
       id,
       // A9: same cap as POST/PATCH /keys.
@@ -309,11 +399,11 @@ function parseApiKeys(value: unknown): ApiKeyRow[] {
       keyHash,
       keyPrefix: requireField(entry.keyPrefix, `${field}.keyPrefix`, 16),
       keySuffix: requireField(entry.keySuffix, `${field}.keySuffix`, 16),
-      enabled: optionalFlag(entry.enabled, `${field}.enabled`, true),
+      enabled,
       requestCount: requireCount(entry.requestCount, `${field}.requestCount`, 0),
       lastUsedAt: optionalTimestamp(entry.lastUsedAt, `${field}.lastUsedAt`),
       createdAt: requireTimestamp(entry.createdAt, `${field}.createdAt`, now),
-      revokedAt: optionalTimestamp(entry.revokedAt, `${field}.revokedAt`),
+      revokedAt,
       // C3: the same validators as POST/PATCH /keys, so a budget or allowlist the admin
       // routes accept always re-imports. An older snapshot without the fields falls back
       // to "unlimited / every model" instead of being refused.
@@ -321,6 +411,12 @@ function parseApiKeys(value: unknown): ApiKeyRow[] {
       allowedModels: keyAllowedModelsImportFrom(entry.allowedModels, `${field}.allowedModels`),
       // F-01: key expiry is part of the snapshot row; older snapshots omit it.
       expiresAt: keyExpiresAtImportFrom(entry.expiresAt, `${field}.expiresAt`),
+      dailyRequestLimit:
+        keyQuotaLimitFrom(entry.dailyRequestLimit, `${field}.dailyRequestLimit`, MAX_KEY_DAILY_REQUEST_LIMIT, true) ?? 0,
+      dailyTokenLimit:
+        keyQuotaLimitFrom(entry.dailyTokenLimit, `${field}.dailyTokenLimit`, MAX_KEY_TOKEN_LIMIT, true) ?? 0,
+      monthlyTokenLimit:
+        keyQuotaLimitFrom(entry.monthlyTokenLimit, `${field}.monthlyTokenLimit`, MAX_KEY_TOKEN_LIMIT, true) ?? 0,
     };
   });
 }
@@ -335,10 +431,12 @@ function parseSnapshot(ctx: AppContext, raw: unknown): SnapshotData {
     fail(400, 'invalid_request', `data.version must be ${SNAPSHOT_VERSION}`);
   }
   const currentHash = ctx.repo.getSetting('dashboard_password_hash') ?? '';
+  const providers = parseProviders(raw.providers, ctx);
+  const providerIds = new Set(providers.map((provider) => provider.id));
   return {
     settings: parseSettings(raw.settings, currentHash),
-    providers: parseProviders(raw.providers, ctx),
-    models: parseModels(raw.models),
+    providers,
+    models: parseModels(raw.models, providerIds),
     apiKeys: parseApiKeys(raw.apiKeys),
   };
 }
@@ -374,10 +472,12 @@ function buildSnapshot(ctx: AppContext): SettingsSnapshot {
 export const TRANSFER_MAX_ATTEMPTS = 10;
 export const TRANSFER_WINDOW_MS = 5 * 60 * 1000;
 const transferAttempts = new Map<string, { count: number; firstAt: number }>();
+const inFlightTransfers = new Map<string, number>();
 
 /** Test helper: forget every recorded transfer password failure. */
 export function resetTransferAttempts(): void {
   transferAttempts.clear();
+  inFlightTransfers.clear();
 }
 
 /** Test helper: how many session buckets the rate limiter currently tracks. */
@@ -402,10 +502,13 @@ function transferRateLimit(sessionId: string | null, now: number): number {
   const record = transferAttempts.get(sessionId);
   if (!record || now - record.firstAt >= TRANSFER_WINDOW_MS) {
     transferAttempts.delete(sessionId);
-    return 0;
   }
-  if (record.count < TRANSFER_MAX_ATTEMPTS) return 0;
-  return Math.max(1, Math.ceil((record.firstAt + TRANSFER_WINDOW_MS - now) / 1000));
+  const active = transferAttempts.get(sessionId);
+  const pending = inFlightTransfers.get(sessionId) ?? 0;
+  const count = (active?.count ?? 0) + pending;
+  if (count < TRANSFER_MAX_ATTEMPTS) return 0;
+  const firstAt = active?.firstAt ?? now;
+  return Math.max(1, Math.ceil((firstAt + TRANSFER_WINDOW_MS - now) / 1000));
 }
 
 export function recordTransferFailure(sessionId: string | null, now: number): void {
@@ -453,6 +556,33 @@ export function assertPasswordAttemptAllowed(
 }
 
 /**
+ * Reserves one password-verification slot after checking the shared limit. The check and
+ * reservation are synchronous, so concurrent requests cannot all pass the limit before
+ * the first scrypt callback records a failure.
+ */
+export function reservePasswordAttempt(
+  ctx: AppContext,
+  sessionId: string | null,
+  action: string,
+  request: FastifyRequest,
+  reply: FastifyReply,
+): void {
+  assertPasswordAttemptAllowed(ctx, sessionId, action, request, reply);
+  if (sessionId !== null) {
+    inFlightTransfers.set(sessionId, (inFlightTransfers.get(sessionId) ?? 0) + 1);
+  }
+}
+
+/** Releases the reservation and records the failure only when verification failed. */
+export function finishPasswordAttempt(sessionId: string | null, failed: boolean, now = Date.now()): void {
+  if (sessionId === null) return;
+  const pending = inFlightTransfers.get(sessionId) ?? 0;
+  if (pending <= 1) inFlightTransfers.delete(sessionId);
+  else inFlightTransfers.set(sessionId, pending - 1);
+  if (failed) recordTransferFailure(sessionId, now);
+}
+
+/**
  * Both directions re-ask for the dashboard password, because the snapshot it hands out —
  * or takes in — contains every credential the instance holds.
  */
@@ -461,27 +591,65 @@ async function confirmPassword(
   request: FastifyRequest,
   reply: FastifyReply,
   action: string,
-): Promise<void> {
+): Promise<string> {
   const sessionId = request.adminSession?.id ?? null;
   const now = Date.now();
-  assertPasswordAttemptAllowed(ctx, sessionId, action, request, reply);
+  reservePasswordAttempt(ctx, sessionId, action, request, reply);
   const body = jsonBody(request);
   const password = asString(body.password);
-  if (!password) fail(400, 'invalid_request', 'password is required');
-  assertPasswordLength(password, 'password');
-  if (!(await verifyDashboardPasswordAsync(ctx, password))) {
-    recordTransferFailure(sessionId, now);
+  if (!password) {
+    finishPasswordAttempt(sessionId, false, now);
+    fail(400, 'invalid_request', 'password is required');
+  }
+  try {
+    assertPasswordLength(password, 'password');
+  } catch (error) {
+    finishPasswordAttempt(sessionId, false, now);
+    throw error;
+  }
+  let verified = false;
+  try {
+    verified = await verifyDashboardPasswordAsync(ctx, password);
+  } catch (error) {
+    finishPasswordAttempt(sessionId, false, now);
+    throw error;
+  }
+  if (!verified) {
+    finishPasswordAttempt(sessionId, true, now);
     audit(ctx, `${action}.denied`, null, 'invalid password', request);
     throw new HttpError(401, 'invalid_password', 'Invalid password');
   }
+  finishPasswordAttempt(sessionId, false, now);
   clearTransferAttempts(sessionId);
+  return password;
 }
 
 export function registerTransferRoutes(scope: FastifyInstance, ctx: AppContext): void {
   // Credentials-only body (I-04): the snapshot comes back in the response, not the request.
   scope.post('/settings/export', ADMIN_ROUTE_LIMITS.credentials, async (request, reply) => {
-    await confirmPassword(ctx, request, reply, 'settings.export');
+    const password = await confirmPassword(ctx, request, reply, 'settings.export');
     const snapshot = buildSnapshot(ctx);
+    if (
+      snapshot.providers.length > MAX_SNAPSHOT_PROVIDERS ||
+      snapshot.models.length > MAX_SNAPSHOT_MODELS ||
+      snapshot.apiKeys.length > MAX_SNAPSHOT_KEYS
+    ) {
+      fail(
+        413,
+        'payload_too_large',
+        'The configuration exceeds the import limits (500 providers, 20000 models, 1000 keys); export was not created',
+      );
+    }
+    const encrypt = jsonBody(request).encrypt === true;
+    const output = encrypt ? encryptSnapshot(snapshot, password) : snapshot;
+    const serialized = JSON.stringify(output, null, 2);
+    if (Buffer.byteLength(serialized, 'utf8') > ADMIN_IMPORT_BODY_LIMIT - 1024) {
+      fail(
+        413,
+        'payload_too_large',
+        'The configuration snapshot exceeds the 16 MiB import-body limit; export was not created',
+      );
+    }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     audit(
       ctx,
@@ -495,18 +663,33 @@ export function registerTransferRoutes(scope: FastifyInstance, ctx: AppContext):
       .header('content-disposition', `attachment; filename="opencode-router-settings-${stamp}.json"`)
       // The body carries secrets; never let a proxy or the browser cache it.
       .header('cache-control', 'no-store');
-    return reply.send(JSON.stringify(snapshot, null, 2));
+    return reply.send(serialized);
   });
 
   // I-04: the one admin mutation that legitimately carries a large JSON snapshot.
   scope.post('/settings/import', ADMIN_ROUTE_LIMITS.import, async (request, reply) => {
-    await confirmPassword(ctx, request, reply, 'settings.import');
+    const password = await confirmPassword(ctx, request, reply, 'settings.import');
     const body = jsonBody(request);
-    const snapshot = parseSnapshot(ctx, body.data);
+    const rawData = body.data;
+    const importedData =
+      rawData !== null &&
+      typeof rawData === 'object' &&
+      !Array.isArray(rawData) &&
+      (rawData as Record<string, unknown>).kind === ENCRYPTED_KIND
+        ? decryptSnapshot(rawData as Record<string, unknown>, password)
+        : rawData;
+    const snapshot = parseSnapshot(ctx, importedData);
+    for (const provider of snapshot.providers) {
+      await assertPublicProviderUrlResolved(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
+    }
     // B-13: a restore replaces the whole catalog; any sync still probing upstream must
     // abort when it resumes instead of writing pre-import results over this snapshot.
     bumpConfigGeneration();
-    const counts: SnapshotCounts = ctx.repo.restoreSnapshot(snapshot);
+    const { counts, sessionsRevoked } = ctx.repo.transaction(() => {
+      const restored: SnapshotCounts = ctx.repo.restoreSnapshot(snapshot);
+      const revoked = ctx.repo.deleteOtherSessions(request.adminSession?.id ?? null);
+      return { counts: restored, sessionsRevoked: revoked };
+    });
     // A5: the tables were replaced wholesale, so every process-level view of them must
     // be dropped in the same request: the ~2 s stats TTL caches, the round-robin cursor
     // (its index may no longer exist) and the transfer-rate-limit buckets, whose keys
@@ -515,9 +698,13 @@ export function registerTransferRoutes(scope: FastifyInstance, ctx: AppContext):
     clearHeartbeatMemo();
     resetRotationCursor();
     resetTransferAttempts();
+    resetKeyRateLimiter();
+    resetAuthFailureThrottle();
+    resetApiKeyTouchThrottle();
+    resetModelAffinity();
+    ctx.metricsCache = undefined;
     // A restored snapshot can carry a different password: keep the current session (the
     // operator just proved the password) and revoke every other one.
-    const sessionsRevoked = ctx.repo.deleteOtherSessions(request.adminSession?.id ?? null);
     audit(
       ctx,
       'settings.import',

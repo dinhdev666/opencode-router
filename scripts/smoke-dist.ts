@@ -164,6 +164,11 @@ export async function runSmokeDist(options: SmokeOptions = {}): Promise<SmokeRes
       child.kill('SIGKILL');
       return failure(`server did not exit within ${shutdownTimeoutMs}ms of SIGTERM`);
     }
+    if (child.exitCode !== 0 || child.signalCode !== null) {
+      return failure(
+        `server did not shut down cleanly after SIGTERM (code=${child.exitCode ?? 'none'}, signal=${child.signalCode ?? 'none'})`,
+      );
+    }
     log('smoke: clean SIGTERM shutdown');
 
     return { status: 'passed', detail: 'health 200, /dashboard 302 → /login, clean SIGTERM' };

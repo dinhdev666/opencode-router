@@ -98,11 +98,10 @@ export function AuthProvider({ children }: { children: ReactNode }): ReactNode {
   }, []);
 
   const logout = useCallback(async () => {
-    try {
-      await api.logout();
-    } finally {
-      if (mounted.current) dispatch({ type: 'resolved', session: null, authenticated: false });
-    }
+    // Only a confirmed server logout may clear the local session; the HttpOnly cookie is
+    // still valid if the request failed, so the UI must not pretend it was signed out.
+    await api.logout();
+    if (mounted.current) dispatch({ type: 'resolved', session: null, authenticated: false });
   }, []);
 
   const touch = useCallback(() => dispatch({ type: 'touch' }), []);

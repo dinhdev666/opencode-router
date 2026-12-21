@@ -72,6 +72,19 @@ function apply(theme: Theme, persistPreference: ThemePreference | null): void {
 
 /** Undoes the OS-theme subscription installed by `initTheme`/system mode (safe when unset). */
 let detachSystemTheme: (() => void) | null = null;
+let detachStorageWatch: (() => void) | null = null;
+
+function watchStoredTheme(): void {
+  detachStorageWatch?.();
+  detachStorageWatch = null;
+  if (typeof window === 'undefined') return;
+  const onChange = (event: StorageEvent): void => {
+    if (event.key !== STORAGE_KEY) return;
+    applyPreference(readStored() ?? 'system');
+  };
+  window.addEventListener('storage', onChange);
+  detachStorageWatch = () => window.removeEventListener('storage', onChange);
+}
 
 /**
  * A19: the OS-preference listener scans on every `initTheme()` (HMR, any future re-init),
@@ -112,6 +125,7 @@ function applyPreference(preference: ThemePreference): void {
 /** Called once from main.tsx before React renders. */
 export function initTheme(): Theme {
   disposeTheme();
+  watchStoredTheme();
   const stored = readStored();
   const preference = stored ?? 'system';
   const theme = resolveTheme(preference, systemTheme());

@@ -41,7 +41,9 @@ export default defineConfig({
     strictPort: false,
     host: '127.0.0.1',
     proxy: {
-      '/admin': { target: API_TARGET, changeOrigin: true },
+      // Keep the browser Host for /admin: the server's CSRF guard compares Origin with
+      // the request Host, so rewriting it to the API target breaks every mutation.
+      '/admin': { target: API_TARGET },
       '/v1': { target: API_TARGET, changeOrigin: true },
       '/health': { target: API_TARGET, changeOrigin: true },
     },
@@ -49,7 +51,7 @@ export default defineConfig({
   preview: {
     port: 5199,
     proxy: {
-      '/admin': { target: API_TARGET, changeOrigin: true },
+      '/admin': { target: API_TARGET },
       '/v1': { target: API_TARGET, changeOrigin: true },
     },
   },

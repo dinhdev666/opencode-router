@@ -22,6 +22,7 @@ export interface AppContext {
 }
 
 let activeRequests = 0;
+let draining = false;
 
 export function incActiveRequests(): void {
   activeRequests += 1;
@@ -33,4 +34,12 @@ export function decActiveRequests(): void {
 
 export function getActiveRequests(): number {
   return activeRequests;
+}
+
+export function setDraining(value: boolean): void {
+  draining = value;
+}
+
+export function isDraining(): boolean {
+  return draining;
 }

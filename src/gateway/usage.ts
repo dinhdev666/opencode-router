@@ -98,6 +98,8 @@ export function extractUsageFromJson(payload: unknown): Partial<Usage> {
 /** Usage from a single SSE `data:` payload. */
 export function extractUsageFromFrame(data: string | null | undefined): Partial<Usage> {
   if (!data || data === '[DONE]') return {};
+  // Most token/chunk frames have no usage object; avoid JSON.parse on the hot path.
+  if (!data.includes('usage')) return {};
   try {
     return extractUsageFromJson(JSON.parse(data) as unknown);
   } catch {

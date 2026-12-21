@@ -17,11 +17,18 @@ import { forwardHeaders } from './forward-headers.js';
 import { sendApiError } from './errors.js';
 import { emitProvider, newAttempt, recordRequestLog } from './logging.js';
 import { normalizeBody } from './normalize.js';
-import { learnedModelOwner, rememberModelOwner } from './model-affinity.js';
+import { acquireProviderSlot } from './provider-limits.js';
+import {
+  learnedModelOwner,
+  learnedStickyProvider,
+  rememberModelOwner,
+  rememberStickyProvider,
+} from './model-affinity.js';
 import { nextBoundary, rewriteSseFrame, stripXOpencodeText } from './payload-rewrite.js';
 import { gatewayState } from './preauth.js';
 import { orderProviders, parseRotationStrategy } from './rotation.js';
 import { securityHeaders } from './security-headers.js';
+import { notifyAllProvidersFailed, notifyProviderEvent } from '../admin/alerts.js';
 import { emptyUsage, extractUsageFromFrame, extractUsageFromJson, mergeUsage } from './usage.js';
 
 interface ProxyRoute {
@@ -37,6 +44,8 @@ interface ProxyRoute {
    * stray `stream` field is the client's own input, not the gateway's to rewrite).
    */
   buffered?: boolean;
+  /** Legacy/plain JSON surfaces skip chat-only stream_options/usage injection. */
+  plain?: boolean;
 }
 
 /** Hard cap on one unterminated SSE frame (GW-05); prevents unbounded buffering. */
@@ -64,6 +73,7 @@ const RESPONSE_HEADER_PREFIXES = ['x-ratelimit-', 'anthropic-ratelimit-', 'x-sta
 
 const PROXY_ROUTES: ProxyRoute[] = [
   { url: '/v1/chat/completions', surface: 'chat', upstreamPath: '/chat/completions' },
+  { url: '/v1/completions', surface: 'chat', upstreamPath: '/completions', plain: true },
   { url: '/v1/responses', surface: 'responses', upstreamPath: '/responses' },
   // OpenAI Responses clients count input tokens here; it is a pass-through token
   // counter like `/messages/count_tokens`, so it must not log generation usage.
@@ -77,6 +87,8 @@ const PROXY_ROUTES: ProxyRoute[] = [
   // C2: OpenAI Embeddings. Buffered-only (see `ProxyRoute.buffered`); usage is read from
   // `prompt_tokens`/`total_tokens`, so the row's `output_tokens` stays 0.
   { url: '/v1/embeddings', surface: 'embeddings', upstreamPath: '/embeddings', buffered: true },
+  { url: '/v1/moderations', surface: 'chat', upstreamPath: '/moderations', buffered: true, plain: true },
+  { url: '/v1/images/generations', surface: 'chat', upstreamPath: '/images/generations', buffered: true, plain: true },
   {
     url: '/v1/messages/count_tokens',
     surface: 'messages',
@@ -324,6 +336,7 @@ function emitProviderTransition(
   const lapsedCooldown = previous.cooldownUntil !== null && previous.cooldownUntil <= now;
   if (previous.status === event.state && !lapsedCooldown) return;
   emitProvider(ctx, { providerId: previous.id, ...event, ts: now });
+  notifyProviderEvent(ctx, { providerId: previous.id, ...event, ts: now });
 }
 
 /** G2: a surface success is recorded only after its body/first frame was delivered. */
@@ -444,13 +457,22 @@ async function discardUpstream(upstream: UpstreamResponse): Promise<void> {
 /* ------------------------------------------------------------------ upstream */
 
 type AttemptResult =
-  | { kind: 'ok'; response: UpstreamResponse; latencyMs: number }
-  | { kind: 'retry'; status: number | null; error: ApiError; latencyMs: number }
+  | { kind: 'ok'; response: UpstreamResponse; latencyMs: number; upstreamRequestId?: string | null }
+  | {
+      kind: 'retry';
+      status: number | null;
+      error: ApiError;
+      latencyMs: number;
+      headers?: Record<string, string>;
+      upstreamRequestId?: string | null;
+    }
   | {
       kind: 'fatal';
       status: number | null;
       error: ApiError;
       latencyMs: number;
+      headers?: Record<string, string>;
+      upstreamRequestId?: string | null;
       /**
        * Set when the upstream rejected a request parameter it does not implement
        * (`400 unsupported_parameter`); the value is the parameter name the gateway knows
@@ -458,7 +480,13 @@ type AttemptResult =
        */
       unsupportedParam?: string | null;
     }
-  | { kind: 'abort'; latencyMs: number; timedOut: boolean; error: ApiError | null };
+  | {
+      kind: 'abort';
+      latencyMs: number;
+      timedOut: boolean;
+      error: ApiError | null;
+      headers?: Record<string, string>;
+    };
 
 /**
  * Parameters the gateway may drop for one compatibility retry when a provider answers
@@ -526,6 +554,8 @@ interface AttemptOptions {
   stream: boolean;
   /** A3: byte ceiling for reading an upstream error body (min of setting / built-in cap). */
   errorBodyMaxBytes: number;
+  /** Optional provider-specific model alias; when set, the JSON body is rewritten. */
+  modelAlias?: string | null;
 }
 
 async function runAttempt(
@@ -537,13 +567,18 @@ async function runAttempt(
   const startedAt = Date.now();
   let upstream: UpstreamResponse | null = null;
   try {
+    const body = options.modelAlias
+      ? { ...options.body, model: options.modelAlias }
+      : options.body;
     upstream = await upstreamFetch({
       baseUrl: provider.baseUrl,
       apiKey: provider.apiKey,
       path: options.path,
       method: 'POST',
-      ...(options.rawBody !== null ? { rawBody: options.rawBody } : { body: options.body }),
-      headers: options.headers,
+      ...(options.rawBody !== null && options.modelAlias === undefined
+        ? { rawBody: options.rawBody }
+        : { body }),
+      headers: { ...options.headers, ...provider.headers },
       timeoutMs: options.timeoutMs,
       userAgent: options.userAgent,
       signal: options.signal,
@@ -557,16 +592,38 @@ async function runAttempt(
       // G2: a `2xx` only means the headers arrived. Success (and its provider counter /
       // event) is recorded by the caller once the body was read or the first frame was
       // forwarded, so a truncated body cannot mark a broken provider healthy.
-      return { kind: 'ok', response: upstream, latencyMs };
+      return {
+        kind: 'ok',
+        response: upstream,
+        latencyMs,
+        upstreamRequestId: upstream.headers.get('x-request-id') ?? upstream.headers.get('request-id'),
+      };
     }
 
     // The error body is fully read here, so the upstream timeout/abort wiring is
     // released before the failover decision (FIX-04 keeps no stray timers). A3: the
     // read is byte-capped because only the leading characters are ever surfaced.
-    let text: string;
-    try {
-      text = await readResponseText(upstream.response, options.errorBodyMaxBytes);
-    } catch (error) {
+    let text = '';
+    if (upstream.status >= 300 && upstream.status < 400) {
+      // Redirects are refused on status alone; never wait on a hostile redirect body.
+      await upstream.response.body?.cancel().catch(() => undefined);
+    } else {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const bodyPromise = readResponseText(upstream.response, options.errorBodyMaxBytes);
+        // If the independent body timer wins the race, silence a later rejection.
+        void bodyPromise.catch(() => undefined);
+        text = await Promise.race([
+          bodyPromise,
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => {
+              upstream?.abort('error_body_timeout');
+              resolve('');
+            }, 1_000);
+            timer.unref?.();
+          }),
+        ]);
+      } catch (error) {
       // P02: a client abort or the request deadline that fires while the error body is
       // being read must keep its documented classification (499 `client_aborted` /
       // 504 `upstream_timeout`) instead of cooling a healthy provider down as if the
@@ -577,8 +634,14 @@ async function runAttempt(
         throw error;
       }
       text = '';
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
     }
     disposeUpstream(upstream);
+    const responseHeaders = forwardedResponseHeaders(upstream.headers, {});
+    const upstreamRequestId =
+      (upstream.headers.get('x-request-id') ?? upstream.headers.get('request-id'))?.slice(0, 200) ?? null;
     const mapped =
       upstream.status >= 300 && upstream.status < 400
         ? new ApiError('api_error', `Upstream provider "${provider.name}" tried to redirect the request (HTTP ${upstream.status}); redirects are not followed.`, {
@@ -597,6 +660,7 @@ async function runAttempt(
         errorCode: mapped.code ?? mapped.type,
         errorMessage: mapped.message,
         latencyMs,
+        upstreamRequestId,
       }),
     );
 
@@ -610,7 +674,7 @@ async function runAttempt(
         status: upstream.status,
         message: mapped.message,
       });
-      return { kind: 'fatal', status: upstream.status, error: mapped, latencyMs };
+      return { kind: 'fatal', status: upstream.status, error: mapped, latencyMs, headers: responseHeaders, upstreamRequestId };
     }
 
     if (isRetryableStatus(upstream.status)) {
@@ -628,11 +692,11 @@ async function runAttempt(
         parsedRetryAfter === null ? options.cooldownMs : Math.max(options.cooldownMs, parsedRetryAfter.ms);
       ctx.repo.recordProviderFailure(provider.id, upstream.status, mapped.message, cooldownMs);
       emitProviderTransition(ctx, provider, {
-        state: 'cooldown',
+        state: providerFailureState(upstream.status),
         status: upstream.status,
         message: mapped.message,
       });
-      return { kind: 'retry', status: upstream.status, error: mapped, latencyMs };
+      return { kind: 'retry', status: upstream.status, error: mapped, latencyMs, headers: responseHeaders, upstreamRequestId };
     }
 
     // 400/401/403/404/422 & friends: the client request is at fault, do not burn other providers.
@@ -644,6 +708,8 @@ async function runAttempt(
       status: upstream.status,
       error: mapped,
       latencyMs,
+      headers: responseHeaders,
+      upstreamRequestId,
       unsupportedParam: unsupportedParameterName(upstream.status, text),
     };
   } catch (error) {
@@ -711,9 +777,9 @@ async function runAttempt(
  * frame is decoded only to look for `x_opencode` and re-encoded only when the
  * rewrite actually changed it (FIX-03: invalid UTF-8 and BOMs stay verbatim).
  */
-function writeFrame(reply: FastifyReply, frame: Buffer, delimiter: Buffer): boolean {
+function writeFrame(reply: FastifyReply, frame: Buffer, delimiter: Buffer, decoded?: string): boolean {
   if (reply.raw.writableEnded || reply.raw.destroyed) return false;
-  const text = frame.toString('utf8');
+  const text = decoded ?? frame.toString('utf8');
   const rewritten = rewriteSseFrame(text);
   const bytes = rewritten === text ? frame : Buffer.from(rewritten, 'utf8');
   try {
@@ -782,6 +848,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
   let errorMessage: string | null = null;
   let writeFailure: Error | null = null;
   let headersWritten = false;
+  let completeFrames = 0;
   // P01: set when the upstream stream drained without forwarding a single frame; the
   // request must fail over instead of writing an empty `2xx` head.
   let emptyStream = false;
@@ -925,7 +992,8 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
         const end = offset + boundary.index;
         const frame = merged.subarray(offset, end);
         const delimiter = merged.subarray(end, end + boundary.length);
-        for (const message of sse.push(`${frame.toString('utf8')}\n\n`)) {
+        const decodedFrame = frame.toString('utf8');
+        for (const message of sse.push(`${decodedFrame}\n\n`)) {
           usage = mergeUsage(usage, extractUsageFromFrame(message.data));
         }
         try {
@@ -934,10 +1002,11 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
           writeFailure = error instanceof Error ? error : new Error(String(error));
           break;
         }
-        if (!writeFrame(reply, frame, delimiter)) {
+        if (!writeFrame(reply, frame, delimiter, decodedFrame)) {
           writeFailed = true;
           break;
         }
+        completeFrames += 1;
         offset = end + boundary.length;
         boundary = nextBoundary(merged.subarray(offset));
       }
@@ -987,7 +1056,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
         // The client hung up while the upstream was still silent: the documented outcome
         // is a client abort, never a provider failure or an empty success.
         aborted = true;
-      } else if (!headersWritten && pendingBytes === 0) {
+      } else if (!headersWritten && completeFrames === 0) {
         // P01: headers arrived as a `2xx text/event-stream` but the reader drained
         // without a single frame (or trailing pending bytes). Writing the head here used
         // to book a broken provider as a success; SPEC §2.1 steps 6/9 make a bodyless
@@ -1089,7 +1158,7 @@ async function streamSurface(input: StreamContext): Promise<SurfaceOutcome> {
     return surfaceFailure({
       status: 502,
       retryable: false,
-      providerFailure: false,
+      providerFailure: true,
       ttfbMs,
       usage,
       errorCode: 'upstream_frame_too_large',
@@ -1158,11 +1227,13 @@ async function jsonSurface(
   upstream: UpstreamResponse,
   guard: RequestGuard,
   attempts: number,
-  ttfbMs: number,
+  requestStartedAt: number,
+  headerLatencyMs: number,
   maxBytes: number,
   extractUsage: boolean,
   cors: Record<string, string>,
 ): Promise<SurfaceOutcome> {
+  let ttfbMs: number | null = null;
   // G1 inverse: a provider that streams when the client asked for JSON would be
   // buffered whole and re-served as one JSON body containing raw SSE text. Nothing was
   // written, so the request may fail over to a provider that honors `stream:false`.
@@ -1172,30 +1243,29 @@ async function jsonSurface(
       status: 502,
       retryable: true,
       providerFailure: true,
-      ttfbMs,
+      ttfbMs: headerLatencyMs,
       errorCode: 'upstream_unexpected_stream',
       errorMessage: `Upstream provider "${provider.name}" answered HTTP ${upstream.status} with an event stream but the client requested a JSON response.`,
     });
   }
   let buffer: Buffer;
   try {
-    // A2: a non-zero cap streams the body through a byte counter (and the declared
-    // `content-length` fast path inside the reader), so a chunked oversized body is
-    // aborted as soon as the cap is crossed instead of after being fully buffered.
-    buffer =
-      maxBytes > 0
-        ? await readCappedBody(upstream.response, maxBytes)
-        : Buffer.from(await upstream.response.arrayBuffer());
+    // Stream the body through the capped reader even when the cap is unlimited, so the
+    // first body chunk gives an honest TTFB instead of stopping at upstream headers.
+    buffer = await readCappedBody(upstream.response, maxBytes, () => {
+      if (ttfbMs === null) ttfbMs = Date.now() - requestStartedAt;
+    });
+    if (ttfbMs === null) ttfbMs = headerLatencyMs;
   } catch (error) {
     // A1: a client disconnect is the client's fault, not a provider fault. Without this
     // check the guard's abort surfaces as `upstream_body_failed` and cools a healthy
     // provider down; the streaming path already classifies it as `client_aborted`/499.
     if (guard.aborted || upstream.abortReason === 'client aborted') {
-      return surfaceAborted({ aborted: true, ttfbMs, usage: emptyUsage() });
+      return surfaceAborted({ aborted: true, ttfbMs: ttfbMs ?? headerLatencyMs, usage: emptyUsage() });
     }
     // A2: the capped reader aborts the upstream and signals the documented outcome.
     if (error instanceof ApiError && error.code === 'upstream_response_too_large') {
-      return tooLargeOutcome(ttfbMs, maxBytes);
+      return tooLargeOutcome(ttfbMs ?? headerLatencyMs, maxBytes);
     }
     // Nothing has been written to the client yet, so the caller can still return
     // an error response; a timeout must not surface as the upstream's 2xx status.
@@ -1207,7 +1277,7 @@ async function jsonSurface(
       timedOut,
       retryable: true,
       providerFailure: true,
-      ttfbMs,
+      ttfbMs: ttfbMs ?? headerLatencyMs,
       errorCode: timedOut ? 'upstream_timeout' : 'upstream_body_failed',
       errorMessage: error instanceof Error ? error.message : String(error),
     });
@@ -1220,7 +1290,7 @@ async function jsonSurface(
   const stripped = stripXOpencodeText(decoded);
   const bodyText = stripped.text;
   const body = stripped.changed ? Buffer.from(bodyText, 'utf8') : buffer;
-  if (maxBytes > 0 && body.byteLength > maxBytes) return tooLargeOutcome(ttfbMs, maxBytes);
+  if (maxBytes > 0 && body.byteLength > maxBytes) return tooLargeOutcome(ttfbMs ?? headerLatencyMs, maxBytes);
   // G18: `/v1/messages/count_tokens` answers with a token count, not a generation, so
   // its `input_tokens` must never be logged as request usage (it would inflate the
   // dashboard KPIs). The log row itself is still written exactly once.
@@ -1249,13 +1319,13 @@ async function jsonSurface(
       status: preBodyWriteFailureStatus(upstream.status),
       retryable: false,
       providerFailure: false,
-      ttfbMs,
+      ttfbMs: ttfbMs ?? headerLatencyMs,
       usage,
       errorCode: 'response_write_failed',
       errorMessage: error instanceof Error ? error.message : String(error),
     });
   }
-  return surfaceSuccess(upstream.status, ttfbMs, usage);
+  return surfaceSuccess(upstream.status, ttfbMs ?? headerLatencyMs, usage);
 }
 
 /** A-06: failure outcome for an upstream body that exceeds the configured cap. */
@@ -1303,6 +1373,9 @@ async function handleProxyRequest(
   let logOk = false;
   let logErrorCode: string | null = null;
   let logErrorMessage: string | null = null;
+  let upstreamRequestId: string | null = null;
+  /** Allowlisted upstream headers from the last failed attempt, attached to the final error. */
+  let terminalUpstreamHeaders: Record<string, string> | null = null;
 
   try {
     const body = readBody(request);
@@ -1321,6 +1394,12 @@ async function handleProxyRequest(
     // the request state and rejected before any provider is touched (which also keeps it a
     // single request_logs row, with no model recorded).
     const trimmedModel = requestedModel.trim();
+    if (/[\u0000-\u001f\u007f]/.test(trimmedModel)) {
+      throw new ApiError('invalid_request_error', 'Field "model" must not contain control characters.', {
+        code: 'invalid_request',
+        param: 'model',
+      });
+    }
     if (trimmedModel.length > MAX_MODEL_ID_CHARS) {
       throw new ApiError(
         'invalid_request_error',
@@ -1409,7 +1488,10 @@ async function handleProxyRequest(
       );
     }
 
-    const normalized = normalizeBody(surface, body, model, { countTokens: route.countTokens === true });
+    const normalized = normalizeBody(surface, body, model, {
+      countTokens: route.countTokens === true,
+      plain: route.plain === true,
+    });
     const normalizedBody = normalized.body;
     const rawBody = state.rawBody;
     // Forward the client bytes verbatim when normalization changed nothing; the
@@ -1422,6 +1504,9 @@ async function handleProxyRequest(
     const cooldownMs = Math.max(0, integerSetting('provider_cooldown_ms', 60_000));
     const maxRetries = Math.max(1, integerSetting('max_retries', 3));
     const timeoutMs = Math.max(1_000, integerSetting('request_timeout_ms', 600_000));
+    const totalTimeoutMs = Math.max(0, integerSetting('request_total_timeout_ms', 900_000));
+    const requestDeadlineAt = totalTimeoutMs > 0 ? startedAt + totalTimeoutMs : Number.POSITIVE_INFINITY;
+    const remainingRequestMs = (): number => Math.max(0, requestDeadlineAt - Date.now());
     // GW-05: the stream idle gap is its own setting (min 1s); `timeoutMs` stays the
     // total deadline enforced by upstreamFetch.
     const streamIdleMs = Math.max(
@@ -1452,7 +1537,16 @@ async function handleProxyRequest(
     // Manual/unknown models (source !== 'sync' or no provider id) never learn either.
     const syncedOwnerProviderId = model !== null && model.source === 'sync' ? model.providerId : null;
     const ownerProviderId = syncedOwnerProviderId === null ? null : learnedModelOwner(modelId);
-    const rotation = orderProviders(providers, Date.now(), strategy, { ownerProviderId });
+    const stickyHeader = request.headers['x-opencode-router-sticky'];
+    const stickyRaw =
+      typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim().length > 0
+        ? `cache:${body.prompt_cache_key.trim()}`
+        : typeof stickyHeader === 'string' && stickyHeader.trim().length > 0
+          ? `header:${stickyHeader.trim()}`
+          : null;
+    const stickyKey = stickyRaw === null ? null : `${modelId}:${stickyRaw}`;
+    const stickyProviderId = stickyKey === null ? null : learnedStickyProvider(stickyKey);
+    const rotation = orderProviders(providers, Date.now(), strategy, { ownerProviderId, stickyProviderId });
     const ordered = rotation.candidates;
     let lastStatus: number | null = null;
     let lastError: ApiError | null = null;
@@ -1496,23 +1590,47 @@ async function handleProxyRequest(
       if (!rotation.cooldownFallback && fresh.cooldownUntil !== null && fresh.cooldownUntil > Date.now()) {
         continue;
       }
+      if (remainingRequestMs() <= 0) {
+        provider = lastAttemptProvider;
+        throw new ApiError('timeout_error', 'The whole-request deadline was exceeded.', {
+          status: 504,
+          code: 'request_timeout',
+        });
+      }
 
       attempts += 1;
       lastAttemptProvider = fresh;
-      let attempt = await runAttempt(ctx, fresh, route, {
-        requestId,
-        attempt: attempts,
-        path: upstreamPath,
-        timeoutMs,
-        cooldownMs,
-        userAgent: upstreamUserAgent,
-        signal: guard.signal,
-        headers: requestHeaders,
-        rawBody: upstreamBody === null ? rawBody : null,
-        body: normalizedBody,
-        stream,
-        errorBodyMaxBytes: upstreamErrorBodyMaxBytes,
-      });
+      const release = acquireProviderSlot(fresh.id, fresh.maxConcurrency);
+      if (release === null) {
+        everyFailureRateLimited = false;
+        lastStatus = 503;
+        lastError = new ApiError('overloaded_error', `Provider "${fresh.name}" is at its concurrency limit.`, {
+          status: 503,
+          code: 'provider_busy',
+        });
+        noteFailureCode('provider_busy');
+        continue;
+      }
+      let attempt: AttemptResult;
+      try {
+        attempt = await runAttempt(ctx, fresh, route, {
+          requestId,
+          attempt: attempts,
+          path: upstreamPath,
+          timeoutMs: Math.min(timeoutMs, Math.max(1, remainingRequestMs())),
+          cooldownMs,
+          userAgent: upstreamUserAgent,
+          signal: guard.signal,
+          headers: requestHeaders,
+          rawBody: upstreamBody === null ? rawBody : null,
+          body: normalizedBody,
+          stream,
+          errorBodyMaxBytes: upstreamErrorBodyMaxBytes,
+          modelAlias: fresh.modelAliases[modelId],
+        });
+      } finally {
+        release();
+      }
 
       // Upstream compatibility retry. `prompt_cache_key` only routes prompt caching, so a
       // provider that does not implement it can still serve the identical completion; it
@@ -1528,6 +1646,13 @@ async function handleProxyRequest(
         Object.prototype.hasOwnProperty.call(normalizedBody, rejectParam)
       ) {
         compatRetryDone = true;
+        if (remainingRequestMs() <= 0) {
+          provider = lastAttemptProvider;
+          throw new ApiError('timeout_error', 'The whole-request deadline was exceeded.', {
+            status: 504,
+            code: 'request_timeout',
+          });
+        }
         const compatBody: Json = { ...normalizedBody };
         delete compatBody[rejectParam];
         ctx.logger.debug(
@@ -1540,11 +1665,23 @@ async function handleProxyRequest(
           'upstream rejected a droppable parameter; retrying once without it',
         );
         attempts += 1;
-        attempt = await runAttempt(ctx, fresh, route, {
+        const compatRelease = acquireProviderSlot(fresh.id, fresh.maxConcurrency);
+        if (compatRelease === null) {
+          everyFailureRateLimited = false;
+          lastStatus = 503;
+          lastError = new ApiError('overloaded_error', `Provider "${fresh.name}" is at its concurrency limit.`, {
+            status: 503,
+            code: 'provider_busy',
+          });
+          noteFailureCode('provider_busy');
+          break;
+        }
+        try {
+          attempt = await runAttempt(ctx, fresh, route, {
           requestId,
           attempt: attempts,
           path: upstreamPath,
-          timeoutMs,
+          timeoutMs: Math.min(timeoutMs, Math.max(1, remainingRequestMs())),
           cooldownMs,
           userAgent: upstreamUserAgent,
           signal: guard.signal,
@@ -1554,7 +1691,11 @@ async function handleProxyRequest(
           body: compatBody,
           stream,
           errorBodyMaxBytes: upstreamErrorBodyMaxBytes,
-        });
+            modelAlias: fresh.modelAliases[modelId],
+          });
+        } finally {
+          compatRelease();
+        }
       }
 
       if (attempt.kind === 'abort') {
@@ -1570,6 +1711,13 @@ async function handleProxyRequest(
         }
         aborted = true;
         break;
+      }
+
+      if (attempt.kind !== 'ok' && attempt.headers !== undefined) {
+        terminalUpstreamHeaders = attempt.headers;
+      }
+      if (attempt.upstreamRequestId) {
+        upstreamRequestId = attempt.upstreamRequestId;
       }
 
       if (attempt.kind === 'ok') {
@@ -1595,6 +1743,7 @@ async function handleProxyRequest(
               attempt.response,
               guard,
               attempts,
+              startedAt,
               attempt.latencyMs,
               upstreamResponseMaxBytes,
               // G18: `/messages/count_tokens` returns a token count, not a generation.
@@ -1623,10 +1772,12 @@ async function handleProxyRequest(
                 errorCode: null,
                 errorMessage: null,
                 latencyMs: attempt.latencyMs,
+                upstreamRequestId,
               }),
             );
           }
-          recordSurfaceSuccess(ctx, fresh, attempt.latencyMs, outcome.status);
+          recordSurfaceSuccess(ctx, fresh, Date.now() - startedAt, outcome.status);
+          if (stickyKey !== null) rememberStickyProvider(stickyKey, fresh.id);
           provider = fresh;
           break;
         }
@@ -1649,6 +1800,7 @@ async function handleProxyRequest(
             errorCode: outcome.errorCode,
             errorMessage: outcome.errorMessage,
             latencyMs: attempt.latencyMs,
+            upstreamRequestId,
           }),
         );
         if (outcome.providerFailure) recordSurfaceFailure(ctx, fresh, outcome, cooldownMs);
@@ -1805,6 +1957,14 @@ async function handleProxyRequest(
       logOk = false;
       logErrorCode = apiError.code ?? apiError.type;
       logErrorMessage = apiError.message;
+      if (apiError.code?.startsWith('all_providers_')) {
+        notifyAllProvidersFailed(ctx, apiError.status, apiError.message);
+      }
+      if (terminalUpstreamHeaders !== null && !reply.raw.headersSent && !reply.raw.writableEnded) {
+        for (const [name, value] of Object.entries(terminalUpstreamHeaders)) {
+          if (!reply.hasHeader(name)) reply.header(name, value);
+        }
+      }
       // A fatal upstream error still answered by a provider: keep the router
       // attribution headers truthful (FIX-18) alongside the error body.
       if (provider !== null && !reply.raw.headersSent && !reply.raw.writableEnded) {
@@ -1834,6 +1994,7 @@ async function handleProxyRequest(
       attempts,
       clientIp,
       userAgent: clientUserAgent,
+      upstreamRequestId,
     });
   }
 }

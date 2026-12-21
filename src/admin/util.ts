@@ -3,6 +3,8 @@
  * small view builders. Nothing here touches state outside the admin scope.
  */
 import type { FastifyRequest } from 'fastify';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import type { AppContext } from '../core/context.js';
 import { getActiveRequests } from '../core/context.js';
 import type { LogQuery } from '../db/repos.js';
@@ -141,8 +143,11 @@ const INT_SETTINGS: Record<string, IntSetting> = {
   max_retries: { min: 1, max: 10 },
   provider_cooldown_ms: { min: 0, max: 3_600_000 },
   request_timeout_ms: { min: 1_000, max: 3_600_000 },
+  request_total_timeout_ms: { min: 0, max: 86_400_000 },
   model_sync_interval_ms: { min: 30_000, max: 86_400_000 },
   log_retention_days: { min: 1, max: 3_650 },
+  log_max_rows: { min: 0, max: 100_000_000 },
+  rollup_retention_days: { min: 1, max: 3_650 },
   audit_retention_days: { min: 1, max: 3_650 },
   // GW-05: per-chunk SSE idle deadline, well below the total request timeout.
   stream_idle_timeout_ms: { min: 1_000, max: 3_600_000 },
@@ -150,7 +155,7 @@ const INT_SETTINGS: Record<string, IntSetting> = {
   upstream_response_max_bytes: { min: 0, max: 1_073_741_824, zeroOrMin: 1_024 },
 };
 
-const ROTATION_STRATEGIES: ReadonlySet<string> = new Set(['round-robin', 'priority', 'random']);
+const ROTATION_STRATEGIES: ReadonlySet<string> = new Set(['round-robin', 'priority', 'random', 'health']);
 
 /**
  * B-17/I-04: a settings patch is a small map of known keys. Bound the entry count and
@@ -207,6 +212,38 @@ export function validateSetting(key: string, value: unknown): string | null {
     }
     // GW-10: CR/LF would make every upstream `fetch` throw ERR_INVALID_CHAR.
     assertNoControlChars(parsed, 'upstream_user_agent');
+    // Node's Headers only accepts ByteString-compatible values; rejecting non-ASCII here
+    // prevents a persisted setting from turning every proxied request into a 502.
+    if (!/^[\x20-\x7e]+$/.test(parsed)) {
+      fail(400, 'invalid_request', 'upstream_user_agent must contain printable ASCII characters only');
+    }
+    return parsed;
+  }
+  if (key === 'alert_webhook_url') {
+    const parsed = asString(value);
+    if (!parsed) return '';
+    try {
+      const url = new URL(parsed);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('scheme');
+      if (url.username || url.password) throw new Error('credentials');
+      assertPublicProviderUrl(parsed, false);
+      return parsed;
+    } catch {
+      fail(400, 'invalid_request', 'alert_webhook_url must be a public http(s) URL without credentials');
+    }
+  }
+  if (key === 'alert_webhook_secret') {
+    const parsed = asString(value);
+    if (!parsed) return '';
+    if (parsed.length > 200) fail(400, 'invalid_request', 'alert_webhook_secret must be at most 200 characters');
+    assertNoControlChars(parsed, 'alert_webhook_secret');
+    return parsed;
+  }
+  if (key === 'alert_min_severity') {
+    const parsed = asString(value);
+    if (!parsed || !['info', 'warn', 'error'].includes(parsed)) {
+      fail(400, 'invalid_request', 'alert_min_severity must be info, warn or error');
+    }
     return parsed;
   }
   return null;
@@ -280,6 +317,72 @@ export function priorityFrom(value: unknown, field = 'priority'): number {
   return parsed;
 }
 
+const RESERVED_PROVIDER_HEADERS = new Set([
+  'authorization',
+  'x-api-key',
+  'host',
+  'content-length',
+  'connection',
+  'transfer-encoding',
+  'cookie',
+]);
+
+export function providerHeadersFrom(value: unknown): Record<string, string> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    fail(400, 'invalid_request', 'headers must be an object of header names to values');
+  }
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length > 32) fail(400, 'invalid_request', 'headers must contain at most 32 entries');
+  const out: Record<string, string> = {};
+  for (const [name, raw] of entries) {
+    const lower = name.toLowerCase();
+    if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(name) || RESERVED_PROVIDER_HEADERS.has(lower)) {
+      fail(400, 'invalid_request', `headers contains an invalid or reserved name at "${name.slice(0, 40)}"`);
+    }
+    if (typeof raw !== 'string' || raw.length > 200 || !/^[\x20-\x7e]*$/.test(raw)) {
+      fail(400, 'invalid_request', `headers["${name.slice(0, 40)}"] must be printable ASCII text`);
+    }
+    out[lower] = raw;
+  }
+  return out;
+}
+
+export function modelAliasesFrom(value: unknown): Record<string, string> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    fail(400, 'invalid_request', 'modelAliases must be an object of model ids to provider model ids');
+  }
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length > 200) fail(400, 'invalid_request', 'modelAliases must contain at most 200 entries');
+  const out: Record<string, string> = {};
+  for (const [from, to] of entries) {
+    if (typeof to !== 'string' || to.trim().length === 0 || to.length > MAX_MODEL_ID_CHARS) {
+      fail(400, 'invalid_request', `modelAliases["${from.slice(0, 40)}"] must be a model id`);
+    }
+    out[from] = to.trim();
+  }
+  return out;
+}
+
+export function providerConcurrencyFrom(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  const parsed = asStrictInt(value);
+  if (parsed === null || parsed < 0 || parsed > 1_000) {
+    fail(400, 'invalid_request', 'maxConcurrency must be an integer between 0 and 1000');
+  }
+  return parsed;
+}
+
+export function providerWeightFrom(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  const parsed = asStrictInt(value);
+  if (parsed === null || parsed < 1 || parsed > 100) {
+    fail(400, 'invalid_request', 'weight must be an integer between 1 and 100');
+  }
+  return parsed;
+}
+
 /** Shared by `POST/PATCH /models` and the snapshot import. */
 export function modelIdFrom(value: unknown, field = 'id'): string {
   const id = requireString(value, field);
@@ -344,6 +447,25 @@ export function keyRateLimitCreateFrom(value: unknown, field = 'rateLimitRpm'): 
 /** C3: snapshot-import budget field; absent/`null` falls back to the default. */
 export function keyRateLimitImportFrom(value: unknown, field = 'rateLimitRpm', fallback = 0): number {
   return parseKeyRateLimit(value, field, true) ?? fallback;
+}
+
+export const MAX_KEY_DAILY_REQUEST_LIMIT = 10_000_000;
+export const MAX_KEY_TOKEN_LIMIT = 1_000_000_000;
+
+/** FEAT-02 daily/monthly quota field (`0` = unlimited); omitted keeps the default. */
+export function keyQuotaLimitFrom(
+  value: unknown,
+  field: string,
+  max: number,
+  allowNull = false,
+): number | undefined {
+  if (value === undefined || (allowNull && value === null)) return undefined;
+  const parsed = asStrictInt(value);
+  if (parsed === null) fail(400, 'invalid_request', `${field} must be an integer`);
+  if (parsed < 0 || parsed > max) {
+    fail(400, 'invalid_request', `${field} must be between 0 and ${max}`);
+  }
+  return parsed;
 }
 
 /**
@@ -415,7 +537,7 @@ function parseKeyExpiresAt(
     if (options.allowNull) return null;
     fail(400, 'invalid_request', `${field} must be a unix/ISO timestamp`);
   }
-  const parsed = asTimestamp(value);
+  const parsed = asStrictKeyTimestamp(value);
   if (parsed === null) fail(400, 'invalid_request', `${field} must be a unix/ISO timestamp or null`);
   if (!options.allowPast && parsed <= Date.now()) {
     fail(400, 'invalid_request', `${field} must be in the future`);
@@ -499,6 +621,29 @@ export function asTimestamp(value: unknown): number | null {
     }
     const parsed = Date.parse(trimmed);
     if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_TIMESTAMP_MS) return parsed;
+  }
+  return null;
+}
+
+/**
+ * API-key expiry is persisted verbatim, so a fractional epoch must be rejected instead
+ * of silently truncating to a different deadline. ISO strings still go through Date.parse.
+ */
+function asStrictKeyTimestamp(value: unknown): number | null {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0 || value > MAX_TIMESTAMP_MS) return null;
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_TIMESTAMP_MS) return null;
+      return parsed;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_TIMESTAMP_MS ? parsed : null;
   }
   return null;
 }
@@ -642,6 +787,40 @@ export function assertPublicProviderUrl(rawUrl: string, allowPrivate: boolean): 
   }
 }
 
+type HostResolver = (host: string) => Promise<Array<{ address: string; family: number }>>;
+
+/**
+ * DNS-aware companion to the literal guard. Resolves every non-IP hostname and rejects
+ * the destination if any resolved address falls into a blocked range (DNS rebinding /
+ * internal hostnames). The optional resolver is a test seam.
+ */
+export async function assertPublicProviderUrlResolved(
+  rawUrl: string,
+  allowPrivate: boolean,
+  resolver: HostResolver = (host) => lookup(host, { all: true, verbatim: true }),
+): Promise<void> {
+  assertPublicProviderUrl(rawUrl, allowPrivate);
+  if (allowPrivate) return;
+  const host = new URL(rawUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (isIP(host) !== 0) return;
+  let addresses: Array<{ address: string; family: number }>;
+  try {
+    addresses = await resolver(host);
+  } catch {
+    // An unresolvable hostname may be saved for a temporary DNS outage; the literal
+    // guard still applies and the actual request will fail with a connection error.
+    return;
+  }
+  if (addresses.length === 0) return;
+  if (addresses.some((entry) => isBlockedAddress(entry.address))) {
+    fail(
+      400,
+      'invalid_request',
+      'baseUrl must not resolve to a loopback, link-local or private network address (set PROVIDER_ALLOW_PRIVATE_HOSTS=true to allow)',
+    );
+  }
+}
+
 /**
  * GW-10: control characters (CR/LF especially) in a header-bound value make Node
  * throw `ERR_INVALID_CHAR` at write time, turning every proxied request into a 5xx.
@@ -691,7 +870,15 @@ export function httpBaseUrl(value: unknown): string {
   if (parsed.username.length > 0 || parsed.password.length > 0) {
     fail(400, 'invalid_request', 'baseUrl must not contain credentials');
   }
-  return url.replace(/\/+$/, '');
+  if (parsed.hash.length > 0) {
+    fail(400, 'invalid_request', 'baseUrl must not contain a fragment');
+  }
+  // Trim trailing slashes from the pathname only. A query-string credential may itself
+  // end in `/`, and stripping the whole URL would silently corrupt it.
+  const queryIndex = url.indexOf('?');
+  const base = queryIndex === -1 ? url : url.slice(0, queryIndex);
+  const query = queryIndex === -1 ? '' : url.slice(queryIndex);
+  return `${base.replace(/\/+$/, '')}${query}`;
 }
 
 /**
@@ -726,9 +913,12 @@ export function sanitizeSettings(settings: Record<string, string>): {
   settings: Record<string, string | boolean>;
   passwordSet: boolean;
 } {
-  const { dashboard_password_hash: hash, ...rest } = settings;
+  const { dashboard_password_hash: hash, alert_webhook_secret: alertSecret, ...rest } = settings;
   const passwordSet = typeof hash === 'string' && hash.length > 0;
-  return { settings: { ...rest, passwordSet }, passwordSet };
+  return {
+    settings: { ...rest, passwordSet, alertWebhookSecretSet: Boolean(alertSecret) },
+    passwordSet,
+  };
 }
 
 /**

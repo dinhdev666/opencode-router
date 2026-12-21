@@ -64,11 +64,11 @@ export function extractApiKey(headers: IncomingHttpHeaders): string | null {
  * disabled or revoked. Touches the key row on success at most once per 30 s (G19).
  */
 export function authenticate(ctx: AppContext, headers: IncomingHttpHeaders): ApiKeyRow {
-  if (!ctx.repo.hasActiveApiKey()) {
-    throw new ApiError('authentication_error', NO_API_KEY_MESSAGE, { code: 'no_api_key_configured' });
-  }
   const provided = extractApiKey(headers);
   if (!provided) {
+    if (!ctx.repo.hasActiveApiKey()) {
+      throw new ApiError('authentication_error', NO_API_KEY_MESSAGE, { code: 'no_api_key_configured' });
+    }
     throw new ApiError(
       'authentication_error',
       'Missing API key. Send "Authorization: Bearer <key>" or "x-api-key: <key>".',
@@ -76,7 +76,15 @@ export function authenticate(ctx: AppContext, headers: IncomingHttpHeaders): Api
     );
   }
   const key = ctx.repo.findApiKeyByPlaintext(provided);
-  if (!key || !key.enabled || key.revokedAt !== null) {
+  if (!key) {
+    if (!ctx.repo.hasActiveApiKey()) {
+      throw new ApiError('authentication_error', NO_API_KEY_MESSAGE, { code: 'no_api_key_configured' });
+    }
+    throw new ApiError('authentication_error', 'Invalid, disabled or revoked API key.', {
+      code: 'invalid_api_key',
+    });
+  }
+  if (!key.enabled || key.revokedAt !== null) {
     throw new ApiError('authentication_error', 'Invalid, disabled or revoked API key.', {
       code: 'invalid_api_key',
     });

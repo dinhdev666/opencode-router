@@ -42,9 +42,17 @@ export class EventBus extends EventEmitter {
    * listener cannot prevent later listeners or fail the gateway/probe path.
    */
   private safeEmit(event: string, payload: unknown): void {
-    for (const listener of this.listeners(event)) {
+    for (const listener of this.rawListeners(event)) {
       try {
-        (listener as (value: unknown) => void)(payload);
+        const result = (listener as (this: EventBus, value: unknown) => unknown).call(this, payload);
+        if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+          const then = (result as { then?: unknown }).then;
+          if (typeof then === 'function') {
+            void Promise.resolve(result).catch((error: unknown) => {
+              this.listenerErrorHandler?.(error, event);
+            });
+          }
+        }
       } catch (error) {
         this.listenerErrorHandler?.(error, event);
       }

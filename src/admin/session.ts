@@ -76,7 +76,13 @@ export function isSecureRequest(request: FastifyRequest, ctx?: AppContext): bool
   if (request.protocol === 'https') return true;
   // A deployment that advertises an https PUBLIC_URL is served over TLS even when
   // the socket is plain http (TLS terminated in front), so never drop `Secure`.
-  return ctx?.config.publicUrl?.startsWith('https://') ?? false;
+  const publicUrl = ctx?.config.publicUrl;
+  if (!publicUrl) return false;
+  try {
+    return new URL(publicUrl).protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 export function sessionCookieOptions(ctx: AppContext, request: FastifyRequest, maxAgeSeconds?: number): AdminCookieOptions {

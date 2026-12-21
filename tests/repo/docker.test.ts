@@ -50,9 +50,9 @@ const ignorePatterns: string[] = dockerignore
 
 describe('Dockerfile', () => {
   it('is pinned to the documented Node 22 base image', () => {
-    expect(dockerfile).toMatch(/^FROM node:22-bookworm-slim(?: AS \w+)?$/m);
+    expect(dockerfile).toMatch(/^FROM node:22-bookworm-slim@sha256:[0-9a-f]{64}(?: AS \w+)?$/m);
     // Both the builder and the runtime stay on that single documented tag.
-    expect(dockerfile.match(/^FROM node:22-bookworm-slim/mg)?.length).toBe(3);
+    expect(dockerfile.match(/^FROM node:22-bookworm-slim@sha256:/mg)?.length).toBe(3);
   });
 
   it('is a multi-stage build whose runtime stage does not install dependencies', () => {
@@ -294,9 +294,9 @@ describe('P7: runtime dependencies exclude dashboard-only packages', () => {
       expect(Object.keys(pkg.dependencies ?? {}), `${name} must not be a runtime dependency`).not.toContain(name);
       expect(Object.keys(pkg.devDependencies ?? {}), `${name} must stay installed for the build`).toContain(name);
     }
-    // `pino-pretty` is resolved as a pino transport target by `src/server.ts`, so it must
-    // remain a real runtime dependency of the built server.
-    expect(Object.keys(pkg.dependencies ?? {})).toContain('pino-pretty');
+    // `pino-pretty` is only used by the non-production logger transport; production logs JSON.
+    expect(Object.keys(pkg.dependencies ?? {})).not.toContain('pino-pretty');
+    expect(Object.keys(pkg.devDependencies ?? {})).toContain('pino-pretty');
   });
 });
 
@@ -327,7 +327,7 @@ describe('Publish workflow', () => {
     );
     expect(publishWorkflow).toMatch(/^permissions:\n  contents: read$/m);
     // Every action runs on the Node 24 runtime: Node 20 was removed from the runners.
-    expect(publishWorkflow).toContain('uses: actions/checkout@v7');
+    expect(publishWorkflow).toContain('uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1');
     expect(publishWorkflow).not.toMatch(/uses: actions\/[a-z-]+@v[1-4]\b/);
   });
 
@@ -351,7 +351,7 @@ describe('Publish workflow', () => {
     expect(resolve).toContain("must start with 'v'");
     expect(resolve).toContain('VERSION="${TAG#v}"');
     // Strict semver: `v1.0` and `v01.0.0` must fail instead of publishing a surprising tag.
-    expect(resolve).toContain('grep -Eq');
+    expect(resolve).toContain('node scripts/checks/strict-semver.mjs "$VERSION"');
     expect(resolve).toContain('is not v<major>.<minor>.<patch>');
     // A tag off main has never passed the required main-branch gate.
     expect(resolve).toContain('git merge-base --is-ancestor');
@@ -403,8 +403,8 @@ describe('Publish workflow', () => {
     expect(verify).toContain('EXPECTED_SHA: ${{ needs.version.outputs.sha }}');
     expect(verify).toContain('run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"');
     // Same pinned toolchain as the required CI jobs.
-    expect(verify).toContain('uses: pnpm/action-setup@v4');
-    expect(verify).toContain('uses: actions/setup-node@v5');
+    expect(verify).toContain('uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1');
+    expect(verify).toContain('uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444');
     expect(verify).toContain("node-version: '22.13'");
     expect(verify).toContain('pnpm install --frozen-lockfile');
     // The full gate (not `--fast`): typecheck, tests, docs, self-tests, build, smoke, e2e.
@@ -422,10 +422,10 @@ describe('Publish workflow', () => {
     expect(publish).toContain('ref: refs/tags/${{ needs.version.outputs.tag }}');
     // ...and the checkout is checked against the resolver's commit before anything is pushed.
     expect(publish).toContain('run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"');
-    expect(publish).toContain('docker/setup-qemu-action@v4');
-    expect(publish).toContain('docker/setup-buildx-action@v4');
-    expect(publish).toContain('docker/login-action@v4');
-    expect(publish).toContain('docker/build-push-action@v7');
+    expect(publish).toContain('docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1');
+    expect(publish).toContain('docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069');
+    expect(publish).toContain('docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550');
+    expect(publish).toContain('docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc');
     expect(publish).toMatch(/^          push: true$/m);
     // The image reference is rebuilt from the namespace secret plus the repo name the resolver
     // exports: a job output carrying the namespace is dropped by GitHub as secret-bearing.
@@ -465,8 +465,8 @@ describe('Publish workflow', () => {
     expect(latest).toContain('needs: [version, smoke]');
     expect(latest).toContain("if: needs.version.outputs.update_latest == 'true'");
     // Retagging the pushed manifest list needs no second build.
-    expect(latest).toContain('docker/setup-buildx-action@v4');
-    expect(latest).toContain('docker/login-action@v4');
+    expect(latest).toContain('docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069');
+    expect(latest).toContain('docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550');
     expect(latest).toContain('docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}:${VERSION}"');
     expect(publishWorkflow.indexOf('\n  smoke:\n')).toBeLessThan(publishWorkflow.indexOf('\n  latest:\n'));
   });

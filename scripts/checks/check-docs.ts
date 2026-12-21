@@ -536,7 +536,12 @@ export function runCheck(root = ROOT): CheckResult {
   }
   for (const endpoint of documented) {
     const normalized = normalizePath(endpoint.path);
-    if (!normalized.startsWith('/v1/') && !normalized.startsWith(`${ADMIN_PREFIX}/`)) continue;
+    const reverseChecked =
+      normalized.startsWith('/v1/') ||
+      normalized.startsWith(`${ADMIN_PREFIX}/`) ||
+      normalized === '/health' ||
+      normalized === '/metrics';
+    if (!reverseChecked) continue;
     if (!documentedEndpointIsImplemented(endpoint, routes)) {
       findings.push({ group: 'routes', message: `${endpoint.path} is documented but no route implements it` });
     }
@@ -547,6 +552,14 @@ export function runCheck(root = ROOT): CheckResult {
   // so re-parsing `src/config.ts` per lookup re-read the file up to a dozen times.
   const configDefaults = collectConfigDefaults(root);
   const documentedDefaults = collectDocumentedDefaults(docText);
+  for (const name of documentedDefaults.keys()) {
+    if (!envUsage.has(name) && !RUNTIME_ONLY_ENV_KEYS.has(name)) {
+      findings.push({
+        group: 'env',
+        message: `${name} is documented with a default but no code reads it`,
+      });
+    }
+  }
   const parity = checkEnvExampleParity(envExample, envUsage.keys(), {
     configDefault: (name) => configDefaults.get(name),
     documentedDefaults,

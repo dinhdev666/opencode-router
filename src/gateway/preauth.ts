@@ -61,6 +61,11 @@ function createPreAuthHook(ctx: AppContext) {
       rejectRateLimited(ctx, request, reply, state, key, budget.retryAfterSeconds);
       return;
     }
+    const quota = checkKeyQuota(ctx, key);
+    if (quota !== null) {
+      rejectQuota(ctx, request, reply, state, key, quota.period, quota.retryAfterSeconds);
+      return;
+    }
     emitRequestStart(ctx, {
       id: state.requestId,
       ts: state.startedAt,
@@ -70,6 +75,63 @@ function createPreAuthHook(ctx: AppContext) {
       keyName: key.name,
     });
   };
+}
+
+function utcPeriods(now = new Date()): { day: string; month: string; tomorrow: Date; nextMonth: Date } {
+  const day = `day:${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}`;
+  const month = `month:${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+  const tomorrow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+  const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+  return { day, month, tomorrow, nextMonth };
+}
+
+function checkKeyQuota(
+  ctx: AppContext,
+  key: ApiKeyRow,
+): { period: 'daily request' | 'daily token' | 'monthly token'; retryAfterSeconds: number } | null {
+  const now = new Date();
+  const periods = utcPeriods(now);
+  const dayUsage = ctx.repo.getApiKeyUsage(key.id, periods.day);
+  const monthUsage = ctx.repo.getApiKeyUsage(key.id, periods.month);
+  if (key.dailyRequestLimit > 0 && dayUsage.requests >= key.dailyRequestLimit) {
+    return {
+      period: 'daily request',
+      retryAfterSeconds: Math.max(1, Math.ceil((periods.tomorrow.getTime() - now.getTime()) / 1000)),
+    };
+  }
+  if (key.dailyTokenLimit > 0 && dayUsage.tokens >= key.dailyTokenLimit) {
+    return {
+      period: 'daily token',
+      retryAfterSeconds: Math.max(1, Math.ceil((periods.tomorrow.getTime() - now.getTime()) / 1000)),
+    };
+  }
+  if (key.monthlyTokenLimit > 0 && monthUsage.tokens >= key.monthlyTokenLimit) {
+    return {
+      period: 'monthly token',
+      retryAfterSeconds: Math.max(1, Math.ceil((periods.nextMonth.getTime() - now.getTime()) / 1000)),
+    };
+  }
+  return null;
+}
+
+function rejectQuota(
+  ctx: AppContext,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  state: GatewayRequestState,
+  key: ApiKeyRow,
+  period: string,
+  retryAfterSeconds: number,
+): void {
+  const surface = surfaceForUrl(request.url);
+  const apiError = new ApiError(
+    'rate_limit_error',
+    `The ${period} quota for this API key is exhausted. Retry in ${retryAfterSeconds}s.`,
+    { status: 429, code: 'quota_exceeded' },
+  );
+  reply.header('retry-after', String(retryAfterSeconds));
+  logRejectedRequest(ctx, request, state, surface, apiError, { emitStart: true });
+  sendApiError(reply, surface, apiError, state.requestId);
 }
 
 /**

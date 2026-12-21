@@ -211,7 +211,16 @@ function buildReport(ctx: AppContext, defaultPasswordInUse: boolean): Diagnostic
     oldestLogTs: queryNumber(ctx, 'SELECT MIN(ts) AS c FROM request_logs'),
   };
   return {
-    scheduler: getSchedulerStatus(ctx),
+    scheduler: safeRead(
+      () => getSchedulerStatus(ctx),
+      {
+        running: false,
+        lastSyncAt: null,
+        lastSyncError: null,
+        nextSyncInMs: null,
+        lastRecoveryAt: null,
+      },
+    ),
     storage,
     checks: buildChecks(ctx, defaultPasswordInUse),
   };

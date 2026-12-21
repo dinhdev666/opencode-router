@@ -377,6 +377,9 @@ describe('repo: api key limits (C3)', () => {
       rateLimitRpm: 120,
       allowedModels: ['a/model', 'b/model'],
       expiresAt: now + 86_400_000,
+      dailyRequestLimit: 0,
+      dailyTokenLimit: 0,
+      monthlyTokenLimit: 0,
     };
     // A snapshot written before C3 has neither field and must still restore.
     const legacy = {
@@ -387,6 +390,9 @@ describe('repo: api key limits (C3)', () => {
       rateLimitRpm: 0,
       allowedModels: [],
       expiresAt: null,
+      dailyRequestLimit: 0,
+      dailyTokenLimit: 0,
+      monthlyTokenLimit: 0,
     };
     db.repo.restoreSnapshot({ settings: {}, providers: [], models: [], apiKeys: [withLimits, legacy] });
 
@@ -455,14 +461,15 @@ describe('repo: prepared-statement cache (OPT-01)', () => {
       const repo = new Repo(db2.handle.db);
       repo.insertLog(makeLog({ id: 'c1' }));
       repo.insertLog(makeLog({ id: 'c2' }));
-      expect(prepares).toBe(1);
+      // insertLog + the per-key usage upsert are two distinct cached statements.
+      expect(prepares).toBe(2);
       repo.insertLog(makeLog({ id: 'c3' }));
-      expect(prepares).toBe(1);
+      expect(prepares).toBe(2);
       // A different statement still gets prepared (and cached) on first use.
       repo.getLog('c1');
-      expect(prepares).toBe(2);
+      expect(prepares).toBe(3);
       repo.getLog('c2');
-      expect(prepares).toBe(2);
+      expect(prepares).toBe(3);
     } finally {
       db2.cleanup();
     }
@@ -696,7 +703,7 @@ describe('repo: stats percentiles (OPT-03)', () => {
   const reference = (values: number[], p: number): number => {
     if (values.length === 0) return 0;
     const sorted = [...values].sort((a, b) => a - b);
-    return sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))] ?? 0;
+    return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)] ?? 0;
   };
 
   it('matches the nearest-rank definition and ignores null latencies', () => {

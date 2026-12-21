@@ -154,7 +154,7 @@ describe('WEB-2 resource loading flag', () => {
     expect(hooksSource).toContain('const pollRef = useRef(pollMs);');
     expect(hooksSource).toContain('pollRef.current = pollMs;');
     expect(hooksSource).toContain('const intervalMs = pollRef.current;');
-    expect(hooksSource).toContain('window.setInterval(() => setNonce((value) => value + 1), intervalMs);');
+    expect(hooksSource).toContain('if (!inFlight.current) setNonce((value) => value + 1);');
     expect(hooksSource).toContain('}, [enabled, nonce, ...deps]);');
   });
 });

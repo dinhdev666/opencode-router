@@ -79,7 +79,7 @@ export function rewriteSseFrame(frame: string): string {
   }
   if (dataIndexes.length === 0) return frame;
   const payload = dataIndexes.map((index) => lines[index]!.slice(5).replace(/^ /, '')).join('\n');
-  if (!payload.startsWith('{')) return frame;
+  if (!payload.trimStart().startsWith('{')) return frame;
   try {
     const parsed = JSON.parse(payload) as unknown;
     const stripped = stripXOpencode(parsed);
@@ -101,29 +101,25 @@ export function rewriteSseFrame(frame: string): string {
  * so a provider using a mixed line ending no longer stalls until the idle timeout.
  */
 export function nextBoundary(buffer: Buffer): { index: number; length: number } | null {
+  // A blank line is any two consecutive line-ending tokens, where a token is CRLF, CR or
+  // LF. Treating CRLF as one token recognizes mixed endings such as LF+CR and CRLF+CR too.
+  const tokenLength = (at: number): number => {
+    if (at >= buffer.length) return 0;
+    const byte = buffer[at];
+    if (byte === 0x0a) return 1;
+    if (byte === 0x0d) return buffer[at + 1] === 0x0a ? 2 : 1;
+    return 0;
+  };
   let index = 0;
   while (index < buffer.length) {
-    // Jump between candidate line-ending bytes so large frames are not scanned byte
-    // by byte in JS (the buffers can be up to the SSE frame cap).
-    const lf = buffer.indexOf(0x0a, index);
-    const cr = buffer.indexOf(0x0d, index);
-    if (lf === -1 && cr === -1) return null;
-    index = cr === -1 ? lf : lf === -1 ? cr : Math.min(lf, cr);
-    const byte = buffer[index]!;
-    const second = buffer[index + 1];
-    if (byte === 0x0a) {
-      // \n\n / \n\r\n
-      if (second === 0x0a) return { index, length: 2 };
-      if (second === 0x0d && buffer[index + 2] === 0x0a) return { index, length: 3 };
-    } else {
-      // \r\r / \r\n\r\n / \r\n\n
-      if (second === 0x0d) return { index, length: 2 };
-      if (second === 0x0a) {
-        if (buffer[index + 2] === 0x0d && buffer[index + 3] === 0x0a) return { index, length: 4 };
-        if (buffer[index + 2] === 0x0a) return { index, length: 3 };
-      }
+    const first = tokenLength(index);
+    if (first === 0) {
+      index += 1;
+      continue;
     }
-    index += 1;
+    const second = tokenLength(index + first);
+    if (second > 0) return { index, length: first + second };
+    index += first;
   }
   return null;
 }

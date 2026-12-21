@@ -25,8 +25,11 @@ export const NUMERIC_SPECS: Record<string, NumericSpec> = {
   max_retries: { min: 1, max: 10, hint: 'Providers tried per request, including the first.' },
   provider_cooldown_ms: { min: 0, max: 3600, hint: 'Seconds a failing provider is skipped (0–3600).' },
   request_timeout_ms: { min: 1, max: 3600, hint: 'Seconds before an upstream call is aborted (1–3600).' },
+  request_total_timeout_ms: { min: 0, max: 86400, hint: 'Whole-request deadline in seconds (0 = unlimited).' },
   model_sync_interval_ms: { min: 30, max: 86400, hint: 'Seconds between automatic catalog syncs (default 3 hours; 30–86400).' },
   log_retention_days: { min: 1, max: 3650, hint: 'Request logs are kept 3 days by default (1–3650).' },
+  log_max_rows: { min: 0, max: 100_000_000, hint: 'Keep at most this many request logs (0 = no row cap).' },
+  rollup_retention_days: { min: 1, max: 3650, hint: 'Days of archived log rollups kept for long-window stats.' },
   audit_retention_days: { min: 1, max: 3650, hint: 'Days of audit entries kept, independently of log retention (1–3650).' },
   stream_idle_timeout_ms: { min: 1, max: 3600, hint: 'Seconds of upstream silence before a streaming response is aborted (1–3600).' },
   // Mirrors `upstream_response_max_bytes` in src/admin/settings.ts: 0 is unlimited, any
@@ -44,14 +47,19 @@ export const DEFAULTS: SettingsValues = {
   max_retries: '3',
   provider_cooldown_ms: '60',
   request_timeout_ms: '600',
+  request_total_timeout_ms: '900',
   auto_sync_models: 'false',
   model_sync_interval_ms: '10800',
   log_retention_days: '3',
+  log_max_rows: '0',
+  rollup_retention_days: '90',
   audit_retention_days: '90',
   model_allow_unknown: 'false',
   upstream_user_agent: 'opencode-router/1.0',
   stream_idle_timeout_ms: '120',
   upstream_response_max_bytes: '0',
+  alert_webhook_url: '',
+  alert_min_severity: 'warn',
 };
 
 /**

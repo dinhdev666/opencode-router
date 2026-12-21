@@ -618,19 +618,25 @@ export function runSelfTest({ invertCase, createCases } = {}) {
 function main(argv) {
   let single = '';
   let invertCase;
+  let endOfOptions = false;
   const positional = [];
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
-    if (argument === '--single') {
+    if (!endOfOptions && argument === '--') {
+      endOfOptions = true;
+    } else if (!endOfOptions && argument === '--single') {
       single = argv[index + 1] ?? '';
       index += 1;
-    } else if (argument === '--self-test') {
+    } else if (!endOfOptions && argument === '--self-test') {
       return runSelfTest();
-    } else if (argument === '--self-test-invert') {
+    } else if (!endOfOptions && argument === '--self-test-invert') {
       invertCase = argv[index + 1] ?? '';
       index += 1;
     } else {
       positional.push(argument ?? '');
+      // The first positional argument ends option parsing: a user-authored PR title such
+      // as `--self-test` is data, never a command-line switch.
+      endOfOptions = true;
     }
   }
 

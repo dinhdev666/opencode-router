@@ -1,5 +1,6 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { hashApiKey, generateApiKey, uuid } from '../util/crypto.js';
+import { parseModelCapabilitiesStrict, parseModelReasoningStrict } from '../util/models.js';
 import type {
   ApiKeyLimitsInput,
   ApiKeyLimitsPatch,
@@ -44,12 +45,23 @@ function parseAllowedModels(raw: unknown): string[] {
   return parsed.filter((entry): entry is string => typeof entry === 'string');
 }
 
+function parseStringMap(raw: unknown): Record<string, string> {
+  const parsed = parseJson<unknown>(raw, {});
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof value === 'string') out[key] = value;
+  }
+  return out;
+}
+
 export const DEFAULT_SETTINGS: Record<string, string> = {
   dashboard_password_hash: '',
   rotation_strategy: 'round-robin',
   max_retries: '3',
   provider_cooldown_ms: '60000',
   request_timeout_ms: '600000',
+  request_total_timeout_ms: '900000',
   // Catalog sync is opt-in: the scheduler only syncs when the operator turns it on, and
   // then every three hours by default.
   auto_sync_models: 'false',
@@ -57,6 +69,8 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   // Minimal logging by default: request logs older than three days are purged on boot
   // and every local midnight (see `src/core/retention.ts`).
   log_retention_days: '3',
+  log_max_rows: '0',
+  rollup_retention_days: '90',
   audit_retention_days: '90',
   model_allow_unknown: 'false',
   upstream_user_agent: 'opencode-router/1.0',
@@ -64,6 +78,9 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   // A-06: `0` means unlimited; any other value caps the buffered upstream
   // response (the gateway reads it with `getInt`).
   upstream_response_max_bytes: '0',
+  alert_webhook_url: '',
+  alert_webhook_secret: '',
+  alert_min_severity: 'warn',
 };
 
 /**
@@ -86,19 +103,38 @@ export const KNOWN_SETTING_KEYS: ReadonlySet<string> = new Set([
   SETTING_MODELS_SYNC_PROVIDER_ID,
 ]);
 
+function ftsTerm(value: string): string {
+  return value
+    .trim()
+    .split(/\s+/)
+    .filter((term) => term.length > 0)
+    .map((term) => `"${term.replace(/"/g, '""')}"*`)
+    .join(' AND ');
+}
+
 /** Longest `search` term accepted by `listLogs` (the clause stays a LIKE scan). */
 const MAX_LOG_SEARCH_CHARS = 200;
 
 /** Escapes the LIKE metacharacters so a user-supplied `%`/`_`/`\` matches literally. */
 const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (match) => `\\${match}`);
 
-/** True for `async` functions and async arrows/generators. */
+/** True for async/generator callbacks whose body would escape the synchronous transaction. */
 const isAsyncFunction = (value: unknown): boolean =>
-  typeof value === 'function' && value.constructor?.name === 'AsyncFunction';
+  typeof value === 'function' &&
+  ['AsyncFunction', 'AsyncGeneratorFunction', 'GeneratorFunction'].includes(value.constructor?.name);
 
-/** True for any object with a `then` method (promise or thenable). */
+/** True for any object/function with a `then` method (promise or callable thenable). */
 const isThenable = (value: unknown): boolean =>
-  typeof value === 'object' && value !== null && typeof (value as { then?: unknown }).then === 'function';
+  value !== null &&
+  (typeof value === 'object' || typeof value === 'function') &&
+  typeof (value as { then?: unknown }).then === 'function';
+
+/** True for a generator/iterator result returned by a non-async generator callback. */
+const isIterator = (value: unknown): boolean =>
+  value !== null &&
+  typeof value === 'object' &&
+  typeof (value as { next?: unknown }).next === 'function' &&
+  typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] === 'function';
 
 /**
  * A20: the re-entrancy guard only works while a transaction body stays synchronous
@@ -219,7 +255,7 @@ export class Repo {
       const result = fn();
       // A plain function can still return a promise; committing here would end the
       // transaction before that promise's work runs, outside any transaction.
-      if (isThenable(result)) throw new Error(ASYNC_TRANSACTION_ERROR);
+      if (isThenable(result) || isIterator(result)) throw new Error(ASYNC_TRANSACTION_ERROR);
       this.db.exec('COMMIT');
       return result;
     } catch (error) {
@@ -227,6 +263,29 @@ export class Repo {
         this.db.exec('ROLLBACK');
       } catch {
         /* the transaction was already rolled back by SQLite */
+      }
+      throw error;
+    } finally {
+      this.txDepth -= 1;
+    }
+  }
+
+  /** WAL snapshot read used by multi-statement aggregates and list+count queries. */
+  readTransaction<T>(fn: () => T): T {
+    if (isAsyncFunction(fn)) throw new Error(ASYNC_TRANSACTION_ERROR);
+    if (this.txDepth > 0) return fn();
+    this.db.exec('BEGIN DEFERRED');
+    this.txDepth += 1;
+    try {
+      const result = fn();
+      if (isThenable(result) || isIterator(result)) throw new Error(ASYNC_TRANSACTION_ERROR);
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* already rolled back */
       }
       throw error;
     } finally {
@@ -320,12 +379,14 @@ export class Repo {
       this.stmt('DELETE FROM providers').run();
       this.stmt('DELETE FROM models').run();
       this.stmt('DELETE FROM api_keys').run();
+      this.stmt('DELETE FROM api_key_usage').run();
       this.stmt('DELETE FROM settings').run();
 
       const insertProvider = this.stmt(
         `INSERT INTO providers (id, name, base_url, api_key, enabled, priority, status, cooldown_until,
-           last_error, last_checked_at, last_latency_ms, success_count, failure_count, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           last_error, last_checked_at, last_latency_ms, success_count, failure_count, created_at, updated_at,
+           headers, model_aliases, max_concurrency, weight)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const provider of data.providers) {
         insertProvider.run(
@@ -344,6 +405,10 @@ export class Repo {
           provider.failureCount,
           provider.createdAt,
           provider.updatedAt,
+          JSON.stringify(provider.headers ?? {}),
+          JSON.stringify(provider.modelAliases ?? {}),
+          provider.maxConcurrency ?? 0,
+          provider.weight ?? 1,
         );
       }
 
@@ -370,8 +435,9 @@ export class Repo {
 
       const insertKey = this.stmt(
         `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count,
-           last_used_at, created_at, revoked_at, rate_limit_rpm, allowed_models, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           last_used_at, created_at, revoked_at, rate_limit_rpm, allowed_models, expires_at,
+           daily_request_limit, daily_token_limit, monthly_token_limit)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const key of data.apiKeys) {
         insertKey.run(
@@ -391,6 +457,9 @@ export class Repo {
           key.rateLimitRpm ?? 0,
           JSON.stringify(key.allowedModels ?? []),
           key.expiresAt ?? null,
+          key.dailyRequestLimit ?? 0,
+          key.dailyTokenLimit ?? 0,
+          key.monthlyTokenLimit ?? 0,
         );
       }
 
@@ -444,6 +513,10 @@ export class Repo {
       failureCount: num(row.failure_count),
       createdAt: num(row.created_at),
       updatedAt: num(row.updated_at),
+      headers: parseStringMap(row.headers),
+      modelAliases: parseStringMap(row.model_aliases),
+      maxConcurrency: num(row.max_concurrency),
+      weight: num(row.weight),
     };
   }
 
@@ -466,12 +539,17 @@ export class Repo {
     apiKey: string;
     enabled?: boolean;
     priority?: number;
+    headers?: Record<string, string>;
+    modelAliases?: Record<string, string>;
+    maxConcurrency?: number;
+    weight?: number;
   }): ProviderRow {
     const now = Date.now();
     const id = input.id?.trim() || uuid();
     this.stmt(
-        `INSERT INTO providers (id, name, base_url, api_key, enabled, priority, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'unknown', ?, ?)`,
+        `INSERT INTO providers (id, name, base_url, api_key, enabled, priority, status, created_at, updated_at,
+           headers, model_aliases, max_concurrency, weight)
+         VALUES (?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -482,6 +560,10 @@ export class Repo {
         input.priority ?? 100,
         now,
         now,
+        JSON.stringify(input.headers ?? {}),
+        JSON.stringify(input.modelAliases ?? {}),
+        input.maxConcurrency ?? 0,
+        input.weight ?? 1,
       );
     return this.getProvider(id)!;
   }
@@ -497,6 +579,10 @@ export class Repo {
       status: ProviderStatus;
       cooldownUntil: number | null;
       lastError: string | null;
+      headers: Record<string, string>;
+      modelAliases: Record<string, string>;
+      maxConcurrency: number;
+      weight: number;
     }>,
   ): ProviderRow | null {
     const current = this.getProvider(id);
@@ -510,11 +596,16 @@ export class Repo {
       status: patch.status ?? current.status,
       cooldownUntil: patch.cooldownUntil === undefined ? current.cooldownUntil : patch.cooldownUntil,
       lastError: patch.lastError === undefined ? current.lastError : patch.lastError,
+      headers: patch.headers ?? current.headers,
+      modelAliases: patch.modelAliases ?? current.modelAliases,
+      maxConcurrency: patch.maxConcurrency ?? current.maxConcurrency,
+      weight: patch.weight ?? current.weight,
       updatedAt: Date.now(),
     };
     this.stmt(
         `UPDATE providers SET name=?, base_url=?, api_key=?, enabled=?, priority=?, status=?,
-           cooldown_until=?, last_error=?, updated_at=? WHERE id=?`,
+           cooldown_until=?, last_error=?, updated_at=?, headers=?, model_aliases=?, max_concurrency=?, weight=?
+         WHERE id=?`,
       )
       .run(
         next.name,
@@ -526,6 +617,10 @@ export class Repo {
         next.cooldownUntil,
         next.lastError,
         next.updatedAt,
+        JSON.stringify(next.headers),
+        JSON.stringify(next.modelAliases),
+        next.maxConcurrency,
+        next.weight,
         id,
       );
     return this.getProvider(id);
@@ -558,6 +653,10 @@ export class Repo {
    */
   recordProviderSuccess(id: string, latencyMs: number): boolean {
     const now = Date.now();
+    const before = this.getProvider(id);
+    if (!before) return false;
+    const wasHealthy =
+      before.status === 'ok' && (before.cooldownUntil === null || before.cooldownUntil <= now);
     this.stmt(
         `UPDATE providers SET
            success_count = success_count + 1,
@@ -571,7 +670,7 @@ export class Repo {
       )
       .run(latencyMs, now, now, now, now, now, id);
     const row = this.getProvider(id);
-    return row !== null && (row.cooldownUntil === null || row.cooldownUntil <= now);
+    return !wasHealthy && row !== null && (row.cooldownUntil === null || row.cooldownUntil <= now);
   }
 
   /**
@@ -650,19 +749,16 @@ export class Repo {
   /* -------------------------------------------------------------------- models */
 
   private mapModel(row: Row): ModelRow {
+    const parsedCapabilities = parseModelCapabilitiesStrict(parseJson<unknown>(row.capabilities, null));
+    const parsedReasoning = parseModelReasoningStrict(parseJson<unknown>(row.reasoning, null));
     return {
       id: String(row.id),
       name: String(row.name),
       providerId: strOrNull(row.provider_id),
       contextLength: numOrNull(row.context_length),
       maxOutputTokens: numOrNull(row.max_output_tokens),
-      capabilities: parseJson<ModelCapabilities>(row.capabilities, {
-        tools: true,
-        input: ['text'],
-        output: ['text'],
-        temperature: true,
-      }),
-      reasoning: parseJson<ModelReasoning>(row.reasoning, { supported: false, efforts: [], defaultEffort: null }),
+      capabilities: parsedCapabilities.ok ? parsedCapabilities.value : DEFAULT_MODEL_CAPABILITIES,
+      reasoning: parsedReasoning.ok ? parsedReasoning.value : DEFAULT_MODEL_REASONING,
       enabled: bool(row.enabled),
       source: String(row.source) === 'sync' ? 'sync' : 'manual',
       createdAt: num(row.created_at),
@@ -879,6 +975,9 @@ export class Repo {
       rateLimitRpm: num(row.rate_limit_rpm),
       allowedModels: parseAllowedModels(row.allowed_models),
       expiresAt: numOrNull(row.expires_at),
+      dailyRequestLimit: num(row.daily_request_limit),
+      dailyTokenLimit: num(row.daily_token_limit),
+      monthlyTokenLimit: num(row.monthly_token_limit),
     };
   }
 
@@ -937,8 +1036,8 @@ export class Repo {
     const now = Date.now();
     this.stmt(
       `INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count, created_at,
-           rate_limit_rpm, allowed_models, expires_at)
-         VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)`,
+           rate_limit_rpm, allowed_models, expires_at, daily_request_limit, daily_token_limit, monthly_token_limit)
+         VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -950,6 +1049,9 @@ export class Repo {
         limits.rateLimitRpm ?? 0,
         JSON.stringify(limits.allowedModels ?? []),
         limits.expiresAt ?? null,
+        limits.dailyRequestLimit ?? 0,
+        limits.dailyTokenLimit ?? 0,
+        limits.monthlyTokenLimit ?? 0,
       );
     return { row: this.getApiKey(id)!, plaintext };
   }
@@ -978,7 +1080,8 @@ export class Repo {
     const existing = this.getApiKey(id);
     if (!existing) return null;
     this.stmt(
-      `UPDATE api_keys SET name = ?, enabled = ?, revoked_at = ?, rate_limit_rpm = ?, allowed_models = ?, expires_at = ?
+      `UPDATE api_keys SET name = ?, enabled = ?, revoked_at = ?, rate_limit_rpm = ?, allowed_models = ?, expires_at = ?,
+         daily_request_limit = ?, daily_token_limit = ?, monthly_token_limit = ?
        WHERE id = ?`)
       .run(
         patch.name ?? existing.name,
@@ -987,6 +1090,9 @@ export class Repo {
         patch.rateLimitRpm ?? existing.rateLimitRpm,
         JSON.stringify(patch.allowedModels ?? existing.allowedModels),
         patch.expiresAt === undefined ? existing.expiresAt : patch.expiresAt,
+        patch.dailyRequestLimit ?? existing.dailyRequestLimit,
+        patch.dailyTokenLimit ?? existing.dailyTokenLimit,
+        patch.monthlyTokenLimit ?? existing.monthlyTokenLimit,
         id,
       );
     return this.getApiKey(id);
@@ -1007,7 +1113,14 @@ export class Repo {
 
   deleteApiKey(id: string): boolean {
     const res = this.stmt('DELETE FROM api_keys WHERE id = ?').run(id);
+    this.stmt('DELETE FROM api_key_usage WHERE key_id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  getApiKeyUsage(keyId: string, period: string): { requests: number; tokens: number } {
+    const row = this.stmt('SELECT requests, tokens FROM api_key_usage WHERE key_id = ? AND period = ?')
+      .get(keyId, period) as Row | undefined;
+    return { requests: num(row?.requests), tokens: num(row?.tokens) };
   }
 
   /**
@@ -1053,6 +1166,7 @@ export class Repo {
       attempts: num(row.attempts),
       clientIp: strOrNull(row.client_ip),
       userAgent: strOrNull(row.user_agent),
+      upstreamRequestId: strOrNull(row.upstream_request_id),
     };
   }
 
@@ -1060,8 +1174,8 @@ export class Repo {
     this.stmt(
         `INSERT INTO request_logs (id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream,
            status, ok, error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,
-           reasoning_tokens, cached_tokens, attempts, client_ip, user_agent)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           reasoning_tokens, cached_tokens, attempts, client_ip, user_agent, upstream_request_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         entry.id,
@@ -1087,13 +1201,25 @@ export class Repo {
         entry.attempts,
         entry.clientIp,
         entry.userAgent,
+        entry.upstreamRequestId ?? null,
       );
+    if (entry.keyId !== null) {
+      const date = new Date(entry.ts);
+      const day = `day:${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+      const month = `month:${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+      for (const period of [day, month]) {
+        this.stmt(
+          `INSERT INTO api_key_usage (key_id, period, requests, tokens) VALUES (?, ?, 1, ?)
+           ON CONFLICT(key_id, period) DO UPDATE SET requests = requests + 1, tokens = tokens + excluded.tokens`,
+        ).run(entry.keyId, period, entry.totalTokens);
+      }
+    }
   }
 
   insertAttempt(entry: AttemptRow): void {
     this.stmt(
-        `INSERT INTO request_attempts (id, request_id, ts, provider_id, provider_name, attempt, status, ok, error_code, error_message, latency_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO request_attempts (id, request_id, ts, provider_id, provider_name, attempt, status, ok, error_code, error_message, latency_ms, upstream_request_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         entry.id,
@@ -1107,6 +1233,7 @@ export class Repo {
         entry.errorCode,
         entry.errorMessage,
         entry.latencyMs,
+        entry.upstreamRequestId ?? null,
       );
   }
 
@@ -1126,10 +1253,15 @@ export class Repo {
       errorCode: strOrNull(r.error_code),
       errorMessage: strOrNull(r.error_message),
       latencyMs: numOrNull(r.latency_ms),
+      upstreamRequestId: strOrNull(r.upstream_request_id),
     }));
   }
 
   listLogs(query: LogQuery): { rows: RequestLogRow[]; total: number } {
+    return this.readTransaction(() => this.listLogsUnsafe(query));
+  }
+
+  private listLogsUnsafe(query: LogQuery): { rows: RequestLogRow[]; total: number } {
     const where: string[] = [];
     const params: Array<string | number> = [];
     if (query.surface) {
@@ -1166,16 +1298,19 @@ export class Repo {
       where.push('ts <= ?');
       params.push(query.until);
     }
-    // B-18: `search` stays a scan (no FTS in this schema); the length is bounded
-    // so a hostile term cannot force SQLite into a huge LIKE pattern.
     const search = query.search ? query.search.slice(0, MAX_LOG_SEARCH_CHARS) : '';
     if (search) {
-      // `%`/`_` in the search term must be literals, not wildcards.
-      where.push(
-        "(model LIKE ? ESCAPE '\\' OR key_name LIKE ? ESCAPE '\\' OR provider_name LIKE ? ESCAPE '\\' OR error_message LIKE ? ESCAPE '\\')",
-      );
-      const like = `%${escapeLike(search)}%`;
-      params.push(like, like, like, like);
+      const term = ftsTerm(search);
+      if (term.length > 0 && /[\p{L}\p{N}]/u.test(search)) {
+        where.push('id IN (SELECT id FROM request_logs_fts WHERE request_logs_fts MATCH ?)');
+        params.push(term);
+      } else {
+        where.push(
+          "(model LIKE ? ESCAPE '\\' OR key_name LIKE ? ESCAPE '\\' OR provider_name LIKE ? ESCAPE '\\' OR error_message LIKE ? ESCAPE '\\')",
+        );
+        const like = `%${escapeLike(search)}%`;
+        params.push(like, like, like, like);
+      }
     }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const totalRow = this.stmt(`SELECT COUNT(*) AS c FROM request_logs ${clause}`).get(...params) as Row;
@@ -1195,10 +1330,47 @@ export class Repo {
   /** B-03: both deletes share one transaction, so a crash cannot orphan attempts. */
   deleteLogsBefore(ts: number): number {
     return this.transaction(() => {
+      // Attempts whose parent log is being removed go regardless of their own completion
+      // timestamp; a fresh orphan (no parent yet) is an in-flight request and survives.
+      this.stmt(
+        'DELETE FROM request_attempts WHERE request_id IN (SELECT id FROM request_logs WHERE ts < ?)',
+      ).run(ts);
       const res = this.stmt('DELETE FROM request_logs WHERE ts < ?').run(ts);
-      // Attempts are timestamped at completion, logs at request start. Parent identity
-      // is the only consistent deletion predicate for the child timeline.
-      this.stmt('DELETE FROM request_attempts WHERE request_id NOT IN (SELECT id FROM request_logs)').run();
+      this.stmt(
+        'DELETE FROM request_attempts WHERE ts < ? AND request_id NOT IN (SELECT id FROM request_logs)',
+      ).run(ts);
+      return Number(res.changes);
+    });
+  }
+
+  /** Moves old raw logs into the compact long-window archive before retention deletes them. */
+  archiveLogsBefore(ts: number): number {
+    const res = this.stmt(
+      `INSERT OR IGNORE INTO request_logs_archive
+         (id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream, status, ok,
+          error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,
+          reasoning_tokens, cached_tokens, attempts, client_ip, user_agent)
+       SELECT id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream, status, ok,
+          error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,
+          reasoning_tokens, cached_tokens, attempts, client_ip, user_agent
+       FROM request_logs WHERE ts < ?`,
+    ).run(ts);
+    return Number(res.changes);
+  }
+
+  deleteArchivedBefore(ts: number): number {
+    const res = this.stmt('DELETE FROM request_logs_archive WHERE ts < ?').run(ts);
+    return Number(res.changes);
+  }
+
+  /** Size-based retention: keep only the newest `maxRows` request logs (0 disables). */
+  trimLogsToMaxRows(maxRows: number): number {
+    if (!Number.isFinite(maxRows) || maxRows <= 0) return 0;
+    const limit = Math.floor(maxRows);
+    return this.transaction(() => {
+      const where = `id NOT IN (SELECT id FROM request_logs ORDER BY ts DESC, id DESC LIMIT ?)`;
+      this.stmt(`DELETE FROM request_attempts WHERE request_id IN (SELECT id FROM request_logs WHERE ${where})`).run(limit);
+      const res = this.stmt(`DELETE FROM request_logs WHERE ${where}`).run(limit);
       return Number(res.changes);
     });
   }
@@ -1206,8 +1378,11 @@ export class Repo {
   /** B-03: transactional counterpart of `deleteLogsBefore`. */
   clearLogs(): number {
     return this.transaction(() => {
+      // Remove only attempts owned by logs being cleared; attempts for an in-flight
+      // request have no parent row yet and must survive its eventual completion.
+      this.stmt('DELETE FROM request_attempts WHERE request_id IN (SELECT id FROM request_logs)').run();
       const res = this.stmt('DELETE FROM request_logs').run();
-      this.stmt('DELETE FROM request_attempts').run();
+      this.stmt('DELETE FROM request_logs_archive').run();
       return Number(res.changes);
     });
   }
@@ -1220,7 +1395,7 @@ export class Repo {
     const row = this.stmt(
         `SELECT COUNT(*) AS requests,
                 COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS errors
-         FROM request_logs WHERE ts >= ?`,
+         FROM request_logs_all WHERE ts >= ?`,
       )
       .get(Date.now() - windowMs) as Row;
     return { requests: num(row.requests), errors: num(row.errors) };
@@ -1229,6 +1404,10 @@ export class Repo {
   /* --------------------------------------------------------------------- stats */
 
   statsOverview(windowMs: number, bucketMs: number, activeRequests: number): StatsOverview {
+    return this.readTransaction(() => this.statsOverviewUnsafe(windowMs, bucketMs, activeRequests));
+  }
+
+  private statsOverviewUnsafe(windowMs: number, bucketMs: number, activeRequests: number): StatsOverview {
     // B02: the series `GROUP BY` buckets on `floor(ts / bucketMs) * bucketMs`, so a
     // `Date.now() - windowMs` start lands in the *middle* of the oldest bucket and only the
     // remainder of that bucket is counted. The trailing-edge chart then showed a phantom dip
@@ -1248,7 +1427,7 @@ export class Repo {
                 COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
                 COALESCE(AVG(latency_ms), 0) AS avg_latency,
                 COALESCE(AVG(ttfb_ms), 0) AS avg_ttfb
-         FROM request_logs WHERE ts >= ?`,
+         FROM request_logs_all WHERE ts >= ?`,
       )
       .get(since) as Row;
 
@@ -1258,13 +1437,13 @@ export class Repo {
     // single statement and returns the nearest-rank values of the old definition.
     const percentileRow = this.stmt(
         `SELECT
-           COALESCE(MAX(CASE WHEN rn = MIN(total - 1, CAST((total * 50) / 100 AS INTEGER)) THEN latency_ms END), 0) AS p50,
-           COALESCE(MAX(CASE WHEN rn = MIN(total - 1, CAST((total * 95) / 100 AS INTEGER)) THEN latency_ms END), 0) AS p95
+           COALESCE(MAX(CASE WHEN rn = MIN(total - 1, CAST((total * 50 + 99) / 100 AS INTEGER) - 1) THEN latency_ms END), 0) AS p50,
+           COALESCE(MAX(CASE WHEN rn = MIN(total - 1, CAST((total * 95 + 99) / 100 AS INTEGER) - 1) THEN latency_ms END), 0) AS p95
          FROM (
            SELECT latency_ms,
                   ROW_NUMBER() OVER (ORDER BY latency_ms ASC) - 1 AS rn,
                   COUNT(*) OVER () AS total
-           FROM request_logs WHERE ts >= ? AND latency_ms IS NOT NULL
+           FROM request_logs_all WHERE ts >= ? AND latency_ms IS NOT NULL
          )`,
       )
       .get(since) as Row;
@@ -1274,19 +1453,19 @@ export class Repo {
                 COUNT(*) AS requests,
                 COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS errors,
                 COALESCE(SUM(total_tokens), 0) AS tokens
-         FROM request_logs WHERE ts >= ? GROUP BY bucket ORDER BY bucket ASC`,
+         FROM request_logs_all WHERE ts >= ? GROUP BY bucket ORDER BY bucket ASC`,
       )
       .all(bucket, bucket, since) as Row[];
 
     const byModel = (
       this.stmt(
-          `SELECT COALESCE(model, 'unknown') AS model, COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS tokens,
+          `SELECT COALESCE(model, 'unknown') AS normalized_model, COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS tokens,
                   COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END),0) AS errors, COALESCE(AVG(latency_ms),0) AS avg_latency
-           FROM request_logs WHERE ts >= ? GROUP BY model ORDER BY requests DESC LIMIT 12`,
+           FROM request_logs_all WHERE ts >= ? GROUP BY normalized_model ORDER BY requests DESC, normalized_model ASC LIMIT 12`,
         )
         .all(since) as Row[]
     ).map((r) => ({
-      model: String(r.model),
+      model: String(r.normalized_model),
       requests: num(r.requests),
       tokens: num(r.tokens),
       errors: num(r.errors),
@@ -1295,10 +1474,10 @@ export class Repo {
 
     const byProvider = (
       this.stmt(
-          `SELECT COALESCE(provider_id, '') AS provider_id, COALESCE(provider_name, 'unknown') AS provider_name,
+          `SELECT COALESCE(provider_id, '') AS provider_id, COALESCE(MAX(provider_name), 'unknown') AS provider_name,
                   COUNT(*) AS requests, COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END),0) AS errors,
                   COALESCE(AVG(latency_ms),0) AS avg_latency
-           FROM request_logs WHERE ts >= ? AND provider_id IS NOT NULL GROUP BY provider_id ORDER BY requests DESC LIMIT 12`,
+           FROM request_logs_all WHERE ts >= ? AND provider_id IS NOT NULL GROUP BY provider_id ORDER BY requests DESC, provider_id ASC LIMIT 12`,
         )
         .all(since) as Row[]
     ).map((r) => ({
@@ -1312,20 +1491,20 @@ export class Repo {
     const bySurface = (
       this.stmt(
           `SELECT surface, COUNT(*) AS requests, COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END),0) AS errors
-           FROM request_logs WHERE ts >= ? GROUP BY surface`,
+           FROM request_logs_all WHERE ts >= ? GROUP BY surface`,
         )
         .all(since) as Row[]
     ).map((r) => ({ surface: String(r.surface), requests: num(r.requests), errors: num(r.errors) }));
 
     const byKey = (
       this.stmt(
-          `SELECT COALESCE(key_id, '') AS key_id, COALESCE(key_name, 'unknown') AS key_name, COUNT(*) AS requests,
+          `SELECT COALESCE(key_id, '') AS normalized_key_id, COALESCE(MAX(key_name), 'unknown') AS key_name, COUNT(*) AS requests,
                   COALESCE(SUM(total_tokens),0) AS tokens
-           FROM request_logs WHERE ts >= ? GROUP BY key_id ORDER BY requests DESC LIMIT 12`,
+           FROM request_logs_all WHERE ts >= ? GROUP BY normalized_key_id ORDER BY requests DESC, normalized_key_id ASC LIMIT 12`,
         )
         .all(since) as Row[]
     ).map((r) => ({
-      keyId: String(r.key_id),
+      keyId: String(r.normalized_key_id),
       keyName: String(r.key_name),
       requests: num(r.requests),
       tokens: num(r.tokens),
@@ -1333,13 +1512,13 @@ export class Repo {
 
     const byStatus = (
       this.stmt(
-        'SELECT status, COUNT(*) AS requests FROM request_logs WHERE ts >= ? GROUP BY status ORDER BY requests DESC LIMIT 12')
+        'SELECT status, COUNT(*) AS requests FROM request_logs_all WHERE ts >= ? GROUP BY status ORDER BY requests DESC LIMIT 12')
         .all(since) as Row[]
     ).map((r) => ({ status: num(r.status), requests: num(r.requests) }));
 
     const recentErrors = (
       this.stmt(
-          `SELECT ts, model, provider_name, status, error_code, error_message FROM request_logs
+          `SELECT ts, model, provider_name, status, error_code, error_message FROM request_logs_all
            WHERE ts >= ? AND ok = 0 ORDER BY ts DESC LIMIT 10`,
         )
         .all(since) as Row[]
@@ -1354,7 +1533,7 @@ export class Repo {
 
     const last60 = this.stmt(
         `SELECT COUNT(*) AS requests, COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END),0) AS errors
-         FROM request_logs WHERE ts >= ?`,
+         FROM request_logs_all WHERE ts >= ?`,
       )
       .get(Date.now() - 60_000) as Row;
 
@@ -1513,6 +1692,10 @@ export class Repo {
    * metacharacters are escaped.
    */
   listAuditPage(query: AuditQuery, maxLimit = 500): { rows: AuditRow[]; total: number } {
+    return this.readTransaction(() => this.listAuditPageUnsafe(query, maxLimit));
+  }
+
+  private listAuditPageUnsafe(query: AuditQuery, maxLimit = 500): { rows: AuditRow[]; total: number } {
     const where: string[] = [];
     const params: Array<string | number> = [];
     if (query.action) {

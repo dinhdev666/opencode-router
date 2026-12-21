@@ -82,6 +82,12 @@ export function sweepRetention(ctx: AppContext): number {
     ctx.logger?.warn?.({ err: error }, 'log pruning failed');
     return 0;
   }
+  try {
+    const db = (ctx.db as { db?: DatabaseSync } | undefined)?.db;
+    db?.exec('PRAGMA optimize');
+  } catch (error) {
+    ctx.logger?.warn?.({ err: error }, 'sqlite optimize failed');
+  }
   const checkpoint = checkpointWal(ctx);
   ctx.logger?.info?.(
     { removed, walCheckpoint: checkpoint.outcome, walFrames: checkpoint.walFrames },

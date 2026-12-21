@@ -402,7 +402,19 @@ async function openEventFeed(): Promise<SseFeed> {
       if (events.length === 0) failReady(error instanceof Error ? error : new Error(String(error)));
     }
   })();
-  await ready;
+  const readinessTimeout = new Promise<never>((_resolve, reject) => {
+    const timer = setTimeout(() => {
+      controller.abort();
+      void reader.cancel().catch(() => undefined);
+      reject(new Error('events stream did not deliver its first frame within the readiness deadline'));
+    }, 10_000);
+    timer.unref?.();
+    void ready.then(
+      () => clearTimeout(timer),
+      () => clearTimeout(timer),
+    );
+  });
+  await Promise.race([ready, readinessTimeout]);
   return { events, close: () => controller.abort() };
 }
 
@@ -553,17 +565,21 @@ async function freePort(): Promise<number> {
 }
 
 /** POSTs the default password to an auxiliary server (extra headers allow cookie-flag probes). */
-async function altLoginResponse(base: string, headers: Record<string, string> = {}): Promise<Response> {
+async function altLoginResponse(
+  base: string,
+  headers: Record<string, string> = {},
+  password = '123456',
+): Promise<Response> {
   return e2eFetch(`${base}/admin/api/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
-    body: JSON.stringify({ password: '123456' }),
+    body: JSON.stringify({ password }),
   });
 }
 
 /** Logs into an auxiliary server with the default password and returns its cookie. */
-async function altLogin(base: string, headers: Record<string, string> = {}): Promise<string> {
-  const response = await altLoginResponse(base, headers);
+async function altLogin(base: string, headers: Record<string, string> = {}, password = '123456'): Promise<string> {
+  const response = await altLoginResponse(base, headers, password);
   assert(response.ok, `alt login failed: ${response.status}`);
   return extractCookie(response.headers.get('set-cookie'));
 }
@@ -851,13 +867,14 @@ async function startRecordingUpstream(): Promise<RecordingUpstream> {
     callsByPath: (path) => calls.filter((call) => call.path === path),
     lastWrite: () => ({ ...lastWrite }),
     close: () =>
-      new Promise<void>((resolve) =>
+      new Promise<void>((resolve) => {
         server.close(() => {
-          // Keep-alive sockets from the gateway would otherwise hold the close open.
-          server.closeAllConnections?.();
           resolve();
-        }),
-      ),
+        });
+        // Force-close immediately: waiting for active responses inside the close callback
+        // deadlocks teardown when a client keeps a stream/recorder response open.
+        server.closeAllConnections?.();
+      }),
   };
 }
 
@@ -940,8 +957,8 @@ function createTeardown(state: HarnessState): () => Promise<void> {
   let running: Promise<void> | null = null;
   return (): Promise<void> => {
     running ??= (async (): Promise<void> => {
-      if (state.recorder) await state.recorder.close().catch(() => undefined);
       for (const child of [...state.children].reverse()) await stopChild(child).catch(() => undefined);
+      if (state.recorder) await state.recorder.close().catch(() => undefined);
       state.children.length = 0;
       for (const dir of state.extraDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
       if (state.dataDir.length > 0) rmSync(state.dataDir, { recursive: true, force: true });
@@ -3033,7 +3050,7 @@ async function main(): Promise<void> {
       cookie = extractCookie(login.headers.get('set-cookie'));
       const revert = await admin('/settings/password', {
         method: 'POST',
-        body: { currentPassword: 'newpass123', newPassword: '123456' },
+        body: { currentPassword: 'newpass123', newPassword: 'newpass456' },
       });
       assert(revert.ok, 'revert failed');
       return 'password rotated and reverted';
@@ -3182,7 +3199,7 @@ async function main(): Promise<void> {
     });
 
     await check('audit log records mutations', async () => {
-      const relogin = await admin('/login', { body: { password: '123456' }, auth: false });
+      const relogin = await admin('/login', { body: { password: 'newpass456' }, auth: false });
       assert(relogin.ok, 're-login failed');
       cookie = extractCookie(relogin.headers.get('set-cookie'));
       const body = await adminJson<{ items: Array<{ action: string }> }>('/audit?limit=50');
@@ -3195,7 +3212,7 @@ async function main(): Promise<void> {
     await check('revoke-all sessions covers more than 50 sessions', async () => {
       const cookies: string[] = [];
       for (let index = 0; index < 55; index += 1) {
-        const response = await admin('/login', { body: { password: '123456' }, auth: false });
+        const response = await admin('/login', { body: { password: 'newpass456' }, auth: false });
         assert(response.ok, `login ${index} failed: ${response.status}`);
         cookies.push(extractCookie(response.headers.get('set-cookie')));
       }
@@ -3214,8 +3231,8 @@ async function main(): Promise<void> {
       // raw session id, so the cookie name must be dropped before splitting on '.'.
       const sidFromCookie = (value: string): string => value.slice(value.indexOf('=') + 1).split('.')[0]!;
       // Two extra sessions: one is revoked by id, the other proves the route is targeted.
-      const first = await admin('/login', { body: { password: '123456' }, auth: false });
-      const second = await admin('/login', { body: { password: '123456' }, auth: false });
+      const first = await admin('/login', { body: { password: 'newpass456' }, auth: false });
+      const second = await admin('/login', { body: { password: 'newpass456' }, auth: false });
       assert(first.ok && second.ok, `extra logins failed (${first.status}/${second.status})`);
       const firstCookie = extractCookie(first.headers.get('set-cookie'));
       const secondCookie = extractCookie(second.headers.get('set-cookie'));
@@ -3297,10 +3314,10 @@ async function main(): Promise<void> {
         report.checks.every((entry) => typeof entry.detail === 'string' && entry.detail.length > 0),
         'every check needs a detail line',
       );
-      // This run uses the default password and has providers/keys/models configured,
-      // so only the password check is expected to warn.
+      // The earlier password-change check replaced the shipped default, so every check
+      // is expected to pass here; the fresh-DB check below still covers the default warning.
       const warns = report.checks.filter((entry) => entry.status !== 'ok').map((entry) => entry.id);
-      assert(warns.includes('password.default'), `expected password.default to warn, warns=${warns.join(',') || 'none'}`);
+      assert(warns.length === 0, `expected no warnings after configuration, warns=${warns.join(',')}`);
       assert(
         !JSON.stringify(report).includes(MOCK_KEY),
         'diagnostics leaked provider key material',
@@ -3368,7 +3385,7 @@ async function main(): Promise<void> {
 
       // The login endpoint must stay reachable cross-site (the guard covers sessions only).
       const crossLogin = await admin('/login', {
-        body: { password: '123456' },
+        body: { password: 'newpass456' },
         auth: false,
         headers: { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
       });
@@ -3438,9 +3455,11 @@ async function main(): Promise<void> {
         const altPort = optionalPortFromEnv('E2E_ALT_PORT') ?? (await freePort());
         const alt = startServer(dataDir, { port: altPort, env: { PROVIDER_ALLOW_PRIVATE_HOSTS: 'false' } });
         collect(alt);
+        // Track the auxiliary server so a SIGTERM teardown cannot orphan it on E2E_ALT_PORT.
+        harness.children.push(alt);
         try {
           await waitForReady(`http://127.0.0.1:${altPort}/health`, alt, `guarded server on ${altPort}`);
-          const altCookie = await altLogin(`http://127.0.0.1:${altPort}`);
+          const altCookie = await altLogin(`http://127.0.0.1:${altPort}`, {}, 'newpass456');
           const servedBefore = (await mockStats(MOCK_A_PORT)).served;
           for (const path of ['/models/sync', '/providers/legacy-loop/sync-models']) {
             const response = await e2eFetch(`http://127.0.0.1:${altPort}/admin/api${path}`, {
@@ -3465,6 +3484,8 @@ async function main(): Promise<void> {
           detail = `both sync paths → 400 invalid_request, mock served ${servedBefore}→${servedAfter}`;
         } finally {
           await stopChild(alt);
+          const altIndex = harness.children.indexOf(alt);
+          if (altIndex >= 0) harness.children.splice(altIndex, 1);
         }
       } finally {
         await adminJson(`/providers/${legacyId}`, { method: 'DELETE' }).catch(() => undefined);

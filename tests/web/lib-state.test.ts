@@ -420,7 +420,7 @@ describe('settings backup/restore snapshot policy', () => {
   });
 
   it('the client ceiling stays well under the admin route body limit', () => {
-    expect(MAX_SNAPSHOT_BYTES).toBe(8 * 1024 * 1024);
+    expect(MAX_SNAPSHOT_BYTES).toBe(16 * 1024 * 1024);
   });
 });
 

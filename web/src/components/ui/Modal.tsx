@@ -87,7 +87,7 @@ export function Modal({
           </header>
           <div className="scroll-thin max-h-[70vh] overflow-y-auto px-5 py-4">{children}</div>
           {footer ? (
-            <footer className="flex items-center justify-end gap-2 border-t px-5 py-3.5" style={{ borderColor: 'var(--border)' }}>
+            <footer className="flex flex-wrap items-center justify-end gap-2 border-t px-5 py-3.5" style={{ borderColor: 'var(--border)' }}>
               {footer}
             </footer>
           ) : null}
