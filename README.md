@@ -73,7 +73,8 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
 - **Minimal logging by default**: request logs are metadata only (no request/response bodies), a
   `User-Agent` is truncated to 120 characters, a first-attempt success stores no extra attempt row, and
   history older than **3 days** is archived into compact rollups for long-window stats, then purged at boot
-  and every local midnight. Log search uses SQLite FTS5; exports can stream NDJSON without truncation.
+  and every local midnight. Log search uses SQLite FTS5 when the runtime provides it (otherwise a LIKE
+  fallback); exports can stream NDJSON without truncation.
   Both windows stay configurable in Settings (`log_retention_days`, `audit_retention_days`,
   `rollup_retention_days`, optional `log_max_rows` cap).
 - **Settings backup & restore**: export every setting, provider, model and gateway key (plus the dashboard

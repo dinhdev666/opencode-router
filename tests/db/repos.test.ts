@@ -461,15 +461,15 @@ describe('repo: prepared-statement cache (OPT-01)', () => {
       const repo = new Repo(db2.handle.db);
       repo.insertLog(makeLog({ id: 'c1' }));
       repo.insertLog(makeLog({ id: 'c2' }));
-      // insertLog + the per-key usage upsert are two distinct cached statements.
-      expect(prepares).toBe(2);
+      // Constructor's FTS availability probe + insertLog + the per-key usage upsert.
+      expect(prepares).toBe(3);
       repo.insertLog(makeLog({ id: 'c3' }));
-      expect(prepares).toBe(2);
+      expect(prepares).toBe(3);
       // A different statement still gets prepared (and cached) on first use.
       repo.getLog('c1');
-      expect(prepares).toBe(3);
+      expect(prepares).toBe(4);
       repo.getLog('c2');
-      expect(prepares).toBe(3);
+      expect(prepares).toBe(4);
     } finally {
       db2.cleanup();
     }

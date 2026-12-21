@@ -1159,8 +1159,9 @@ and is unaffected.
   `Retry-After` until the period resets. `GET /admin/api/keys` includes current `usage.day`/`usage.month`.
 - **Long-window analytics**: retention archives raw rows into `request_logs_archive` before deleting them;
   `request_logs_all` unions raw + archive for stats so 7d/30d windows survive the 3-day raw retention.
-  `rollup_retention_days` (default 90) bounds the archive. FTS5 indexes log model/provider/key/error text for
-  search; log export accepts `format=ndjson` for streaming pages without the 500-row cap.
+  `rollup_retention_days` (default 90) bounds the archive. When the runtime SQLite provides FTS5, an optional
+  index accelerates log model/provider/key/error search; runtimes without FTS5 (some Linux builds) fall back
+  to LIKE without failing boot. Log export accepts `format=ndjson` for streaming pages without the 500-row cap.
 - **Gateway reliability**: provider rows support validated custom `headers`, `modelAliases`,
   `maxConcurrency` (in-flight bulkhead, 0 = unlimited) and `weight`; rotation also supports `health`.
   `prompt_cache_key` or `x-opencode-router-sticky` pins a request to the last healthy provider for a bounded

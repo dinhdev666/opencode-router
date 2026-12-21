@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, existsSync, linkSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { AppConfig } from '../config.js';
-import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
+import { LOG_FTS_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
 
 export interface DbHandle {
   db: DatabaseSync;
@@ -103,14 +103,21 @@ function ensureColumn(db: DatabaseSync, table: string, name: string, definition:
 export function openDatabase(config: AppConfig): DbHandle {
   const db = new DatabaseSync(config.dbPath);
   db.exec(SCHEMA_SQL);
+  // FTS5 is compiled into macOS/Windows Node SQLite but absent from some Linux builds.
+  // Search falls back to LIKE when the optional module is unavailable.
   try {
-    db.exec(
-      `INSERT INTO request_logs_fts (id, model, provider_name, key_name, error_message)
-       SELECT id, model, provider_name, key_name, error_message FROM request_logs
-       WHERE id NOT IN (SELECT id FROM request_logs_fts)`,
-    );
+    db.exec(LOG_FTS_SQL);
+    try {
+      db.exec(
+        `INSERT INTO request_logs_fts (id, model, provider_name, key_name, error_message)
+         SELECT id, model, provider_name, key_name, error_message FROM request_logs
+         WHERE id NOT IN (SELECT id FROM request_logs_fts)`,
+      );
+    } catch {
+      /* index backfill is best-effort; the LIKE fallback remains available */
+    }
   } catch {
-    /* FTS is an optimization; the LIKE fallback remains available if SQLite lacks it. */
+    /* FTS5 unavailable: request_logs keeps working without the optional index. */
   }
   // Column-level migrations run before the version stamp so the stamped generation always
   // describes a file this build can read.

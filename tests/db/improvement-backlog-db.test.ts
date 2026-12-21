@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { openDatabase } from '../../src/db/index.js';
+import { Repo } from '../../src/db/repos.js';
 import { createTestDb, testConfig } from '../helpers.js';
 import { makeAttempt, makeLog } from '../support/fixtures.js';
 
@@ -117,6 +118,25 @@ describe('FEAT-01 archived log rollups keep long-window stats', () => {
       const stats = db.repo.statsOverview(30 * 86_400_000, 21_600_000, 0);
       expect(stats.totals.requests).toBe(1);
       expect(stats.totals.tokensTotal).toBe(17);
+    } finally {
+      db.cleanup();
+    }
+  });
+});
+
+describe('FEAT-13 log search without the optional FTS5 module', () => {
+  it('falls back to LIKE when the FTS table is absent (Linux builds may lack fts5)', () => {
+    const db = createTestDb('okr-no-fts-');
+    try {
+      db.repo.insertLog(makeLog({ id: 'no-fts-1', model: 'fallback-model' }));
+      db.handle.db.exec(`
+        DROP TRIGGER IF EXISTS request_logs_fts_insert;
+        DROP TRIGGER IF EXISTS request_logs_fts_delete;
+        DROP TRIGGER IF EXISTS request_logs_fts_update;
+        DROP TABLE IF EXISTS request_logs_fts;
+      `);
+      const fallback = new Repo(db.handle.db);
+      expect(fallback.listLogs({ search: 'fallback' }).total).toBe(1);
     } finally {
       db.cleanup();
     }

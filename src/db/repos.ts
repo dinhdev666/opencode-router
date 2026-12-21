@@ -223,8 +223,18 @@ export class Repo {
   /** OPT-01: `node:sqlite` re-prepares on every `prepare()`; the gateway hot path prepares the same SQL per request. */
   private readonly statements = new Map<string, StatementSync>();
   private txDepth = 0;
+  private readonly logFts: boolean;
 
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: DatabaseSync) {
+    try {
+      this.logFts =
+        this.db
+          .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'request_logs_fts'")
+          .get() !== undefined;
+    } catch {
+      this.logFts = false;
+    }
+  }
 
   /** Cached `prepare` — one `StatementSync` per distinct SQL string. */
   private stmt(sql: string): StatementSync {
@@ -1301,7 +1311,7 @@ export class Repo {
     const search = query.search ? query.search.slice(0, MAX_LOG_SEARCH_CHARS) : '';
     if (search) {
       const term = ftsTerm(search);
-      if (term.length > 0 && /[\p{L}\p{N}]/u.test(search)) {
+      if (this.logFts && term.length > 0 && /[\p{L}\p{N}]/u.test(search)) {
         where.push('id IN (SELECT id FROM request_logs_fts WHERE request_logs_fts MATCH ?)');
         params.push(term);
       } else {

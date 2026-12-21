@@ -177,26 +177,6 @@ CREATE VIEW IF NOT EXISTS request_logs_all AS
          output_tokens, total_tokens, reasoning_tokens, cached_tokens, attempts, client_ip, user_agent
   FROM request_logs_archive;
 
-CREATE VIRTUAL TABLE IF NOT EXISTS request_logs_fts USING fts5(
-  id UNINDEXED,
-  model,
-  provider_name,
-  key_name,
-  error_message
-);
-CREATE TRIGGER IF NOT EXISTS request_logs_fts_insert AFTER INSERT ON request_logs BEGIN
-  INSERT INTO request_logs_fts (id, model, provider_name, key_name, error_message)
-  VALUES (new.id, new.model, new.provider_name, new.key_name, new.error_message);
-END;
-CREATE TRIGGER IF NOT EXISTS request_logs_fts_delete AFTER DELETE ON request_logs BEGIN
-  DELETE FROM request_logs_fts WHERE id = old.id;
-END;
-CREATE TRIGGER IF NOT EXISTS request_logs_fts_update AFTER UPDATE ON request_logs BEGIN
-  DELETE FROM request_logs_fts WHERE id = old.id;
-  INSERT INTO request_logs_fts (id, model, provider_name, key_name, error_message)
-  VALUES (new.id, new.model, new.provider_name, new.key_name, new.error_message);
-END;
-
 CREATE TABLE IF NOT EXISTS request_attempts (
   id            TEXT PRIMARY KEY,
   request_id    TEXT NOT NULL,
@@ -247,4 +227,27 @@ CREATE TABLE IF NOT EXISTS api_key_usage (
   tokens   INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (key_id, period)
 );
+`;
+
+/** Optional FTS5 acceleration; installed only when the runtime SQLite has FTS5. */
+export const LOG_FTS_SQL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS request_logs_fts USING fts5(
+  id UNINDEXED,
+  model,
+  provider_name,
+  key_name,
+  error_message
+);
+CREATE TRIGGER IF NOT EXISTS request_logs_fts_insert AFTER INSERT ON request_logs BEGIN
+  INSERT INTO request_logs_fts (id, model, provider_name, key_name, error_message)
+  VALUES (new.id, new.model, new.provider_name, new.key_name, new.error_message);
+END;
+CREATE TRIGGER IF NOT EXISTS request_logs_fts_delete AFTER DELETE ON request_logs BEGIN
+  DELETE FROM request_logs_fts WHERE id = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS request_logs_fts_update AFTER UPDATE ON request_logs BEGIN
+  DELETE FROM request_logs_fts WHERE id = old.id;
+  INSERT INTO request_logs_fts (id, model, provider_name, key_name, error_message)
+  VALUES (new.id, new.model, new.provider_name, new.key_name, new.error_message);
+END;
 `;
