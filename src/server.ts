@@ -13,6 +13,7 @@ import { rememberInlineScriptHashes, securityHeaders } from './gateway/security-
 import { registerAdminRoutes } from './admin/index.js';
 import { resolveSession } from './admin/session.js';
 import { APP_VERSION } from './version.js';
+import { isDraining } from './core/context.js';
 
 export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   const app = Fastify({
@@ -113,6 +114,32 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     models: ctx.repo.countEnabledModels(),
     apiKeys: ctx.repo.hasActiveApiKey(),
   }));
+
+  app.get('/ready', async (_request, reply) => {
+    const reasons: string[] = [];
+    try {
+      ctx.db.db.prepare('SELECT 1').get();
+    } catch {
+      reasons.push('database_unavailable');
+    }
+    if (isDraining()) reasons.push('draining');
+    let configured = false;
+    try {
+      configured =
+        ctx.repo.hasActiveApiKey() &&
+        ctx.repo.countEnabledModels() > 0 &&
+        ctx.repo.listProviders().some((provider) => provider.enabled);
+    } catch {
+      reasons.push('configuration_unavailable');
+    }
+    if (!configured && !reasons.includes('configuration_unavailable')) reasons.push('gateway_not_configured');
+    reply.header('cache-control', 'no-store');
+    if (reasons.length > 0) {
+      await reply.status(503).send({ ready: false, reasons });
+      return;
+    }
+    await reply.send({ ready: true });
+  });
 
   // C4: Prometheus scrape endpoint. Opt-in through `METRICS_TOKEN`; without a token the
   // route answers 404 (not 401) so an unconfigured deployment does not advertise it, and

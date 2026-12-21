@@ -22,6 +22,30 @@ interface ModelAffinityEntry {
 }
 
 const modelAffinity = new Map<string, ModelAffinityEntry>();
+/** Explicit prompt-cache/session affinity, bounded independently of model ownership. */
+const stickyAffinity = new Map<string, ModelAffinityEntry>();
+export const STICKY_AFFINITY_TTL_MS = 5 * 60 * 1000;
+export const STICKY_AFFINITY_MAX_ENTRIES = 1_000;
+
+export function learnedStickyProvider(key: string, now = Date.now()): string | null {
+  const entry = stickyAffinity.get(key);
+  if (entry === undefined) return null;
+  if (entry.expiresAt <= now) {
+    stickyAffinity.delete(key);
+    return null;
+  }
+  return entry.providerId;
+}
+
+export function rememberStickyProvider(key: string, providerId: string, now = Date.now()): void {
+  stickyAffinity.delete(key);
+  stickyAffinity.set(key, { providerId, expiresAt: now + STICKY_AFFINITY_TTL_MS });
+  while (stickyAffinity.size > STICKY_AFFINITY_MAX_ENTRIES) {
+    const oldest = stickyAffinity.keys().next();
+    if (oldest.done === true) break;
+    stickyAffinity.delete(oldest.value);
+  }
+}
 
 /** Learned owner for `modelId`, or null when it was never learned or has expired. */
 export function learnedModelOwner(modelId: string, now = Date.now()): string | null {
@@ -57,6 +81,7 @@ export function rememberModelOwner(modelId: string, providerId: string, now = Da
 /** Test seam: drops every learned affinity entry. */
 export function resetModelAffinity(): void {
   modelAffinity.clear();
+  stickyAffinity.clear();
 }
 
 /** Test seam: tracked entry count after pruning whatever already expired. */

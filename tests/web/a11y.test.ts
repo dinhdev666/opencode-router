@@ -130,6 +130,19 @@ describe('C-16 subtle text contrast', () => {
       contrastRatio(token(dark, 'fg-subtle'), token(dark, 'bg')),
     );
   });
+
+  it('BUG-45: semantic ok/warn/err tokens meet AA in both themes', () => {
+    for (const [theme, tokens] of [
+      ['light', light],
+      ['dark', dark],
+    ] as const) {
+      for (const name of ['ok', 'warn', 'err']) {
+        const value = token(tokens, name);
+        expect(contrastRatio(value, token(tokens, 'bg')), `${theme} ${name} on --bg`).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(value, token(tokens, 'bg-2')), `${theme} ${name} on --bg-2`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
 });
 
 describe('C-08 field aria wiring', () => {
@@ -409,7 +422,7 @@ describe('W16 settings backup & restore', () => {
       'transferFile === null || transferParseError !== null || !transferConfirmValid',
     );
     expect(settingsSource).toContain('setTransferParseError(parsed.error)');
-    expect(settingsSource).toContain('The file is larger than the 8 MiB backup limit.');
+    expect(settingsSource).toContain('The file is larger than the 16 MiB backup limit.');
   });
 
   it('W16: the file picker takes JSON and is labelled with a described-by hint', () => {
@@ -418,6 +431,8 @@ describe('W16 settings backup & restore', () => {
     expect(settingsFileInput).toContain('disabled={transferBusy}');
     expect(settingsSource).toContain('htmlFor="transfer-file"');
     expect(settingsSource).toContain('A JSON file produced by');
+    expect(settingsSource).toContain('aria-invalid={');
+    expect(settingsSource).toContain('aria-describedby={');
   });
 
   it('W16: both directions are password-gated in a modal and disabled while in flight', () => {
@@ -438,8 +453,9 @@ describe('W16 settings backup & restore', () => {
 
   it('W16: the snapshot is downloaded under the server filename and refreshed after import', () => {
     expect(settingsSource).toContain('snapshotDownloadFilename(result.filename, result.snapshot, Date.now())');
-    expect(settingsSource).toContain('api.settings.exportSnapshot(transferPassword)');
-    expect(settingsSource).toContain('api.settings.importSnapshot(transferPassword, transferFile.snapshot)');
+    expect(settingsSource).toContain('api.settings.exportSnapshot(transferPassword, transferEncrypt)');
+    expect(settingsSource).toContain('api.settings.importSnapshot(');
+    expect(settingsSource).toContain('transferFile.encrypted ? transferFile.envelope : transferFile.snapshot');
     // The restored values must reach the form and the readiness counters, not just the toast.
     expect(settingsSource).toContain('resource.refresh();');
     expect(settingsSource).toContain('refreshReadiness();');
@@ -735,7 +751,7 @@ describe('A19 small hardening batch', () => {
     expect(themeSource).toContain('let detachSystemTheme: (() => void) | null = null;');
     expect(themeSource).toContain("media.removeEventListener('change', onChange)");
     expect(themeSource).toContain('export function disposeTheme');
-    expect(themeSource).toContain('disposeTheme();\n  const stored = readStored();');
+    expect(themeSource).toContain('disposeTheme();\n  watchStoredTheme();\n  const stored = readStored();');
     expect(themeSource).toContain("detachSystemTheme?.();\n  detachSystemTheme = null;");
   });
 
@@ -754,13 +770,11 @@ describe('A19 small hardening batch', () => {
     expect(modelsSource).toContain('const bulkRef = useRef(false);');
     expect(modelsSource).toContain('if (syncingRef.current) return;');
     expect(modelsSource.match(/if \(bulkRef\.current\) return;/g)?.length ?? 0).toBe(2);
-    expect(providersSource).toContain('const actionRef = useRef<string | null>(null);');
-    // Per provider+action, so a second click on the same control is rejected while an
-    // unrelated row action (or another row) is not silently swallowed.
-    expect(providersSource).toContain('if (actionRef.current === `toggle:${provider.id}`) return;');
-    expect(providersSource).toContain('if (actionRef.current === `test:${provider.id}`) return;');
-    expect(providersSource).toContain('if (actionRef.current === `sync:${provider.id}`) return;');
-    expect(providersSource).toContain('if (actionRef.current === `delete:${pendingDelete.id}`) return;');
+    expect(providersSource).toContain('const busyRef = useRef<Set<string>>(new Set());');
+    // Per provider+action ownership: settling one row must not clear another row's guard.
+    expect(providersSource).toContain('const next = startAction(busyRef.current, key);');
+    expect(providersSource).toContain('const next = finishAction(busyRef.current, key);');
+    expect(providersSource).toContain('if (!beginBusy(actionKey)) return;');
     expect(settingsSource).toContain('const syncingRef = useRef(false);');
     expect(settingsSource).toContain('const revokingRef = useRef(false);');
     expect(settingsSource).toContain('if (syncingRef.current) return;');

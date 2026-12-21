@@ -29,10 +29,11 @@ import {
   validateSetting,
 } from './util.js';
 import {
-  assertPasswordAttemptAllowed,
   clearTransferAttempts,
-  recordTransferFailure,
+  finishPasswordAttempt,
+  reservePasswordAttempt,
 } from './transfer.js';
+import { sendTestAlert } from './alerts.js';
 
 function settingsView(ctx: AppContext): { settings: Record<string, string | boolean>; passwordSet: boolean } {
   return sanitizeSettings(ctx.repo.allSettings());
@@ -166,23 +167,37 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     if (!newPassword) fail(400, 'invalid_request', 'newPassword is required');
     assertPasswordLength(currentPassword, 'currentPassword');
     assertPasswordLength(newPassword, 'newPassword');
-    if (newPassword.length < 4) fail(400, 'invalid_request', 'newPassword must be at least 4 characters');
+    if (newPassword.length < 8) fail(400, 'invalid_request', 'newPassword must be at least 8 characters');
+    if (newPassword === '123456') {
+      fail(400, 'invalid_request', 'newPassword must not be the shipped default password');
+    }
     // A10: a stolen session cookie must not give an unlimited scrypt oracle on the
     // password guarding the instance. The bucket is shared with the transfer routes
     // (same credential, same per-session window); failures are audited.
     const sessionId = request.adminSession?.id ?? null;
-    assertPasswordAttemptAllowed(ctx, sessionId, 'settings.password', request, reply);
-    if (!(await verifyDashboardPasswordAsync(ctx, currentPassword))) {
-      recordTransferFailure(sessionId, Date.now());
+    reservePasswordAttempt(ctx, sessionId, 'settings.password', request, reply);
+    const now = Date.now();
+    let verified = false;
+    try {
+      verified = await verifyDashboardPasswordAsync(ctx, currentPassword);
+    } catch (error) {
+      finishPasswordAttempt(sessionId, false, now);
+      throw error;
+    }
+    if (!verified) {
+      finishPasswordAttempt(sessionId, true, now);
       audit(ctx, 'settings.password.denied', null, 'invalid current password', request);
       throw new HttpError(400, 'invalid_password', 'Current password is incorrect');
     }
+    finishPasswordAttempt(sessionId, false, now);
     if (newPassword === currentPassword) {
       fail(400, 'invalid_request', 'newPassword must differ from the current password');
     }
-    setDashboardPassword(ctx, newPassword);
+    const revoked = ctx.repo.transaction(() => {
+      setDashboardPassword(ctx, newPassword);
+      return ctx.repo.deleteOtherSessions(sessionId);
+    });
     clearTransferAttempts(sessionId);
-    const revoked = ctx.repo.deleteOtherSessions(sessionId);
     audit(ctx, 'settings.password.change', null, `revokedSessions=${revoked}`, request);
     return { ok: true, revoked };
   });
@@ -192,6 +207,15 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     const revoked = ctx.repo.deleteOtherSessions(currentId);
     audit(ctx, 'settings.sessions.revoke', null, `revoked=${revoked}`, request);
     return { ok: true, revoked };
+  });
+
+  scope.post('/alerts/test', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
+    if (!ctx.repo.getSetting('alert_webhook_url')) {
+      fail(400, 'invalid_request', 'Alert webhook URL is not configured');
+    }
+    await sendTestAlert(ctx);
+    audit(ctx, 'alerts.test', null, 'webhook test delivered', request);
+    return { ok: true };
   });
 
   // Per-session revoke (FEAT-03). Deleting your own session would log you out
@@ -263,7 +287,8 @@ export function registerSettingsRoutes(scope: FastifyInstance, ctx: AppContext):
     const page = ctx.repo.listAuditPage({ ...query, limit: 5_000, offset: 0 }, 5_000);
     const truncated = page.total > page.rows.length;
     audit(ctx, 'audit.export', null, `format=${format} rows=${page.rows.length} total=${page.total}`, request);
-    if (truncated) reply.header('x-export-truncated', 'true');
+      if (truncated) reply.header('x-export-truncated', 'true');
+      reply.header('cache-control', 'no-store');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     if (format === 'csv') {
       const header = ['id', 'ts', 'iso', 'actor', 'action', 'target', 'detail'].join(',');

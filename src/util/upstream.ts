@@ -6,9 +6,11 @@ import { ApiError, sanitizeErrorMessage, scrubSecrets } from './errors.js';
  */
 export function joinUrl(baseUrl: string, path: string): string {
   const suffix = path.startsWith('/') ? path : `/${path}`;
-  const queryIndex = baseUrl.indexOf('?');
-  const basePath = queryIndex === -1 ? baseUrl : baseUrl.slice(0, queryIndex);
-  const baseQuery = queryIndex === -1 ? '' : baseUrl.slice(queryIndex + 1);
+  const hashIndex = baseUrl.indexOf('#');
+  const withoutHash = hashIndex === -1 ? baseUrl : baseUrl.slice(0, hashIndex);
+  const queryIndex = withoutHash.indexOf('?');
+  const basePath = queryIndex === -1 ? withoutHash : withoutHash.slice(0, queryIndex);
+  const baseQuery = queryIndex === -1 ? '' : withoutHash.slice(queryIndex + 1);
   const base = basePath.replace(/\/+$/, '');
   // A base that already ends in /v1 should not get a duplicated prefix.
   const joined = `${base}${suffix}`;
@@ -120,6 +122,10 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
       code: 'invalid_provider_credentials',
     });
   }
+  const userAgent =
+    req.userAgent !== undefined && isValidHeaderValue(req.userAgent)
+      ? req.userAgent
+      : 'opencode-router/1.0';
   const controller = new AbortController();
   let abortReason: string | null = null;
   const abortWith = (reason: string): void => {
@@ -150,18 +156,36 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
     accept: req.stream === true ? 'text/event-stream' : 'application/json',
     authorization,
     'x-api-key': apiKey,
-    'user-agent': req.userAgent ?? 'opencode-router/1.0',
-    // GW-07: the Anthropic API version is only a default for the Messages surface;
-    // a client-supplied value (forwarded via `headers`) wins over it.
-    ...(req.anthropic === true ? { 'anthropic-version': '2023-06-01' } : {}),
-    ...(req.headers ?? {}),
+    'user-agent': userAgent,
   };
+  // GW-07: the Anthropic API version is only a default for the Messages surface;
+  // a client-supplied value (forwarded via `headers`) wins over it.
+  if (req.anthropic === true) headers['anthropic-version'] = '2023-06-01';
+  // Header names are case-insensitive in Fetch. Fold caller names to lowercase and drop
+  // every reserved/hop-by-hop name so a differently-cased key cannot duplicate or
+  // override router credentials or break the computed body length.
+  const reserved = new Set([
+    'authorization',
+    'x-api-key',
+    'host',
+    'content-length',
+    'connection',
+    'transfer-encoding',
+    'proxy-authorization',
+    'proxy-connection',
+    'te',
+    'trailer',
+    'upgrade',
+    'keep-alive',
+  ]);
+  for (const [name, value] of Object.entries(req.headers ?? {})) {
+    const lower = name.toLowerCase();
+    if (reserved.has(lower)) continue;
+    headers[lower] = value;
+  }
   // Router-supplied credentials always win over caller-supplied header echoes.
   headers.authorization = authorization;
   headers['x-api-key'] = apiKey;
-  delete headers.host;
-  delete headers['content-length'];
-  delete headers.connection;
 
   try {
     const response = await fetch(url, {
@@ -232,16 +256,16 @@ async function readBodyBytes(
   response: Response,
   maxBytes: number,
   prefixMode = false,
+  onFirstByte?: () => void,
 ): Promise<{ body: Buffer; exceeded: boolean }> {
   const cap = normaliseCap(maxBytes);
-  if (cap === 0) return { body: Buffer.from(await response.arrayBuffer()), exceeded: false };
   // O07: `Number('1e9')` is a finite 1e9 but is not what an HTTP `content-length` may be, and
   // `Number('4096, 4096')` is NaN — either silently skips this declared-size fast path. Only
   // the strict digit form counts, so a hostile encoding falls through to the streaming cap
   // below (which is correctness-preserving, just not optimised).
   const declaredRaw = response.headers.get('content-length');
   const declared = declaredRaw !== null && /^\d+$/.test(declaredRaw.trim()) ? Number(declaredRaw.trim()) : Number.NaN;
-  if (!prefixMode && Number.isFinite(declared) && declared > cap) {
+  if (cap > 0 && !prefixMode && Number.isFinite(declared) && declared > cap) {
     await cancelBody(response);
     return { body: Buffer.alloc(0), exceeded: true };
   }
@@ -251,12 +275,22 @@ async function readBodyBytes(
   const chunks: Buffer[] = [];
   let total = 0;
   let exceeded = false;
+  let sawFirstByte = false;
   try {
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) break;
       const value = chunk.value;
       if (!value || value.byteLength === 0) continue;
+      if (!sawFirstByte) {
+        sawFirstByte = true;
+        onFirstByte?.();
+      }
+      if (cap === 0) {
+        chunks.push(Buffer.from(value));
+        total += value.byteLength;
+        continue;
+      }
       const remaining = cap - total;
       if (value.byteLength > remaining) {
         if (remaining > 0) {
@@ -289,9 +323,13 @@ async function readBodyBytes(
  * soon as the cap is crossed instead of after the whole body was materialized. Throws
  * the documented `upstream_response_too_large` ApiError when the cap is exceeded.
  */
-export async function readCappedBody(response: Response, maxBytes: number): Promise<Buffer> {
+export async function readCappedBody(
+  response: Response,
+  maxBytes: number,
+  onFirstByte?: () => void,
+): Promise<Buffer> {
   const cap = normaliseCap(maxBytes);
-  const { body, exceeded } = await readBodyBytes(response, cap);
+  const { body, exceeded } = await readBodyBytes(response, cap, false, onFirstByte);
   if (exceeded) throw responseTooLargeError(cap);
   return body;
 }

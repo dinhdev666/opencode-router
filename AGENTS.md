@@ -51,6 +51,8 @@ pnpm test:live             # smoke test against a real provider (skips on upstre
 pnpm build                 # clean dist/, tsc -p tsconfig.build.json (src/** only) -> dist/, vite -> web/dist/
 pnpm start                 # run the compiled server (node dist/src/index.js)
 pnpm smoke                 # boot dist/src/index.js on a free port: /health, /dashboard → /login, clean SIGTERM
+pnpm backup                # verified online SQLite backup into <DATA_DIR>/backups (keeps newest 14)
+pnpm check:workflows       # enforce full commit-SHA pins on external GitHub Actions
 pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check; fails (not SKIP) without Chrome
 ```
 
@@ -116,8 +118,8 @@ Every knob read by a script (this list is complete; defaults in parentheses):
 
 `scripts/screenshots.ts` flags: `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193),
 `--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` (fail instead of skipping when
-Chrome is unusable). No CI job runs this harness — it needs a browser and is explicitly
-deferred (see `README.md` → Verification).
+Chrome is unusable). The optional `Browser UI smoke` CI job runs it only on manual
+`workflow_dispatch`; it is not part of the required PR gate (see `README.md` → Verification).
 
 Before opening a PR run `pnpm verify` (or at least
 `pnpm typecheck && pnpm test && pnpm check:docs && pnpm build && pnpm test:e2e`).
@@ -135,7 +137,7 @@ Before opening a PR run `pnpm verify` (or at least
 | `src/admin/` | `/admin/api/*` (auth, providers, models, keys, logs, settings), scheduler |
 | `src/version.ts` | `APP_VERSION` read from `package.json` for `/health`, admin responses and snapshots |
 | `web/` | React 19 + Tailwind dashboard (Vite root, builds to `web/dist`) |
-| `scripts/` | harnesses (`e2e.ts`, `live-check.ts`, `mock-upstream.ts`, `screenshots.ts`, `smoke-dist.ts`), the `verify.ts` gate |
+| `scripts/` | harnesses (`e2e.ts`, `live-check.ts`, `mock-upstream.ts`, `screenshots.ts`, `smoke-dist.ts`, `backup.ts`), the `verify.ts` gate |
 | `scripts/lib/` | shared harness/checker helpers (`e2e-http.ts`, `harness.ts`, `self-test.ts`) |
 | `scripts/checks/` | the enforcement checkers: doc drift (`check-docs.ts`), `.env.example` parity (`check-env-example.ts`), commit messages (`check-commit-messages.mjs`), release tag selection (`highest-stable-tag.mjs`) |
 | `tsconfig.build.json` | server-only build project (`src/**`); used by `pnpm build` and the Dockerfile, while `tsconfig.test.json` still typechecks tests/scripts |

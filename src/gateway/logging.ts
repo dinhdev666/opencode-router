@@ -4,6 +4,8 @@ import type { ProviderEvent, RequestEndEvent, RequestStartEvent } from '../core/
 import type { ApiKeyRow, AttemptRow, ProviderRow, RequestLogRow, Surface, Usage } from '../types.js';
 import { uuid } from '../util/crypto.js';
 import { sanitizeErrorCode, sanitizeErrorMessage, type ApiError } from '../util/errors.js';
+import { MAX_MODEL_ID_CHARS } from '../util/models.js';
+import { recordRequestMetrics } from '../admin/metrics.js';
 import { emptyUsage } from './usage.js';
 
 /**
@@ -40,6 +42,7 @@ export function newAttempt(input: {
   errorCode: string | null;
   errorMessage: string | null;
   latencyMs: number | null;
+  upstreamRequestId?: string | null;
 }): AttemptRow {
   return {
     id: uuid(),
@@ -51,8 +54,9 @@ export function newAttempt(input: {
     status: input.status,
     ok: input.ok,
     errorCode: input.errorCode === null ? null : sanitizeErrorCode(input.errorCode),
-    errorMessage: input.errorMessage,
+    errorMessage: input.errorMessage === null ? null : sanitizeErrorMessage(input.errorMessage),
     latencyMs: input.latencyMs,
+    upstreamRequestId: input.upstreamRequestId ?? null,
   };
 }
 
@@ -80,6 +84,7 @@ export interface RequestLogInput {
   attempts: number;
   clientIp: string | null;
   userAgent: string | null;
+  upstreamRequestId?: string | null;
 }
 
 /**
@@ -103,7 +108,10 @@ export function recordRequestLog(ctx: AppContext, input: RequestLogInput): Reque
     keyName: input.key?.name ?? null,
     providerId: input.provider?.id ?? null,
     providerName: input.provider?.name ?? null,
-    model: input.model,
+    model:
+      input.model === null
+        ? null
+        : input.model.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, MAX_MODEL_ID_CHARS) || null,
     surface: input.surface,
     stream: input.stream,
     status: input.status,
@@ -123,7 +131,9 @@ export function recordRequestLog(ctx: AppContext, input: RequestLogInput): Reque
       input.userAgent === null || input.userAgent === undefined
         ? null
         : input.userAgent.slice(0, MAX_LOG_USER_AGENT_CHARS),
+    upstreamRequestId: input.upstreamRequestId ?? null,
   };
+  recordRequestMetrics(log);
   try {
     ctx.repo.insertLog(log);
   } catch (error) {

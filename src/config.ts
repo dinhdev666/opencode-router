@@ -227,6 +227,10 @@ export function loadDotEnv(cwd: string = process.cwd()): DotEnvResult {
 export function loadConfig(): AppConfig {
   const dataDir = resolve(process.env.DATA_DIR ?? './data');
   mkdirSync(dataDir, { recursive: true });
+  const rawMetricsToken = (process.env.METRICS_TOKEN ?? '').trim();
+  if (rawMetricsToken.length > 0 && rawMetricsToken.length < 16) {
+    throw new Error('METRICS_TOKEN must be at least 16 characters when set');
+  }
   return {
     host: process.env.HOST ?? '0.0.0.0',
     port: envInt('PORT', 20125),
@@ -252,8 +256,6 @@ export function loadConfig(): AppConfig {
     gatewayCorsOrigins: parseCorsOrigins(process.env.GATEWAY_CORS_ORIGINS),
     // C4: an empty/whitespace value is treated as unset (endpoint disabled) so a template
     // copied verbatim does not accidentally expose metrics with an empty token.
-    metricsToken: (process.env.METRICS_TOKEN ?? '').trim().length > 0
-      ? (process.env.METRICS_TOKEN ?? '').trim()
-      : null,
+    metricsToken: rawMetricsToken.length > 0 ? rawMetricsToken : null,
   };
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Activity,
   ArrowUpRight,
@@ -34,6 +34,7 @@ import { useReadiness, setupSteps } from '../lib/readiness';
 import { useAuth } from '../lib/auth';
 import { ApiError, api, extractErrorMessage, setUnauthorizedRedirectsSuspended } from '../lib/api';
 import { useDebounced, useDocumentTitle, useResource } from '../lib/hooks';
+import { fieldAriaIds } from '../lib/field-aria';
 import { formatDateTime, formatDuration, formatNumber, formatUptime, titleCase } from '../lib/format';
 import { RelativeTime } from '../lib/relative-time.js';
 import {
@@ -54,15 +55,16 @@ import { passwordChangeErrorField, transferErrorField } from '../lib/form-errors
 import { summariseSyncResult } from '../lib/sync-summary';
 import {
   MAX_SNAPSHOT_BYTES,
-  decodeSnapshotContent,
+  decodeBackupContent,
   snapshotDownloadFilename,
-  type SnapshotParseResult,
+  type BackupParseResult,
 } from '../lib/settings-transfer';
 
 const ROTATION_STRATEGIES: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'round-robin', label: 'Round robin' },
   { value: 'priority', label: 'Priority' },
   { value: 'random', label: 'Random' },
+  { value: 'health', label: 'Health weighted' },
 ];
 
 function isTrue(value: string | undefined): boolean {
@@ -185,11 +187,33 @@ export function SettingsPage(): ReactNode {
   const { bootstrap, refresh: refreshReadiness } = useReadiness();
   const { refresh: refreshAuth } = useAuth();
   const resource = useResource((signal) => api.settings.get(signal), []);
-  const [auditAction, setAuditAction] = useState('');
-  const [auditActor, setAuditActor] = useState('');
-  const [auditFrom, setAuditFrom] = useState('');
-  const [auditUntil, setAuditUntil] = useState('');
-  const [auditOffset, setAuditOffset] = useState(0);
+  const [auditParams, setAuditParams] = useSearchParams();
+  const [auditAction, setAuditAction] = useState(() => auditParams.get('auditAction') ?? '');
+  const [auditActor, setAuditActor] = useState(() => auditParams.get('auditActor') ?? '');
+  const [auditFrom, setAuditFrom] = useState(() => auditParams.get('auditFrom') ?? '');
+  const [auditUntil, setAuditUntil] = useState(() => auditParams.get('auditUntil') ?? '');
+  const [auditOffset, setAuditOffset] = useState(() => {
+    const parsed = Number(auditParams.get('auditOffset'));
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+  });
+  useEffect(() => {
+    const params = new URLSearchParams(auditParams);
+    const values: Array<[string, string]> = [
+      ['auditAction', auditAction],
+      ['auditActor', auditActor],
+      ['auditFrom', auditFrom],
+      ['auditUntil', auditUntil],
+    ];
+    for (const [key, value] of values) {
+      if (value) params.set(key, value);
+      else params.delete(key);
+    }
+    if (auditOffset > 0) params.set('auditOffset', String(auditOffset));
+    else params.delete('auditOffset');
+    if (params.toString() !== auditParams.toString()) setAuditParams(params, { replace: true });
+    // Only local filter state drives the URL write; reading auditParams here would loop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auditAction, auditActor, auditFrom, auditUntil, auditOffset]);
   const [auditExporting, setAuditExporting] = useState<'json' | 'csv' | null>(null);
   const debouncedAuditAction = useDebounced(auditAction, 300);
   const debouncedAuditActor = useDebounced(auditActor, 300);
@@ -253,7 +277,12 @@ export function SettingsPage(): ReactNode {
   const [transferError, setTransferError] = useState<string | null>(null);
   const [transferFormError, setTransferFormError] = useState<string | null>(null);
   const [transferBusy, setTransferBusy] = useState(false);
-  const [transferFile, setTransferFile] = useState<{ name: string; size: number; snapshot: SettingsSnapshot } | null>(null);
+  const [transferEncrypt, setTransferEncrypt] = useState(false);
+  const [transferFile, setTransferFile] = useState<
+    | { name: string; size: number; encrypted: false; snapshot: SettingsSnapshot }
+    | { name: string; size: number; encrypted: true; envelope: Record<string, unknown> }
+    | null
+  >(null);
   const [transferParseError, setTransferParseError] = useState<string | null>(null);
   /** WEB-14: typed confirmation for the destructive restore. */
   const [transferConfirm, setTransferConfirm] = useState('');
@@ -464,6 +493,8 @@ export function SettingsPage(): ReactNode {
     try {
       const result = await api.models.sync();
       refreshReadiness();
+      resource.refresh();
+      diagnostics.refresh();
       // B-21: a 200 with failed providers / an unrecognized catalog is not a success.
       const summary = summariseSyncResult(result);
       toast[summary.tone](summary.title, summary.message);
@@ -472,6 +503,15 @@ export function SettingsPage(): ReactNode {
     } finally {
       syncingRef.current = false;
       setSyncing(false);
+    }
+  };
+
+  const testAlert = async (): Promise<void> => {
+    try {
+      await api.settings.testAlert();
+      toast.success('Test alert sent', 'Check the webhook receiver.');
+    } catch (cause) {
+      toast.error('Test alert failed', extractErrorMessage(cause));
     }
   };
 
@@ -504,6 +544,7 @@ export function SettingsPage(): ReactNode {
     setTransferFile(null);
     setTransferParseError(null);
     setTransferConfirm('');
+    setTransferEncrypt(false);
     if (action === 'export') setTransferResult(null);
   };
 
@@ -524,7 +565,7 @@ export function SettingsPage(): ReactNode {
     setTransferFile(null);
     if (!file) return;
     if (file.size > MAX_SNAPSHOT_BYTES) {
-      setTransferParseError('The file is larger than the 8 MiB backup limit.');
+      setTransferParseError('The file is larger than the 16 MiB backup limit.');
       return;
     }
     let content: string;
@@ -540,12 +581,16 @@ export function SettingsPage(): ReactNode {
       setTransferParseError('The selected file could not be read.');
       return;
     }
-    const parsed: SnapshotParseResult = decodeSnapshotContent(content);
+    const parsed: BackupParseResult = decodeBackupContent(content);
     if (!parsed.ok) {
       setTransferParseError(parsed.error);
       return;
     }
-    setTransferFile({ name: file.name, size: file.size, snapshot: parsed.snapshot });
+    setTransferFile(
+      parsed.encrypted
+        ? { name: file.name, size: file.size, encrypted: true, envelope: parsed.envelope }
+        : { name: file.name, size: file.size, encrypted: false, snapshot: parsed.snapshot },
+    );
   };
 
   const exportSnapshot = async (): Promise<void> => {
@@ -553,7 +598,7 @@ export function SettingsPage(): ReactNode {
     setTransferError(null);
     setTransferFormError(null);
     try {
-      const result = await api.settings.exportSnapshot(transferPassword);
+      const result = await api.settings.exportSnapshot(transferPassword, transferEncrypt);
       // The server names the file; the body's `exportedAt` is only the fallback and is
       // never parsed again, so the snapshot itself stays out of the UI.
       const filename = snapshotDownloadFilename(result.filename, result.snapshot, Date.now());
@@ -576,8 +621,15 @@ export function SettingsPage(): ReactNode {
     setTransferError(null);
     setTransferFormError(null);
     try {
-      const result = await api.settings.importSnapshot(transferPassword, transferFile.snapshot);
+      const result = await api.settings.importSnapshot(
+        transferPassword,
+        transferFile.encrypted ? transferFile.envelope : transferFile.snapshot,
+      );
       setTransferResult(result);
+      // The restored configuration is authoritative; discard any unsaved pre-import draft
+      // so it cannot be saved over the snapshot on the next render.
+      setDraft(null);
+      setBaseline(null);
       closeTransfer();
       refreshReadiness();
       resource.refresh();
@@ -857,6 +909,52 @@ export function SettingsPage(): ReactNode {
                   onChange={(event) => patch('upstream_user_agent', event.target.value)}
                 />
               </Field>
+
+              <div className="grid gap-3.5 sm:grid-cols-2">
+                <Field
+                  label="Alert webhook URL"
+                  htmlFor="set-alert-url"
+                  hint="Optional outbound incident webhook. Empty disables alerts."
+                >
+                  <TextInput
+                    id="set-alert-url"
+                    mono
+                    value={draft.alert_webhook_url ?? ''}
+                    placeholder="https://alerts.example.com/hook"
+                    onChange={(event) => patch('alert_webhook_url', event.target.value)}
+                  />
+                </Field>
+                <Field
+                  label="Alert webhook secret"
+                  htmlFor="set-alert-secret"
+                  hint="Leave blank to keep the stored secret; enter a new one to replace it."
+                >
+                  <TextInput
+                    id="set-alert-secret"
+                    mono
+                    type="password"
+                    value={draft.alert_webhook_secret ?? ''}
+                    autoComplete="new-password"
+                    onChange={(event) => patch('alert_webhook_secret', event.target.value)}
+                  />
+                </Field>
+              </div>
+              <div className="flex flex-wrap items-end gap-3">
+                <Field label="Minimum alert severity" htmlFor="set-alert-severity">
+                  <Select
+                    id="set-alert-severity"
+                    value={draft.alert_min_severity ?? 'warn'}
+                    onChange={(event) => patch('alert_min_severity', event.target.value)}
+                  >
+                    <option value="info">Info</option>
+                    <option value="warn">Warn</option>
+                    <option value="error">Error</option>
+                  </Select>
+                </Field>
+                <Button variant="secondary" onClick={() => void testAlert()}>
+                  Send test alert
+                </Button>
+              </div>
             </div>
           ) : (
             <SkeletonTable rows={4} cols={2} />
@@ -1607,6 +1705,15 @@ export function SettingsPage(): ReactNode {
             </p>
           </div>
 
+          {transferAction === 'export' ? (
+            <Switch
+              checked={transferEncrypt}
+              onChange={setTransferEncrypt}
+              label="Encrypt backup"
+              description="AES-256-GCM with a key derived from the dashboard password."
+            />
+          ) : null}
+
           {transferFormError ? (
             <div
               className="flex items-start gap-2.5 rounded-xl border px-3.5 py-3"
@@ -1654,35 +1761,55 @@ export function SettingsPage(): ReactNode {
                   type="file"
                   accept="application/json,.json"
                   disabled={transferBusy}
+                  aria-invalid={
+                    fieldAriaIds('transfer-file', {
+                      hasError: Boolean(transferParseError),
+                      hasHint: true,
+                    }).invalid || undefined
+                  }
+                  aria-describedby={
+                    fieldAriaIds('transfer-file', {
+                      hasError: Boolean(transferParseError),
+                      hasHint: true,
+                    }).describedBy
+                  }
                   onChange={(event) => void pickTransferFile(event.target.files?.[0] ?? null)}
                 />
               </Field>
               {transferFile ? (
                 <>
-                  <div className="panel-flat px-3.5 py-1">
-                    <InfoRow
-                      label="File exported"
-                      value={<span className="num">{formatDateTime(transferFile.snapshot.exportedAt)}</span>}
-                    />
-                    <InfoRow
-                      label="Providers"
-                      value={`${formatNumber(transferFile.snapshot.providers.length)} in file · ${formatNumber(counts.providers ?? 0)} on this router`}
-                    />
-                    <InfoRow
-                      label="Models"
-                      value={`${formatNumber(transferFile.snapshot.models.length)} in file · ${formatNumber(counts.models ?? 0)} on this router`}
-                    />
-                    <InfoRow
-                      label="Gateway keys"
-                      value={`${formatNumber(transferFile.snapshot.apiKeys.length)} in file · ${formatNumber(counts.keys ?? 0)} on this router`}
-                    />
-                    <InfoRow
-                      label="Settings"
-                      value={`${formatNumber(Object.keys(transferFile.snapshot.settings).length)} in file · ${formatNumber(
-                        settingsView ? Object.keys(settingsValues(settingsView)).length : 0,
-                      )} on this router`}
-                    />
-                  </div>
+                  {transferFile.encrypted ? (
+                    <div className="panel-flat px-3.5 py-3">
+                      <p className="text-[12.5px] t-muted">
+                        Encrypted backup. Contents stay hidden until the dashboard password decrypts it during restore.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="panel-flat px-3.5 py-1">
+                      <InfoRow
+                        label="File exported"
+                        value={<span className="num">{formatDateTime(transferFile.snapshot.exportedAt)}</span>}
+                      />
+                      <InfoRow
+                        label="Providers"
+                        value={`${formatNumber(transferFile.snapshot.providers.length)} in file · ${formatNumber(counts.providers ?? 0)} on this router`}
+                      />
+                      <InfoRow
+                        label="Models"
+                        value={`${formatNumber(transferFile.snapshot.models.length)} in file · ${formatNumber(counts.models ?? 0)} on this router`}
+                      />
+                      <InfoRow
+                        label="Gateway keys"
+                        value={`${formatNumber(transferFile.snapshot.apiKeys.length)} in file · ${formatNumber(counts.keys ?? 0)} on this router`}
+                      />
+                      <InfoRow
+                        label="Settings"
+                        value={`${formatNumber(Object.keys(transferFile.snapshot.settings).length)} in file · ${formatNumber(
+                          settingsView ? Object.keys(settingsValues(settingsView)).length : 0,
+                        )} on this router`}
+                      />
+                    </div>
+                  )}
                   <p className="hint">
                     Restoring deletes every provider, model and gateway key that is not in {transferFile.name}. This
                     cannot be undone. Every other dashboard session is signed out; this one stays valid.

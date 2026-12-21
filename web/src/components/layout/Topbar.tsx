@@ -71,11 +71,13 @@ function TopbarBase({ onOpenMobile }: { onOpenMobile: () => void }): ReactNode {
             // A failed /logout must not trap the operator in the dashboard: the local
             // session state is cleared in the auth layer regardless, so navigate anyway.
             void logout()
-              .then(() => toast.info('Signed out', 'Your dashboard session was cleared.'))
+              .then(() => {
+                toast.info('Signed out', 'Your dashboard session was cleared.');
+                navigate('/login', { replace: true });
+              })
               .catch((cause: unknown) => {
                 toast.error('Sign out failed', extractErrorMessage(cause));
-              })
-              .finally(() => navigate('/login', { replace: true }));
+              });
           }}
         />
       </div>

@@ -204,7 +204,9 @@ export function useRealtime(options: RealtimeOptions = {}): RealtimeState {
           activeRequests: payload.activeRequests ?? 0,
           requestsLast60s: payload.requestsLast60s ?? 0,
           errorsLast60s: payload.errorsLast60s ?? 0,
-          at: payload.ts ?? Date.now(),
+          // Use local receipt time for liveness; server clock skew must not make a healthy
+          // heartbeat look permanently stale (the server timestamp is still in the payload).
+          at: Date.now(),
         });
       });
 

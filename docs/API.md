@@ -310,6 +310,28 @@ request (successes and rejections alike).
 from the repository's `package.json` (`APP_VERSION`), shared with admin bootstrap/session/settings and
 snapshot metadata; the release workflow requires the published tag to match that manifest version.
 
+## `GET /ready`
+
+Readiness probe (unauthenticated): returns `200 {"ready":true}` only when the database answers, the gateway
+has an enabled provider, an enabled model and an active API key, and the process is not draining. Otherwise it
+answers `503 {"ready":false,"reasons":[...]}` with `cache-control: no-store`. `/health` remains the liveness
+endpoint and stays backward-compatible.
+
+## `POST /v1/completions`
+
+Legacy OpenAI Completions pass-through (streaming and non-streaming). It skips chat-only
+`stream_options.include_usage` injection and reasoning-effort rewriting; usage is extracted from the standard
+`prompt_tokens`/`completion_tokens` fields. It shares rotation, cooldowns, retries, key limits and logging with
+the other `/v1/*` surfaces.
+
+## `POST /v1/moderations`
+
+Buffered JSON pass-through to the provider's moderation endpoint (no streaming negotiation).
+
+## `POST /v1/images/generations`
+
+Buffered JSON pass-through to the provider's image-generation endpoint (no streaming negotiation).
+
 ## Token usage accounting
 
 Token columns are extracted from whichever surface answered and are logged independently:
@@ -337,13 +359,15 @@ Embeddings is buffered-only and never streams: an upstream event stream on that 
 arrive from the upstream provider (`Cache-Control: no-cache`, `X-Accel-Buffering: no`). Frames are decoded
 only to extract token usage and to strip provider-internal `x_opencode` metadata, so invalid UTF-8 and a
 leading BOM reach the client unchanged. Every blank-line frame boundary is recognized (`\n\n`, `\r\n\r\n`,
-`\r\n\n`, `\n\r\n`, `\r\r`), and a frame with several `data:` lines is decoded as one payload so multi-line
+`\r\n\n`, `\n\r\n`, `\n\r`, `\r\n\r`, `\r\r`, `\r\r\n`), and a frame with several `data:` lines is decoded as one payload so multi-line
 `x_opencode` objects are stripped too. Usage extraction accepts the same line endings, so a bare-CR frame is
 parsed exactly like an LF frame.
 
 `request_timeout_ms` (Dashboard → Settings → Routing) is a total deadline that covers the streamed body *of
 one attempt*; `max_retries` counts attempts in total, so the worst case for a single client request is
-`max_retries × request_timeout_ms` plus the body reads. `stream_idle_timeout_ms` (default 120000, min 1000)
+`max_retries × request_timeout_ms` plus the body reads. `request_total_timeout_ms` (default 900000; `0`
+disabled) caps the whole request including every attempt and error-body read. `stream_idle_timeout_ms`
+(default 120000, min 1000)
 cuts off an upstream that goes silent between reads. The
 idle timer is suspended while the gateway waits for a slow client to drain, so a healthy upstream is never
 aborted as a timeout; if that drain wait expires the request is logged with `client_stalled` (status 499).
@@ -356,6 +380,8 @@ status (normally `200`, because the response head is already flushed): the parti
 retry or failover, while the provider is still recorded as a failed attempt and cooled down. A failure before
 the first frame is the retryable `upstream_body_failed` instead, and a `200 text/event-stream` body that drains
 without a single frame is the retryable `502 upstream_not_streaming` (so it can still fail over).
+A stream that closes after only an unterminated tail, before any complete frame, is also
+`502 upstream_not_streaming`.
 A retryable upstream `retry-after` (delta seconds or HTTP-date) is honoured,
 capped at one hour, and the provider cooldown becomes `max(provider_cooldown_ms, retryAfter)`; an existing
 longer cooldown is never shortened by a later failure.
@@ -366,5 +392,6 @@ Prometheus text-format metrics are served at the root path, not under `/v1`, and
 `METRICS_TOKEN` and scrape with `Authorization: Bearer <token>` (or `X-Metrics-Token`). Without the token the
 endpoint answers `404`; with it configured, a missing/wrong token answers `401` with `WWW-Authenticate`.
 The payload carries process gauges, per-surface request/error/token/latency series, provider health, cooldown
-and lifetime success/failure counters, registry sizes and stored row counts. Scrapes are not gateway requests
+and lifetime success/failure counters, process-lifetime request/token/attempt counters, a request-duration
+histogram, registry sizes and stored row counts. Scrapes are not gateway requests
 and never write a `request_logs` row; see `docs/SPEC.md` → *Metrics* for the full family list.

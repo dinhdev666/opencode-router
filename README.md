@@ -33,26 +33,31 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
 
 ## Features
 
-- **Four native API surfaces**: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`,
-  `POST /v1/embeddings` (+ `POST /v1/messages/count_tokens`, `GET /v1/models`) — streaming and non-streaming
-  (embeddings is buffered-only, like the OpenAI API).
+- **Native API surfaces**: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`,
+  `POST /v1/embeddings`, plus legacy `/v1/completions` and buffered `/v1/moderations` /
+  `/v1/images/generations` pass-throughs (+ `POST /v1/messages/count_tokens`, `POST /v1/responses/input_tokens`,
+  `GET /v1/models`). Embeddings/moderation/image routes are buffered-only.
 - **Full pass-through fidelity**: tool calling, vision/image/video/audio/PDF content parts, and reasoning
   (`reasoning_effort`, `reasoning.effort`, Anthropic `thinking`) are preserved end-to-end.
 - **Byte-level pass-through**: request bodies are forwarded unchanged unless reasoning or
   `stream_options` normalization applies, and streamed frames keep the upstream bytes (invalid UTF-8 and a
   leading BOM included).
-- **Provider rotation**: round-robin (default), `priority` or `random` ordering with automatic failover on
+- **Provider rotation**: round-robin (default), `priority`, `random` or `health` ordering with automatic failover on
   retryable upstream errors (`408`/`409`/`425`/`429`/`5xx`, network errors and timeouts), per-provider
   cooldowns, and per-attempt logging (timed-out attempts included). A synced model keeps rotating across the
   whole pool; when a provider that does not own the model answers `404`, the router retries the owner and
   remembers it for a short TTL, so a mixed-vendor setup works without pinning a shared catalogue to one
   account. A provider that rejects the `prompt_cache_key` cache hint (`400 unsupported_parameter`) is retried
   once without that hint, so standard OpenAI clients keep working against providers without prompt caching.
+  Prompt-cache/session affinity (`prompt_cache_key` or `x-opencode-router-sticky`) keeps repeated requests on
+  the same healthy provider. Providers also support custom headers, model aliases, concurrency bulkheads and
+  weights; the whole-request deadline (`request_total_timeout_ms`) bounds failover time.
 - **Gateway API keys are mandatory** (`okr-…`, accepted as `Authorization: Bearer` or `x-api-key`; other
   `Authorization` schemes are rejected). Rotate a key without changing its id or counters, or give it an
   optional **expiry** (`401 key_expired` afterwards); revoked keys cannot be re-enabled or rotated
   (`409 key_revoked`). Each key can carry a **per-minute request budget** (`429 rate_limit_exceeded` +
-  `Retry-After`) and a **model allowlist** (`403 model_not_allowed` before any provider is called). Rejected
+  `Retry-After`), **daily/monthly request and token quotas** (`429 quota_exceeded`) and a **model allowlist**
+  (`403 model_not_allowed` before any provider is called). Rejected
   credentials are token-bucketed per client IP (`429` past the budget, without inflating the log), and the
   upstream answer must match the negotiated shape — a JSON body on a streaming call (or an event stream on a
   buffered call) fails over instead of leaving the SDK with an empty completion.
@@ -62,17 +67,25 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
   enable/disable, rotate, revoke, optional expiry), Providers (test, sync, cooldown state), Models (filters,
   bulk actions), Logs (filters, live tail, absolute or relative windows, export), Settings (routing,
   retention, sessions, secret rotation, filterable/exportable audit trail). System/light/dark, Inter, Lucide,
-  glassmorphism. Every response carries `nosniff`, frame-denial and CSP headers, and the Logs page offers an
+  glassmorphism. Every document/API response carries `nosniff`, frame-denial and CSP headers (the hijacked
+  `/admin/api/events` SSE stream writes its own transport headers, as documented in SPEC), and the Logs page offers an
   absolute/relative time toggle plus drill-down links from Overview.
 - **Minimal logging by default**: request logs are metadata only (no request/response bodies), a
   `User-Agent` is truncated to 120 characters, a first-attempt success stores no extra attempt row, and
-  history older than **3 days** is purged at boot and every local midnight. Both windows stay configurable
-  in Settings (`log_retention_days` for request logs, `audit_retention_days` for the audit trail).
+  history older than **3 days** is archived into compact rollups for long-window stats, then purged at boot
+  and every local midnight. Log search uses SQLite FTS5 when the runtime provides it (otherwise a LIKE
+  fallback); exports can stream NDJSON without truncation.
+  Both windows stay configurable in Settings (`log_retention_days`, `audit_retention_days`,
+  `rollup_retention_days`, optional `log_max_rows` cap).
 - **Settings backup & restore**: export every setting, provider, model and gateway key (plus the dashboard
-  password hash) to a JSON file and import it back — logs are never included, and both directions re-ask for
-  the dashboard password. See *Dashboard → Settings → Backup & restore*.
+  password hash) to a JSON file — optionally encrypted with AES-256-GCM from the dashboard password — and
+  import it back. Logs are never included, and both directions re-ask for the dashboard password.
+  `pnpm backup` creates a verified online SQLite copy under `<DATA_DIR>/backups`.
 - **Optional CORS** for browser clients (`GATEWAY_CORS_ORIGINS`, exact origins only) and **Prometheus
-  metrics** (`GET /metrics`, token-gated by `METRICS_TOKEN`, never a logged request).
+  metrics** (`GET /metrics`, token-gated by `METRICS_TOKEN`, never a logged request; native counters and a
+  request-duration histogram alongside trailing-window gauges).
+- **Operations**: `GET /ready` readiness/draining, provider generation smoke tests, HMAC-signed incident
+  webhooks, upstream request correlation IDs, and provider concurrency/weight controls.
 - **SQLite** storage via Node's built-in `node:sqlite` — no native build step.
 
 ## Requirements
@@ -151,7 +164,7 @@ The image is a multi-stage build: the builder installs the full workspace and pr
 the runtime layer keeps only production dependencies and runs as the unprivileged `node` user (**uid/gid
 1000**). Server compilation uses the same `tsconfig.build.json` as local builds, so `dist/` contains only the
 `src/**` server output (no tests or scripts). The base image `node:22-bookworm-slim` follows the Node 22 line
-and is not pinned to the 22.13 patch; the `engines.node >=22.13.0` floor remains the documented requirement.
+and is pinned by digest; the `engines.node >=22.13.0` floor remains the documented requirement.
 No build tools, dev dependencies or `.env` file end up in the final image.
 
 ```bash
@@ -341,6 +354,8 @@ pnpm typecheck              # server + dashboard + tests/scripts type checks
 pnpm test                   # vitest unit suite (crypto, repos, stats, SSE, normalization, tooling)
 pnpm check:docs             # doc drift: env vars, routes, settings, .env.example and documented defaults
 pnpm check:env-example      # .env.example ↔ every env var read under src/** parity + documented-default comparison
+pnpm check:workflows        # GitHub Actions must stay pinned to full commit SHAs
+pnpm backup                 # consistent online SQLite backup into <DATA_DIR>/backups
 pnpm test:e2e               # pretest builds web/dist, then boots a real server + mock providers for the full acceptance suite
 pnpm test:live              # smoke-tests a real provider (skips when it answers 429)
 pnpm build                  # cleans dist/, emits server-only src/** via tsconfig.build.json, then builds web/dist/
@@ -387,10 +402,12 @@ case registered and ran, so an emptied or truncated fixture list fails instead o
 | `pnpm dev` / `pnpm start` | Run the server from source / from `dist/` | `HOST`, `PORT`, `DATA_DIR`, `LOG_LEVEL`, `WEB_DIST_DIR` |
 | `pnpm smoke` | Boot `dist/src/index.js` and assert health, the `/dashboard` gate and a clean `SIGTERM` | SKIPs (exit 0) when `dist/` is absent; `pnpm verify --fast` skips it when `dist/` is stale |
 | `pnpm mock` | Standalone mock upstream | `MOCK_PORT` (20196), `MOCK_NAME` (`mock`), `MOCK_KEY` (`sk-dummy-123`) |
+| `pnpm backup` | Verified online SQLite backup; keeps newest 14 files | Normal `DATA_DIR`/config loading |
 | `pnpm test:e2e` | Full acceptance run | `E2E_PORT` (20197), `E2E_MOCK_A_PORT` (20196), `E2E_MOCK_B_PORT` (20195), `E2E_ALT_PORT` (free port), `E2E_REQUEST_TIMEOUT_MS` (30000) |
 | `pnpm test:live` | Smoke test a real provider | `LIVE_PORT` (20194), `LIVE_UPSTREAM`/`E2E_UPSTREAM`, `LIVE_KEY`/`E2E_UPSTREAM_KEY`, `LIVE_MODEL`, `LIVE_VISION_MODEL`, `LIVE_REQUEST_TIMEOUT_MS` (60000) |
 | `pnpm exec tsx scripts/screenshots.ts` | Chrome/CDP UI check + screenshots | `CHROME_PATH`; `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193), `--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` |
 | `pnpm check:docs` / `pnpm check:env-example` | Documentation and env-template drift | `--self-test`, `--self-test-invert <case>` |
+| `pnpm check:workflows` | Enforce immutable SHA pins for GitHub Actions | none |
 | `pnpm lint:commits` | Conventional Commits check | `<base-sha> <head-sha> "<pr title>"`, `--single <sha>`, `--self-test`, `--self-test-invert <case>` |
 
 `pnpm test:e2e` is self-contained: `pretest:e2e` builds `web/dist` first, then the harness starts two
@@ -410,7 +427,8 @@ the result. Its SSE lifecycle checks wait for the endpoint's deterministic initi
 renders its expected content and writes screenshots to `tmp/screenshots/`. It needs a Chrome/Chromium binary
 (`CHROME_PATH`, defaulting to the macOS Chrome path) that is a real executable and answers `--version` as a
 browser; without one the script prints `SKIP` and exits 0, so local CI-style runs use `--strict`, which fails
-instead of skipping. **No CI job runs the UI check** — a browser job is explicitly deferred.
+instead of skipping. The optional `Browser UI smoke` CI job runs it only on manual `workflow_dispatch`; it is
+not part of the required PR gate.
 
 ## Contributing
 

@@ -7,6 +7,7 @@
  * so a stuck client cannot hang the process forever.
  */
 import type { FastifyBaseLogger } from 'fastify';
+import { setDraining } from './context.js';
 
 export interface ShutdownHost {
   close(): Promise<void>;
@@ -42,6 +43,7 @@ export function registerGracefulShutdown(host: ShutdownHost, options: ShutdownOp
     // A second SIGTERM during the drain must not start a competing shutdown.
     if (started) return;
     started = true;
+    setDraining(true);
     host.log.info({ signal, timeoutMs }, 'shutting down; draining in-flight requests');
     try {
       options.onShutdownStart?.();

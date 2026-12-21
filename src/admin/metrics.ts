@@ -14,6 +14,47 @@
 import type { AppContext } from '../core/context.js';
 import { getActiveRequests } from '../core/context.js';
 import { effectiveProviderStatus, buildHealth } from './util.js';
+import type { RequestLogRow } from '../types.js';
+
+const DURATION_BUCKETS_MS = [50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000, 60_000];
+const runtimeMetrics = {
+  requests: 0,
+  errors: 0,
+  tokensIn: 0,
+  tokensOut: 0,
+  tokensTotal: 0,
+  attempts: 0,
+  durationSum: 0,
+  durationCount: 0,
+  buckets: DURATION_BUCKETS_MS.map(() => 0),
+};
+
+export function recordRequestMetrics(log: RequestLogRow): void {
+  runtimeMetrics.requests += 1;
+  if (!log.ok) runtimeMetrics.errors += 1;
+  runtimeMetrics.tokensIn += log.inputTokens;
+  runtimeMetrics.tokensOut += log.outputTokens;
+  runtimeMetrics.tokensTotal += log.totalTokens;
+  runtimeMetrics.attempts += log.attempts;
+  const duration = Math.max(0, log.latencyMs ?? 0);
+  runtimeMetrics.durationSum += duration;
+  runtimeMetrics.durationCount += 1;
+  DURATION_BUCKETS_MS.forEach((bound, index) => {
+    if (duration <= bound) runtimeMetrics.buckets[index] = (runtimeMetrics.buckets[index] ?? 0) + 1;
+  });
+}
+
+export function resetRuntimeMetrics(): void {
+  runtimeMetrics.requests = 0;
+  runtimeMetrics.errors = 0;
+  runtimeMetrics.tokensIn = 0;
+  runtimeMetrics.tokensOut = 0;
+  runtimeMetrics.tokensTotal = 0;
+  runtimeMetrics.attempts = 0;
+  runtimeMetrics.durationSum = 0;
+  runtimeMetrics.durationCount = 0;
+  runtimeMetrics.buckets = DURATION_BUCKETS_MS.map(() => 0);
+}
 
 /** Prometheus text exposition format (version 0.0.4). */
 export const METRICS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
@@ -322,6 +363,33 @@ function buildPrometheusMetrics(ctx: AppContext, now: number): string {
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([table, rows]) => ({ labels: { table }, value: rows })),
   );
+
+  renderMetric(lines, 'opencode_router_requests_total', 'counter', 'Completed gateway requests in this process.', [
+    { value: runtimeMetrics.requests },
+  ]);
+  renderMetric(lines, 'opencode_router_request_errors_total', 'counter', 'Failed gateway requests in this process.', [
+    { value: runtimeMetrics.errors },
+  ]);
+  renderMetric(lines, 'opencode_router_tokens_input_total', 'counter', 'Input tokens observed by completed requests.', [
+    { value: runtimeMetrics.tokensIn },
+  ]);
+  renderMetric(lines, 'opencode_router_tokens_output_total', 'counter', 'Output tokens observed by completed requests.', [
+    { value: runtimeMetrics.tokensOut },
+  ]);
+  renderMetric(lines, 'opencode_router_tokens_total', 'counter', 'Total tokens observed by completed requests.', [
+    { value: runtimeMetrics.tokensTotal },
+  ]);
+  renderMetric(lines, 'opencode_router_upstream_attempts_total', 'counter', 'Upstream attempts made by completed requests.', [
+    { value: runtimeMetrics.attempts },
+  ]);
+  lines.push('# HELP opencode_router_request_duration_ms Request duration in milliseconds.');
+  lines.push('# TYPE opencode_router_request_duration_ms histogram');
+  DURATION_BUCKETS_MS.forEach((bound, index) => {
+    lines.push(`opencode_router_request_duration_ms_bucket{le="${bound}"} ${runtimeMetrics.buckets[index] ?? 0}`);
+  });
+  lines.push(`opencode_router_request_duration_ms_bucket{le="+Inf"} ${runtimeMetrics.durationCount}`);
+  lines.push(`opencode_router_request_duration_ms_sum ${runtimeMetrics.durationSum}`);
+  lines.push(`opencode_router_request_duration_ms_count ${runtimeMetrics.durationCount}`);
 
   return `${lines.join('\n')}\n`;
 }

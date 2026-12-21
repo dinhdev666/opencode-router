@@ -27,6 +27,10 @@ export interface ProviderRow {
   failureCount: number;
   createdAt: number;
   updatedAt: number;
+  headers: Record<string, string>;
+  modelAliases: Record<string, string>;
+  maxConcurrency: number;
+  weight: number;
 }
 
 export interface ModelCapabilities {
@@ -73,6 +77,9 @@ export interface ApiKeyRow {
   allowedModels: string[];
   /** F-01: optional expiry timestamp (epoch ms); null/undefined means no expiry. */
   expiresAt: number | null;
+  dailyRequestLimit: number;
+  dailyTokenLimit: number;
+  monthlyTokenLimit: number;
 }
 
 /** Optional C3 limits accepted by `Repo.createApiKey`. */
@@ -80,6 +87,9 @@ export interface ApiKeyLimitsInput {
   rateLimitRpm?: number;
   allowedModels?: string[];
   expiresAt?: number | null;
+  dailyRequestLimit?: number;
+  dailyTokenLimit?: number;
+  monthlyTokenLimit?: number;
 }
 
 /** The request-budget / allowlist half of `Repo.updateApiKey`'s patch. */
@@ -87,6 +97,9 @@ export interface ApiKeyLimitsPatch {
   rateLimitRpm?: number;
   allowedModels?: string[];
   expiresAt?: number | null;
+  dailyRequestLimit?: number;
+  dailyTokenLimit?: number;
+  monthlyTokenLimit?: number;
 }
 
 export interface RequestLogRow {
@@ -113,6 +126,7 @@ export interface RequestLogRow {
   attempts: number;
   clientIp: string | null;
   userAgent: string | null;
+  upstreamRequestId?: string | null;
 }
 
 export interface AttemptRow {
@@ -127,6 +141,7 @@ export interface AttemptRow {
   errorCode: string | null;
   errorMessage: string | null;
   latencyMs: number | null;
+  upstreamRequestId?: string | null;
 }
 
 export interface SessionRow {

@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { AppConfig } from '../config.js';
-import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
+import { LOG_FTS_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
 
 export interface DbHandle {
   db: DatabaseSync;
@@ -31,6 +31,9 @@ const API_KEY_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
   { name: 'rate_limit_rpm', definition: 'rate_limit_rpm INTEGER NOT NULL DEFAULT 0' },
   { name: 'allowed_models', definition: "allowed_models TEXT NOT NULL DEFAULT '[]'" },
   { name: 'expires_at', definition: 'expires_at INTEGER' },
+  { name: 'daily_request_limit', definition: 'daily_request_limit INTEGER NOT NULL DEFAULT 0' },
+  { name: 'daily_token_limit', definition: 'daily_token_limit INTEGER NOT NULL DEFAULT 0' },
+  { name: 'monthly_token_limit', definition: 'monthly_token_limit INTEGER NOT NULL DEFAULT 0' },
 ];
 
 /** Column names `PRAGMA table_info` reports, or `null` when the table does not exist yet. */
@@ -52,14 +55,44 @@ function tableColumns(db: DatabaseSync, table: string): Set<string> | null {
  * immediately, and SQLite never rejects this `ALTER TABLE` on a populated table.
  */
 function migrateApiKeyColumns(db: DatabaseSync): void {
-  const columns = tableColumns(db, 'api_keys');
-  // A brand-new file went through CREATE TABLE; a missing table means the schema itself
-  // could not be applied, which the caller reports through the normal boot failure.
-  if (columns === null) return;
-  for (const column of API_KEY_COLUMNS) {
-    if (columns.has(column.name)) continue;
-    db.exec(`ALTER TABLE api_keys ADD COLUMN ${column.definition}`);
-    columns.add(column.name);
+  // Serialize the check-and-ALTER across processes. A concurrent first boot otherwise
+  // reads the same missing column and one ALTER fails with duplicate-column.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = tableColumns(db, 'api_keys');
+    if (columns !== null) {
+      for (const column of API_KEY_COLUMNS) {
+        if (columns.has(column.name)) continue;
+        db.exec(`ALTER TABLE api_keys ADD COLUMN ${column.definition}`);
+        columns.add(column.name);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* already rolled back */
+    }
+    throw error;
+  }
+}
+
+function ensureColumn(db: DatabaseSync, table: string, name: string, definition: string): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = tableColumns(db, table);
+    if (columns !== null && !columns.has(name)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* already rolled back */
+    }
+    throw error;
   }
 }
 
@@ -70,9 +103,31 @@ function migrateApiKeyColumns(db: DatabaseSync): void {
 export function openDatabase(config: AppConfig): DbHandle {
   const db = new DatabaseSync(config.dbPath);
   db.exec(SCHEMA_SQL);
+  // FTS5 is compiled into macOS/Windows Node SQLite but absent from some Linux builds.
+  // Search falls back to LIKE when the optional module is unavailable.
+  try {
+    db.exec(LOG_FTS_SQL);
+    try {
+      db.exec(
+        `INSERT INTO request_logs_fts (id, model, provider_name, key_name, error_message)
+         SELECT id, model, provider_name, key_name, error_message FROM request_logs
+         WHERE id NOT IN (SELECT id FROM request_logs_fts)`,
+      );
+    } catch {
+      /* index backfill is best-effort; the LIKE fallback remains available */
+    }
+  } catch {
+    /* FTS5 unavailable: request_logs keeps working without the optional index. */
+  }
   // Column-level migrations run before the version stamp so the stamped generation always
   // describes a file this build can read.
   migrateApiKeyColumns(db);
+  ensureColumn(db, 'request_logs', 'upstream_request_id', 'TEXT');
+  ensureColumn(db, 'request_attempts', 'upstream_request_id', 'TEXT');
+  ensureColumn(db, 'providers', 'headers', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, 'providers', 'model_aliases', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, 'providers', 'max_concurrency', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'providers', 'weight', 'INTEGER NOT NULL DEFAULT 1');
 
   // Stamp the schema generation only when the file is older (or brand new): the write
   // needs the header lock, and an already-initialized file must not take it on every boot
@@ -98,8 +153,30 @@ export function openDatabase(config: AppConfig): DbHandle {
     }
   }
   if (!secret) {
-    secret = randomBytes(32).toString('hex');
-    writeFileSync(secretFile, secret, { mode: 0o600 });
+    const candidate = randomBytes(32).toString('hex');
+    // Publish a complete file with an atomic exclusive link so two first-boot processes
+    // cannot observe a half-written secret or keep different losing secrets in memory.
+    const tempFile = `${secretFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    writeFileSync(tempFile, candidate, { mode: 0o600, flag: 'wx' });
+    try {
+      linkSync(tempFile, secretFile);
+      secret = candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      secret = readFileSync(secretFile, 'utf8').trim();
+      if (!secret) {
+        // A legacy empty file is not a usable secret; replace it and tighten permissions.
+        writeFileSync(secretFile, candidate, { mode: 0o600 });
+        secret = candidate;
+      }
+    } finally {
+      rmSync(tempFile, { force: true });
+    }
+    try {
+      chmodSync(secretFile, 0o600);
+    } catch {
+      /* Windows has no POSIX mode bits */
+    }
   }
 
   return { db, secret };

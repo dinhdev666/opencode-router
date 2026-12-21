@@ -18,11 +18,14 @@ interface KnownRoute {
  */
 const KNOWN_GATEWAY_ROUTES: readonly KnownRoute[] = [
   { match: (path) => path === '/v1/chat/completions', methods: ['POST'] },
+  { match: (path) => path === '/v1/completions', methods: ['POST'] },
   { match: (path) => path === '/v1/responses', methods: ['POST'] },
   { match: (path) => path === '/v1/responses/input_tokens', methods: ['POST'] },
   { match: (path) => path === '/v1/messages', methods: ['POST'] },
   { match: (path) => path === '/v1/messages/count_tokens', methods: ['POST'] },
   { match: (path) => path === '/v1/embeddings', methods: ['POST'] },
+  { match: (path) => path === '/v1/moderations', methods: ['POST'] },
+  { match: (path) => path === '/v1/images/generations', methods: ['POST'] },
   { match: (path) => path === '/v1/models', methods: ['GET', 'HEAD'] },
   { match: (path) => path.startsWith('/v1/models/'), methods: ['GET', 'HEAD'] },
 ];

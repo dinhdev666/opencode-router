@@ -18,6 +18,7 @@ import {
   queryOf,
 } from './util.js';
 import { clearHeartbeatMemo, clearStatsCache } from './stats.js';
+import { securityHeaders } from '../gateway/security-headers.js';
 
 const CSV_COLUMNS: Array<keyof RequestLogRow> = [
   'id',
@@ -43,6 +44,7 @@ const CSV_COLUMNS: Array<keyof RequestLogRow> = [
   'attempts',
   'clientIp',
   'userAgent',
+  'upstreamRequestId',
 ];
 
 function toCsv(rows: RequestLogRow[]): string {
@@ -92,16 +94,51 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     const query = parseLogQuery(request);
     const rawFormat = asString(queryOf(request).format) ?? 'json';
     const format = rawFormat.toLowerCase();
-    if (format !== 'json' && format !== 'csv') {
-      fail(400, 'invalid_request', 'format must be json or csv');
+    if (format !== 'json' && format !== 'csv' && format !== 'ndjson') {
+      fail(400, 'invalid_request', 'format must be json, csv or ndjson');
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    if (format === 'ndjson') {
+      // Keyset-ish streaming export: pages of 500 are written with backpressure instead
+      // of truncating at the first page. No client buffers the full history in memory.
+      query.limit = 500;
+      query.offset = 0;
+      audit(ctx, 'log.export', null, 'format=ndjson streaming', request);
+      reply.hijack();
+      reply.raw.writeHead(200, {
+        'content-type': 'application/x-ndjson; charset=utf-8',
+        'content-disposition': `attachment; filename="opencode-router-logs-${stamp}.ndjson"`,
+        'cache-control': 'no-store',
+        ...securityHeaders(),
+      });
+      let offset = 0;
+      for (;;) {
+        query.offset = offset;
+        const page = ctx.repo.listLogs(query);
+        if (page.rows.length === 0) break;
+        const ok = reply.raw.write(page.rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+        if (!ok) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 15_000);
+            reply.raw.once('drain', () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+        offset += page.rows.length;
+        if (page.rows.length < 500 || offset >= page.total) break;
+      }
+      reply.raw.end();
+      return;
     }
     query.limit = 500;
     query.offset = 0;
     const { rows, total } = ctx.repo.listLogs(query);
     const truncated = total > rows.length;
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     audit(ctx, 'log.export', null, `format=${format} rows=${rows.length} total=${total}`, request);
     if (truncated) reply.header('x-export-truncated', 'true');
+    reply.header('cache-control', 'no-store');
     if (format === 'csv') {
       reply
         .header('content-type', 'text/csv; charset=utf-8')
@@ -129,6 +166,7 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     // A10: the TTL caches still hold the pre-mutation aggregate for up to 2 s.
     clearStatsCache();
     clearHeartbeatMemo();
+    ctx.metricsCache = undefined;
     audit(ctx, 'log.clear', null, `removed=${removed}`, request);
     return { ok: true, removed };
   });
@@ -144,6 +182,7 @@ export function registerLogRoutes(scope: FastifyInstance, ctx: AppContext): void
     const removed = ctx.repo.deleteLogsBefore(cutoff);
     clearStatsCache();
     clearHeartbeatMemo();
+    ctx.metricsCache = undefined;
     audit(ctx, 'log.prune', null, `days=${parsed} removed=${removed}`, request);
     return { removed };
   });

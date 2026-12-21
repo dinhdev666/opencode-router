@@ -2259,8 +2259,11 @@ describe('D-01/D-02/D-14: CI workflow wiring', () => {
     expect(jobBlock(workflow(), 'quality')).toContain('pnpm verify --fast');
   });
 
-  it('does not add a browser/Chrome CI job (explicitly deferred)', () => {
-    expect(workflow()).not.toMatch(/chrome|screenshots/i);
+  it('keeps the optional browser UI smoke job behind manual dispatch', () => {
+    const ui = jobBlock(workflow(), 'ui-smoke');
+    expect(ui).toContain("if: github.event_name == 'workflow_dispatch'");
+    expect(ui).toContain('scripts/screenshots.ts --strict');
+    expect(ui).toContain('CHROME_PATH: /usr/bin/google-chrome');
   });
 
   it('T11/T6: runs the host-sensitive gate on windows-latest', () => {

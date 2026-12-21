@@ -136,11 +136,17 @@ export async function waitForHttpOk(url: string, options: WaitForHttpOptions = {
 
 /** Sends SIGTERM, waits for a bounded grace period, then escalates to SIGKILL. */
 export async function stopChild(child: ChildProcess | null, graceMs = 4000, pollMs = 80): Promise<void> {
-  if (!child || child.exitCode !== null) return;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
   child.kill('SIGTERM');
   const deadline = Date.now() + graceMs;
-  while (child.exitCode === null && Date.now() < deadline) {
+  while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
-  if (child.exitCode === null) child.kill('SIGKILL');
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill('SIGKILL');
+    const killDeadline = Date.now() + 1000;
+    while (child.exitCode === null && child.signalCode === null && Date.now() < killDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+  }
 }

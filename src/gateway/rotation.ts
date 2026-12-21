@@ -1,8 +1,8 @@
 import type { ProviderRow } from '../types.js';
 
-export type RotationStrategy = 'round-robin' | 'priority' | 'random';
+export type RotationStrategy = 'round-robin' | 'priority' | 'random' | 'health';
 
-const ROTATION_STRATEGIES: readonly RotationStrategy[] = ['round-robin', 'priority', 'random'];
+const ROTATION_STRATEGIES: readonly RotationStrategy[] = ['round-robin', 'priority', 'random', 'health'];
 
 /** Unknown or missing setting values fall back to the documented default. */
 export function parseRotationStrategy(value: string | null): RotationStrategy {
@@ -46,6 +46,8 @@ export interface RotationOptions {
    * (manual/unknown models) keeps pure strategy rotation.
    */
   ownerProviderId?: string | null;
+  /** Explicit cache/session affinity; owner preference wins when both are present. */
+  stickyProviderId?: string | null;
 }
 
 /**
@@ -63,6 +65,18 @@ function orderedProviders(
 ): ProviderRow[] {
   if (providers.length === 0) return [];
   if (strategy === 'random') return shuffled(providers, random);
+  if (strategy === 'health') {
+    const rate = (provider: ProviderRow): number => {
+      const total = provider.successCount + provider.failureCount;
+      return total === 0 ? 1 : provider.successCount / total;
+    };
+    return [...providers].sort(
+      (a, b) =>
+        rate(b) - rate(a) ||
+        (a.lastLatencyMs ?? Number.POSITIVE_INFINITY) - (b.lastLatencyMs ?? Number.POSITIVE_INFINITY) ||
+        a.priority - b.priority,
+    );
+  }
   if (strategy === 'priority') return [...providers];
   const start = cursor % providers.length;
   cursor = (start + 1) % providers.length;
@@ -96,8 +110,9 @@ export function orderProviders(
   // G3: move the model's owning provider to the front so a vendor-specific model is not
   // routinely sent to another vendor (which answers 404/400 and burns no failover). The
   // remaining providers keep their strategy order, so failover still works.
-  const ownerIndex = options.ownerProviderId
-    ? ordered.findIndex((entry) => entry.id === options.ownerProviderId)
+  const preferredProviderId = options.ownerProviderId ?? options.stickyProviderId ?? null;
+  const ownerIndex = preferredProviderId
+    ? ordered.findIndex((entry) => entry.id === preferredProviderId)
     : -1;
   const preferred =
     ownerIndex > 0

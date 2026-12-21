@@ -79,6 +79,10 @@ export function provider(id: string, patch: Partial<ProviderRow> = {}): Provider
     failureCount: 0,
     createdAt: now,
     updatedAt: now,
+    headers: {},
+    modelAliases: {},
+    maxConcurrency: 0,
+    weight: 1,
     ...patch,
   };
 }

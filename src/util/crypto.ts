@@ -47,6 +47,9 @@ function scryptParamsInBand(n: number, r: number, p: number): boolean {
   if (!isPowerOfTwo(n) || n < SCRYPT_MIN_N || n > SCRYPT_MAX_N) return false;
   if (!Number.isSafeInteger(r) || r < SCRYPT_MIN_R || r > SCRYPT_MAX_R) return false;
   if (!Number.isSafeInteger(p) || p < SCRYPT_MIN_P || p > SCRYPT_MAX_P) return false;
+  // OpenSSL rejects N >= 2^(16*r) even when the working-memory estimate fits; accepting
+  // such a hash during snapshot import would install a credential that can never verify.
+  if (n >= 2 ** (16 * r)) return false;
   // The 128-byte-per-block formula scrypt itself uses to size its working memory.
   return 128 * n * r < SCRYPT_MAX_MEM_BYTES;
 }
@@ -179,8 +182,9 @@ export function hmacSign(secret: string, payload: string): string {
 }
 
 export function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
+  // Hash both inputs to a fixed length before comparing so unequal lengths do not leak
+  // through an early return (notably for the configurable /metrics bearer token).
+  const digestA = createHash('sha256').update(a).digest();
+  const digestB = createHash('sha256').update(b).digest();
+  return timingSafeEqual(digestA, digestB);
 }

@@ -30,7 +30,16 @@ import { api, extractErrorMessage } from '../lib/api';
 import { useDebounced, useDocumentTitle, useDocumentVisible, useInterval, useResource } from '../lib/hooks';
 import { formatDateTime, formatDuration, formatNumber, formatTokens, surfaceLabel } from '../lib/format';
 import { RelativeTime } from '../lib/relative-time.js';
-import { MAX_SAVED_VIEWS, readSavedViews, writeSavedViews, type SavedView } from '../lib/saved-views.js';
+import {
+  MAX_SAVED_VIEWS,
+  parseSavedViews,
+  readSavedViews,
+  renameSavedView,
+  serializeSavedViews,
+  writeSavedViews,
+  type SavedView,
+} from '../lib/saved-views.js';
+import { downloadBlob } from '../lib/download.js';
 import { matchingSavedView } from '../lib/saved-view-match';
 import {
   DEFAULT_LOG_FILTERS,
@@ -114,6 +123,7 @@ export function LogsPage(): ReactNode {
   const debouncedSearch = useDebounced(search, 280);
   const [views, setViews] = useState<SavedView[]>(() => readSavedViews());
   const [viewName, setViewName] = useState('');
+  const viewsFileRef = useRef<HTMLInputElement>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [clearOpen, setClearOpen] = useState(false);
   const [pruneDays, setPruneDays] = useState('30');
@@ -422,7 +432,7 @@ export function LogsPage(): ReactNode {
       return;
     }
     // Saving an existing name replaces that view instead of adding a duplicate.
-    const entry: SavedView = { name, query: serializeLogFilters(filters).toString() };
+    const entry: SavedView = { name, query: serializeLogFilters(filters).toString(), sort };
     const next = [...views.filter((view) => view.name !== name), entry].slice(-MAX_SAVED_VIEWS);
     setViews(next);
     writeSavedViews(next);
@@ -435,6 +445,7 @@ export function LogsPage(): ReactNode {
     if (!view) return;
     // Push a history entry so Back returns to the filters that were active before.
     setSearchParams(new URLSearchParams(view.query), { replace: false });
+    if (view.sort) setSort(view.sort);
   };
 
   const deleteView = (): void => {
@@ -444,6 +455,32 @@ export function LogsPage(): ReactNode {
     setViews(next);
     writeSavedViews(next);
     toast.success('View deleted', name);
+  };
+
+  const exportViews = (): void => {
+    downloadBlob(new Blob([serializeSavedViews(views)], { type: 'application/json' }), 'opencode-router-log-views.json');
+    toast.success('Saved views exported', `${views.length} view(s)`);
+  };
+
+  const importViews = async (file: File | null): Promise<void> => {
+    if (!file) return;
+    const parsed = parseSavedViews(await file.text());
+    if (parsed === null) {
+      toast.error('Import failed', 'The file is not a saved-views JSON document.');
+      return;
+    }
+    setViews(parsed);
+    writeSavedViews(parsed);
+    toast.success('Saved views imported', `${parsed.length} view(s)`);
+  };
+
+  const renameView = (): void => {
+    if (!selectedView) return;
+    const nextName = window.prompt('Rename saved view', selectedView)?.trim();
+    if (!nextName || nextName === selectedView) return;
+    const next = renameSavedView(views, selectedView, nextName);
+    setViews(next);
+    writeSavedViews(next);
   };
 
   const closeClearDialog = (): void => {
@@ -762,6 +799,25 @@ export function LogsPage(): ReactNode {
             disabled={selectedView === ''}
             onClick={deleteView}
           />
+          <Button variant="ghost" size="sm" onClick={exportViews}>
+            Export views
+          </Button>
+          <Button variant="ghost" size="sm" onClick={() => viewsFileRef.current?.click()}>
+            Import views
+          </Button>
+          <input
+            ref={viewsFileRef}
+            className="hidden"
+            type="file"
+            accept="application/json,.json"
+            onChange={(event) => {
+              void importViews(event.target.files?.[0] ?? null);
+              event.target.value = '';
+            }}
+          />
+          <Button variant="ghost" size="sm" disabled={selectedView === ''} onClick={renameView}>
+            Rename view
+          </Button>
           {/* WEB-15: the absolute/relative toggle is a URL-owned display preference. */}
           <Field label="Time column">
             <SegmentedControl

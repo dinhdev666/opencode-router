@@ -1,4 +1,4 @@
-import { memo, type ReactNode } from 'react';
+import { memo, useEffect, useState, type ReactNode } from 'react';
 import { NavLink, Link } from 'react-router-dom';
 import { X, Zap } from 'lucide-react';
 import { NAV_ITEMS } from './nav';
@@ -6,6 +6,21 @@ import { useReadiness } from '../../lib/readiness';
 import { useDialogFocus } from '../../lib/useDialogFocus';
 import { ReadinessChecklist } from '../SetupBanner';
 import { setupSteps } from '../../lib/readiness';
+import { isDesktopWidth, shouldTrapMobileDialog } from '../../lib/responsive.js';
+
+function useDesktopViewport(): boolean {
+  const [desktop, setDesktop] = useState(() =>
+    typeof window === 'undefined' ? false : isDesktopWidth(window.innerWidth),
+  );
+  useEffect(() => {
+    const query = window.matchMedia('(min-width: 1024px)');
+    const update = (): void => setDesktop(query.matches);
+    update();
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+  return desktop;
+}
 
 function BrandMark(): ReactNode {
   return (
@@ -25,8 +40,13 @@ function SidebarBase({ mobileOpen, onClose }: { mobileOpen: boolean; onClose: ()
   const { bootstrap } = useReadiness();
   const steps = setupSteps(bootstrap);
   const ready = Boolean(bootstrap?.gatewayReady);
+  const desktop = useDesktopViewport();
+  const trapOpen = shouldTrapMobileDialog(mobileOpen, desktop);
+  useEffect(() => {
+    if (desktop && mobileOpen) onClose();
+  }, [desktop, mobileOpen, onClose]);
   // The drawer is the only overlay here: focus trap, Escape and focus restore.
-  const mobileRef = useDialogFocus<HTMLElement>({ open: mobileOpen, onClose });
+  const mobileRef = useDialogFocus<HTMLElement>({ open: trapOpen, onClose });
 
   const content = (
     <div className="flex h-full flex-col gap-4 p-3.5">
@@ -90,7 +110,7 @@ function SidebarBase({ mobileOpen, onClose }: { mobileOpen: boolean; onClose: ()
         {content}
       </aside>
 
-      {mobileOpen ? (
+      {mobileOpen && !desktop ? (
         <>
           <div className="backdrop lg:hidden" onClick={onClose} aria-hidden />
           <aside

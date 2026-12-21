@@ -13,6 +13,8 @@ import { api, extractErrorMessage } from '../lib/api';
 import { useDocumentTitle, useResource, useNow } from '../lib/hooks';
 import { formatDateTime, formatNumber, formatRelative } from '../lib/format';
 import { clientPage, paginationPageCount } from '../lib/pagination.js';
+import { finishAction, startAction } from '../lib/action-busy.js';
+import { keyEditPatch, keyStatus } from '../lib/key-edit.js';
 import { dateTimeLocalValue, limitsFromFields, modelsToText } from '../lib/key-form.js';
 import type { ApiKey } from '../lib/types';
 
@@ -160,7 +162,10 @@ export function KeysPage(): ReactNode {
   const [editExpiresAtError, setEditExpiresAtError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [pending, setPending] = useState<PendingAction>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set());
+  const busyKeysRef = useRef<Set<string>>(new Set());
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
   // W11: the confirm dialog has its own in-flight flag. Reusing `busyId` (also set by the
   // enable/disable toggle) could open it already busy, blocking Escape and the close button.
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -182,6 +187,33 @@ export function KeysPage(): ReactNode {
   const totalPages = paginationPageCount(filtered.length, pageSize);
   const safePage = Math.min(page, totalPages);
   const pageRows = clientPage(filtered, page, pageSize);
+  const pageAllSelected = pageRows.length > 0 && pageRows.every((key) => selectedIds.has(key.id));
+  const toggleSelected = (id: string): void => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const runBulk = async (action: 'enable' | 'disable' | 'delete'): Promise<void> => {
+    if (bulkBusy || selectedIds.size === 0) return;
+    if (action === 'delete' && !window.confirm(`Delete ${selectedIds.size} selected key(s)? This cannot be undone.`)) return;
+    setBulkBusy(true);
+    try {
+      for (const id of selectedIds) {
+        if (action === 'delete') await api.keys.remove(id);
+        else await api.keys.update(id, { enabled: action === 'enable' });
+      }
+      toast.success('Bulk update complete', `${selectedIds.size} key(s)`);
+      setSelectedIds(new Set());
+      resource.refresh();
+    } catch (cause) {
+      toast.error('Bulk action failed', extractErrorMessage(cause));
+    } finally {
+      setBulkBusy(false);
+    }
+  };
   const activeCount = keys.filter(
     (key) => key.enabled && !key.revokedAt && (key.expiresAt === null || key.expiresAt > now),
   ).length;
@@ -250,7 +282,10 @@ export function KeysPage(): ReactNode {
   };
 
   const toggleEnabled = async (key: ApiKey): Promise<void> => {
-    setBusyId(key.id);
+    const nextBusy = startAction(busyKeysRef.current, key.id);
+    if (nextBusy === null) return;
+    busyKeysRef.current = nextBusy;
+    setBusyKeys(nextBusy);
     try {
       await api.keys.update(key.id, { enabled: !key.enabled });
       resource.refresh();
@@ -258,7 +293,9 @@ export function KeysPage(): ReactNode {
     } catch (cause) {
       toast.error('Update failed', extractErrorMessage(cause));
     } finally {
-      setBusyId(null);
+      const done = finishAction(busyKeysRef.current, key.id);
+      busyKeysRef.current = done;
+      setBusyKeys(done);
     }
   };
 
@@ -270,14 +307,22 @@ export function KeysPage(): ReactNode {
       return;
     }
     setEditNameError(null);
-    const parsed = limitsFromFields(editRateLimit, editModels, editExpiresAt);
-    setEditRateLimitError(parsed.errors.rateLimit ?? null);
-    setEditModelsError(parsed.errors.allowedModels ?? null);
-    setEditExpiresAtError(parsed.errors.expiresAt ?? null);
-    if (parsed.errors.rateLimit || parsed.errors.allowedModels || parsed.errors.expiresAt) return;
+    const parsed = keyEditPatch(editing, {
+      name,
+      rateLimit: editRateLimit,
+      models: editModels,
+      expiresAt: editExpiresAt,
+    });
+    if ('errors' in parsed) {
+      setEditNameError(parsed.errors.name ?? null);
+      setEditRateLimitError(parsed.errors.rateLimit ?? null);
+      setEditModelsError(parsed.errors.allowedModels ?? null);
+      setEditExpiresAtError(parsed.errors.expiresAt ?? null);
+      return;
+    }
     setSavingEdit(true);
     try {
-      await api.keys.update(editing.id, { name, ...parsed.limits });
+      await api.keys.update(editing.id, parsed.patch);
       setEditing(null);
       resource.refresh();
       toast.success('Key updated', name);
@@ -388,10 +433,41 @@ export function KeysPage(): ReactNode {
           />
         ) : (
           <>
+            {selectedIds.size > 0 ? (
+              <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5" style={{ borderColor: 'var(--border)' }}>
+                <span className="text-[12px] t-muted">{selectedIds.size} selected</span>
+                <Button size="sm" variant="secondary" disabled={bulkBusy} onClick={() => void runBulk('enable')}>
+                  Enable
+                </Button>
+                <Button size="sm" variant="secondary" disabled={bulkBusy} onClick={() => void runBulk('disable')}>
+                  Disable
+                </Button>
+                <Button size="sm" variant="danger" loading={bulkBusy} onClick={() => void runBulk('delete')}>
+                  Delete
+                </Button>
+              </div>
+            ) : null}
             <div className="table-wrap">
               <table className="table">
                 <thead>
                   <tr>
+                    <th>
+                      <input
+                        type="checkbox"
+                        aria-label="Select all keys on this page"
+                        checked={pageAllSelected}
+                        onChange={() =>
+                          setSelectedIds((current) => {
+                            const next = new Set(current);
+                            for (const key of pageRows) {
+                              if (pageAllSelected) next.delete(key.id);
+                              else next.add(key.id);
+                            }
+                            return next;
+                          })
+                        }
+                      />
+                    </th>
                     <th>Name</th>
                     <th>Key</th>
                     <th>Status</th>
@@ -406,10 +482,19 @@ export function KeysPage(): ReactNode {
                 </thead>
                 <tbody>
                   {pageRows.map((key) => {
-                    const revoked = Boolean(key.revokedAt);
-                    const busy = busyId === key.id;
+                    const status = keyStatus(key, now);
+                    const revoked = status === 'revoked';
+                    const busy = busyKeys.has(key.id);
                     return (
                       <tr key={key.id}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${key.name}`}
+                            checked={selectedIds.has(key.id)}
+                            onChange={() => toggleSelected(key.id)}
+                          />
+                        </td>
                         <td>
                           <div className="flex min-w-0 flex-col">
                             <span className="truncate text-[12.5px] font-medium t-fg">{key.name}</span>
@@ -422,10 +507,12 @@ export function KeysPage(): ReactNode {
                           </span>
                         </td>
                         <td>
-                          {revoked ? (
+                          {status === 'revoked' ? (
                             <Pill tone="err">
                               <ShieldOff className="h-3 w-3" aria-hidden /> Revoked
                             </Pill>
+                          ) : status === 'expired' ? (
+                            <Pill tone="err">Expired</Pill>
                           ) : (
                             <EnabledPill enabled={key.enabled} onLabel="Active" offLabel="Disabled" />
                           )}
@@ -433,6 +520,19 @@ export function KeysPage(): ReactNode {
                         {/* C3: the per-key request budget; 0 means unlimited. */}
                         <td className="num t-fg">
                           {key.rateLimitRpm > 0 ? `${formatNumber(key.rateLimitRpm)}/min` : <span className="t-subtle">Unlimited</span>}
+                          {key.dailyRequestLimit > 0 || key.dailyTokenLimit > 0 || key.monthlyTokenLimit > 0 ? (
+                            <div className="mt-0.5 text-[10.5px] t-subtle">
+                              {key.dailyRequestLimit > 0
+                                ? `${formatNumber(key.usage?.day.requests ?? 0)}/${formatNumber(key.dailyRequestLimit)} req/day`
+                                : null}
+                              {key.dailyTokenLimit > 0
+                                ? ` · ${formatNumber(key.usage?.day.tokens ?? 0)}/${formatNumber(key.dailyTokenLimit)} tok/day`
+                                : null}
+                              {key.monthlyTokenLimit > 0
+                                ? ` · ${formatNumber(key.usage?.month.tokens ?? 0)}/${formatNumber(key.monthlyTokenLimit)} tok/mo`
+                                : null}
+                            </div>
+                          ) : null}
                         </td>
                         <td className="num t-muted">
                           {key.expiresAt === null ? (

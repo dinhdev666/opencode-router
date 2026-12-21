@@ -84,11 +84,11 @@ describe('B-01: monotonic provider cooldown', () => {
 
 /* ------------------------------------------------------------------------ B-02 */
 
-/** Nearest-rank definition the old `latencyPercentile` implemented. */
+/** Nearest-rank definition (1-based rank ceil(p/100*n), converted to a 0-based index). */
 function referencePercentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * values.length))] ?? 0;
+  return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * values.length) - 1)] ?? 0;
 }
 
 /**
@@ -494,7 +494,7 @@ describe('A13: a newer data file keeps its schema version', () => {
  * create them, and the migration would have nothing to do).
  */
 const SCHEMA_SQL_V2 = SCHEMA_SQL.replace(
-  /revoked_at    INTEGER,\n  -- C3: per-key request budget[\s\S]*?expires_at INTEGER\n\);/,
+  /revoked_at\s+INTEGER,[\s\S]*?\n\);/,
   'revoked_at    INTEGER\n);',
 );
 /** `PRAGMA table_info(api_keys)` column names. */

@@ -17,11 +17,12 @@ import { Pill, ProviderStatusPill } from '../components/ui/Badge';
 import { CopyButton, CopyableId } from '../components/ui/misc';
 import { EmptyState, ErrorNote, SkeletonTable } from '../components/ui/Feedback';
 import { ConfirmDialog, Modal } from '../components/ui/Modal';
-import { Field, Switch, TextInput } from '../components/ui/Input';
+import { Field, Switch, TextArea, TextInput } from '../components/ui/Input';
 import { SetupBanner } from '../components/SetupBanner';
 import { useToast } from '../components/ui/Toast';
 import { useReadiness } from '../lib/readiness';
 import { successRateOf } from '../lib/stats-view';
+import { finishAction, startAction } from '../lib/action-busy.js';
 import { ApiError, api, extractErrorMessage } from '../lib/api';
 import { summariseSyncResult } from '../lib/sync-summary';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
@@ -29,11 +30,6 @@ import { formatCountdown, formatDuration, formatNumber, formatPercent } from '..
 import { RelativeTime } from '../lib/relative-time.js';
 import type { Provider, TestResult } from '../lib/types';
 import { EMPTY_FORM, toForm, validate, type ProviderForm } from '../lib/provider-form.js';
-
-interface ProviderAction {
-  id: string;
-  kind: 'toggle' | 'test' | 'sync' | 'delete';
-}
 
 export function ProvidersPage(): ReactNode {
   useDocumentTitle('Providers · OpenCode Router');
@@ -47,18 +43,26 @@ export function ProvidersPage(): ReactNode {
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
   const [testing, setTesting] = useState(false);
-  const [busy, setBusy] = useState<ProviderAction | null>(null);
+  const [busyActions, setBusyActions] = useState<Set<string>>(() => new Set());
   const [pendingDelete, setPendingDelete] = useState<Provider | null>(null);
   /** WEB-4: in-flight ref so a same-tick double submit cannot PATCH/POST twice. */
   const savingRef = useRef(false);
   /** B-22: bumps on every draft edit so a probe that resolves late cannot revive a stale result. */
   const draftVersionRef = useRef(0);
-  /**
-   * A19: same-tick double dispatch guard keyed by provider + action. A single boolean made
-   * an unrelated row action (e.g. Delete while Test runs) silently do nothing, while a
-   * per-row guard still rejects the second click that would re-send the same stale PATCH.
-   */
-  const actionRef = useRef<string | null>(null);
+  /** Per-provider + action ownership; one row settling never clears another row's guard. */
+  const busyRef = useRef<Set<string>>(new Set());
+  const beginBusy = (key: string): boolean => {
+    const next = startAction(busyRef.current, key);
+    if (next === null) return false;
+    busyRef.current = next;
+    setBusyActions(next);
+    return true;
+  };
+  const endBusy = (key: string): void => {
+    const next = finishAction(busyRef.current, key);
+    busyRef.current = next;
+    setBusyActions(next);
+  };
 
   const providers = resource.data?.providers ?? [];
   const sorted = useMemo(
@@ -157,12 +161,21 @@ export function ProvidersPage(): ReactNode {
     savingRef.current = true;
     setSaving(true);
     try {
+      const routingControls = {
+        modelAliases: JSON.parse(form.modelAliasesText || '{}') as Record<string, string>,
+        maxConcurrency: Number(form.maxConcurrency || '0'),
+        weight: Number(form.weight || '1'),
+        ...(form.headersText.trim()
+          ? { headers: JSON.parse(form.headersText) as Record<string, string> }
+          : {}),
+      };
       if (editingId) {
         await api.providers.update(editingId, {
           name: form.name.trim(),
           baseUrl: form.baseUrl.trim(),
           priority: Number(form.priority || '0'),
           enabled: form.enabled,
+          ...routingControls,
           ...(form.apiKey.trim() ? { apiKey: form.apiKey.trim() } : {}),
         });
         toast.success('Provider updated', form.name.trim());
@@ -174,6 +187,7 @@ export function ProvidersPage(): ReactNode {
           apiKey: form.apiKey.trim(),
           priority: Number(form.priority || '0'),
           enabled: form.enabled,
+          ...routingControls,
         });
         toast.success('Provider added', 'Sync models to populate the catalog.');
       }
@@ -203,9 +217,8 @@ export function ProvidersPage(): ReactNode {
     const confirmed = resource.data?.providers.find((row) => row.id === provider.id);
     const current = confirmed ?? provider;
     const next = !current.enabled;
-    if (actionRef.current === `toggle:${provider.id}`) return;
-    actionRef.current = `toggle:${provider.id}`;
-    setBusy({ id: provider.id, kind: 'toggle' });
+    const actionKey = `toggle:${provider.id}`;
+    if (!beginBusy(actionKey)) return;
     try {
       await api.providers.update(provider.id, { enabled: next });
       resource.refresh();
@@ -214,15 +227,13 @@ export function ProvidersPage(): ReactNode {
     } catch (cause) {
       toast.error('Update failed', extractErrorMessage(cause));
     } finally {
-      actionRef.current = null;
-      setBusy(null);
+      endBusy(actionKey);
     }
   };
 
   const testProvider = async (provider: Provider): Promise<void> => {
-    if (actionRef.current === `test:${provider.id}`) return;
-    actionRef.current = `test:${provider.id}`;
-    setBusy({ id: provider.id, kind: 'test' });
+    const actionKey = `test:${provider.id}`;
+    if (!beginBusy(actionKey)) return;
     try {
       const result = await api.providers.test(provider.id);
       resource.refresh();
@@ -231,15 +242,13 @@ export function ProvidersPage(): ReactNode {
     } catch (cause) {
       toast.error('Test failed', extractErrorMessage(cause));
     } finally {
-      actionRef.current = null;
-      setBusy(null);
+      endBusy(actionKey);
     }
   };
 
   const syncModels = async (provider: Provider): Promise<void> => {
-    if (actionRef.current === `sync:${provider.id}`) return;
-    actionRef.current = `sync:${provider.id}`;
-    setBusy({ id: provider.id, kind: 'sync' });
+    const actionKey = `sync:${provider.id}`;
+    if (!beginBusy(actionKey)) return;
     try {
       const result = await api.providers.syncModels(provider.id);
       resource.refresh();
@@ -250,16 +259,30 @@ export function ProvidersPage(): ReactNode {
     } catch (cause) {
       toast.error('Sync failed', extractErrorMessage(cause));
     } finally {
-      actionRef.current = null;
-      setBusy(null);
+      endBusy(actionKey);
+    }
+  };
+
+  const testModel = async (provider: Provider): Promise<void> => {
+    const model = window.prompt(`Model id to test on ${provider.name}`, '');
+    if (!model || !model.trim()) return;
+    const actionKey = `test-model:${provider.id}`;
+    if (!beginBusy(actionKey)) return;
+    try {
+      const result = await api.providers.testModel(provider.id, model.trim());
+      if (result.ok) toast.success(`${provider.name} generated`, `${model.trim()} · ${formatDuration(result.latencyMs)}`);
+      else toast.error(`${provider.name} model test failed`, result.error ?? `HTTP ${result.status}`);
+    } catch (cause) {
+      toast.error('Model test failed', extractErrorMessage(cause));
+    } finally {
+      endBusy(actionKey);
     }
   };
 
   const remove = async (): Promise<void> => {
     if (!pendingDelete) return;
-    if (actionRef.current === `delete:${pendingDelete.id}`) return;
-    actionRef.current = `delete:${pendingDelete.id}`;
-    setBusy({ id: pendingDelete.id, kind: 'delete' });
+    const actionKey = `delete:${pendingDelete.id}`;
+    if (!beginBusy(actionKey)) return;
     try {
       await api.providers.remove(pendingDelete.id);
       toast.success('Provider removed', pendingDelete.name);
@@ -269,8 +292,7 @@ export function ProvidersPage(): ReactNode {
     } catch (cause) {
       toast.error('Delete failed', extractErrorMessage(cause));
     } finally {
-      actionRef.current = null;
-      setBusy(null);
+      endBusy(actionKey);
     }
   };
 
@@ -320,8 +342,9 @@ export function ProvidersPage(): ReactNode {
           sorted.map((provider, index) => {
             const total = provider.successCount + provider.failureCount;
             const successRate = successRateOf(provider.successCount, provider.failureCount);
-            const isBusy = busy?.id === provider.id;
-            const testBusy = isBusy && busy?.kind === 'test';
+            const isBusy = [...busyActions].some((key) => key.endsWith(`:${provider.id}`));
+            const testBusy = busyActions.has(`test:${provider.id}`);
+            const syncBusy = busyActions.has(`sync:${provider.id}`);
             return (
               <section
                 key={provider.id}
@@ -389,8 +412,17 @@ export function ProvidersPage(): ReactNode {
                   <Button
                     size="sm"
                     variant="secondary"
+                    disabled={isBusy}
+                    onClick={() => void testModel(provider)}
+                  >
+                    Test model
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
                     icon={<Zap className="h-3.5 w-3.5" aria-hidden />}
                     onClick={() => void syncModels(provider)}
+                    loading={syncBusy}
                     disabled={isBusy}
                   >
                     Sync models
@@ -562,6 +594,57 @@ export function ProvidersPage(): ReactNode {
                 />
               </div>
             </div>
+            <div className="grid gap-3.5 sm:grid-cols-2">
+              <Field label="Max concurrency" htmlFor="provider-concurrency" error={errors.maxConcurrency} hint="0 = unlimited; otherwise maximum in-flight attempts.">
+                <TextInput
+                  id="provider-concurrency"
+                  value={form.maxConcurrency}
+                  inputMode="numeric"
+                  invalid={Boolean(errors.maxConcurrency)}
+                  onChange={(event) => updateForm({ maxConcurrency: event.target.value })}
+                />
+              </Field>
+              <Field label="Weight" htmlFor="provider-weight" error={errors.weight} hint="Relative routing weight (1–100).">
+                <TextInput
+                  id="provider-weight"
+                  value={form.weight}
+                  inputMode="numeric"
+                  invalid={Boolean(errors.weight)}
+                  onChange={(event) => updateForm({ weight: event.target.value })}
+                />
+              </Field>
+            </div>
+            <Field
+              label="Model aliases (JSON)"
+              htmlFor="provider-aliases"
+              error={errors.modelAliasesText}
+              hint='Map gateway model ids to provider ids, e.g. {"gpt": "provider/gpt-4"}.'
+            >
+              <TextArea
+                id="provider-aliases"
+                rows={3}
+                mono
+                value={form.modelAliasesText}
+                invalid={Boolean(errors.modelAliasesText)}
+                onChange={(event) => updateForm({ modelAliasesText: event.target.value })}
+              />
+            </Field>
+            <Field
+              label="Custom upstream headers (JSON)"
+              htmlFor="provider-headers"
+              error={errors.headersText}
+              hint='Optional; blank keeps existing headers. Values are never returned by the API.'
+            >
+              <TextArea
+                id="provider-headers"
+                rows={3}
+                mono
+                value={form.headersText}
+                invalid={Boolean(errors.headersText)}
+                placeholder='{"api-key":"…"}'
+                onChange={(event) => updateForm({ headersText: event.target.value })}
+              />
+            </Field>
 
             {testResult ? (
               <div
@@ -595,7 +678,7 @@ export function ProvidersPage(): ReactNode {
           </>
         }
         confirmLabel="Delete provider"
-        loading={busy?.kind === 'delete' && busy.id === pendingDelete?.id}
+        loading={pendingDelete !== null && busyActions.has(`delete:${pendingDelete.id}`)}
         onCancel={() => setPendingDelete(null)}
         onConfirm={() => void remove()}
       />

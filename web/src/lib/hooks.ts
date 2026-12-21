@@ -67,6 +67,7 @@ export function useResource<T>(
   /** Dependency list that produced `data`; `null` until the first load settles. */
   const [loadedDeps, setLoadedDeps] = useState<ReadonlyArray<unknown> | null>(null);
   const wasHidden = useRef(false);
+  const inFlight = useRef(false);
   const visible = useDocumentVisible();
 
   const refresh = useCallback(() => setNonce((value) => value + 1), []);
@@ -86,6 +87,7 @@ export function useResource<T>(
       return;
     }
     const controller = new AbortController();
+    inFlight.current = true;
     const requestDeps = deps;
     let active = true;
     // WEB-2: the skeleton belongs to "no payload to render", not to "first request ever".
@@ -113,12 +115,14 @@ export function useResource<T>(
       })
       .finally(() => {
         if (!active) return;
+        inFlight.current = false;
         setLoading(false);
         setRefreshing(false);
       });
 
     return () => {
       active = false;
+      if (inFlight.current) inFlight.current = false;
       controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -147,7 +151,10 @@ export function useResource<T>(
       wasHidden.current = false;
       setNonce((value) => value + 1);
     }
-    const id = window.setInterval(() => setNonce((value) => value + 1), intervalMs);
+    const id = window.setInterval(() => {
+      // A slow request must not be aborted by the next tick; skip until it settles.
+      if (!inFlight.current) setNonce((value) => value + 1);
+    }, intervalMs);
     return () => window.clearInterval(id);
     // `pollMs` is read from `pollRef`; including it only restarts the timer, never the loader.
   }, [enabled, pollMs, visible]);

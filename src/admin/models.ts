@@ -144,7 +144,13 @@ export function registerModelRoutes(scope: FastifyInstance, ctx: AppContext): vo
 
   scope.post('/models/sync', ADMIN_ROUTE_LIMITS.mutation, async (request) => {
     const body = jsonBody(request);
-    const requestedId = asString(body.providerId);
+    let requestedId: string | null = null;
+    if (body.providerId !== undefined) {
+      if (typeof body.providerId !== 'string' || body.providerId.trim().length === 0) {
+        fail(400, 'invalid_request', 'providerId must be a non-empty string when provided');
+      }
+      requestedId = body.providerId.trim();
+    }
     if (requestedId === null) {
       // AD-17: a bare "sync" refreshes every enabled provider, not just the first.
       if (ctx.repo.listProviders().every((candidate) => !candidate.enabled)) {

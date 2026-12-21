@@ -28,6 +28,10 @@ export interface Provider {
   failureCount: number;
   createdAt: number;
   updatedAt: number;
+  headerNames: string[];
+  modelAliases: Record<string, string>;
+  maxConcurrency: number;
+  weight: number;
 }
 
 export interface ProviderInput {
@@ -37,6 +41,10 @@ export interface ProviderInput {
   apiKey?: string;
   enabled?: boolean;
   priority?: number;
+  headers?: Record<string, string>;
+  modelAliases?: Record<string, string>;
+  maxConcurrency?: number;
+  weight?: number;
 }
 
 export interface ModelCapabilities {
@@ -96,6 +104,13 @@ export interface ApiKey {
   allowedModels: string[];
   /** F-01: optional expiry timestamp (epoch ms); null means no expiry. */
   expiresAt: number | null;
+  dailyRequestLimit: number;
+  dailyTokenLimit: number;
+  monthlyTokenLimit: number;
+  usage?: {
+    day: { requests: number; tokens: number };
+    month: { tokens: number };
+  };
 }
 
 /** C3 limits accepted by `POST /admin/api/keys`. */
@@ -103,6 +118,9 @@ export interface ApiKeyLimitsInput {
   rateLimitRpm?: number;
   allowedModels?: string[];
   expiresAt?: number | null;
+  dailyRequestLimit?: number;
+  dailyTokenLimit?: number;
+  monthlyTokenLimit?: number;
 }
 
 /** C3 limits accepted by `PATCH /admin/api/keys/:id`; omitted fields keep their value. */
@@ -526,5 +544,5 @@ export const DEFAULT_MODEL_REASONING: ModelReasoning = {
   defaultEffort: null,
 };
 
-export const EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export const IO_MODALITIES = ['text', 'image', 'audio', 'video', 'pdf'] as const;

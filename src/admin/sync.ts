@@ -15,7 +15,7 @@ import {
   readTruncatedText,
   upstreamFetch,
 } from '../util/upstream.js';
-import { HttpError, assertPublicProviderUrl, audit } from './util.js';
+import { HttpError, assertPublicProviderUrlResolved, audit } from './util.js';
 import { currentConfigGeneration } from './config-generation.js';
 
 const SYNC_TIMEOUT_MS = 20_000;
@@ -81,11 +81,17 @@ const UNRECOGNIZED_CATALOG_WARNING =
  * payload" (`{}`, HTML, `{data:null}`), which must never wipe synced rows.
  */
 function locateModels(payload: unknown): { models: NormalizedModel[]; located: boolean } {
-  if (Array.isArray(payload)) return { models: extractModels(payload), located: true };
+  const fromList = (list: unknown[]): { models: NormalizedModel[]; located: boolean } => {
+    const models = extractModels(list);
+    // An explicitly empty array is a legitimate empty catalog. A non-empty array whose
+    // entries all failed normalization is a malformed catalog and must not prune rows.
+    return { models, located: list.length === 0 || models.length > 0 };
+  };
+  if (Array.isArray(payload)) return fromList(payload);
   if (payload !== null && typeof payload === 'object') {
     const record = payload as Record<string, unknown>;
     if (Array.isArray(record.data) || Array.isArray(record.models)) {
-      return { models: extractModels(payload), located: true };
+      return fromList((record.data ?? record.models) as unknown[]);
     }
   }
   return { models: extractModels(payload), located: false };
@@ -328,13 +334,24 @@ export async function probeAndRecord(
 ): Promise<ProviderProbe> {
   // AD-03: the scheduler probes stored rows directly, so the SSRF guard lives on the
   // shared path instead of only on the routes.
-  assertPublicProviderUrl(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
+  await assertPublicProviderUrlResolved(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
   const probe = await probeProvider(
     { baseUrl: provider.baseUrl, apiKey: provider.apiKey },
     options.timeoutMs,
     options.maxBytes ?? probeMaxBytes(ctx),
   );
   if (probe.ok) return probe;
+  const current = ctx.repo.getProvider(provider.id);
+  if (
+    !current ||
+    current.baseUrl !== provider.baseUrl ||
+    current.apiKey !== provider.apiKey ||
+    current.enabled !== provider.enabled
+  ) {
+    // The operator changed/deleted this provider while the probe was in flight; its
+    // outcome belongs to the old connection and must not cool or mark the new one.
+    return probe;
+  }
   options.log(probe.detail ?? (probe.error || 'unknown error'), probe);
   recordProbeFailure(ctx, provider.id, probe, options.cooldownMs);
   return probe;
@@ -351,7 +368,7 @@ export async function probeAndRecord(
 async function syncProviderModels(ctx: AppContext, provider: ProviderRow): Promise<SyncResult> {
   // AD-03: sync reaches the network exactly like a probe, so the SSRF guard applies
   // here too (a legacy row may predate the guard, the scheduler calls this directly).
-  assertPublicProviderUrl(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
+  await assertPublicProviderUrlResolved(provider.baseUrl, ctx.config.providerAllowPrivateHosts);
 
   // B-13: capture the catalog generation before the awaited probe. Both the provider
   // row and this token are re-checked inside the write transaction below.

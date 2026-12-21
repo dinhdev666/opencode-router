@@ -1,4 +1,4 @@
-import { hashPassword, verifyPassword, verifyPasswordAsync } from '../util/crypto.js';
+import { hashPassword, safeEqual, verifyPassword, verifyPasswordAsync } from '../util/crypto.js';
 import type { AppContext } from './context.js';
 import { SCHEMA_VERSION } from '../db/schema.js';
 
@@ -87,12 +87,18 @@ export function seedDefaults(ctx: AppContext): void {
     max_retries: '3',
     provider_cooldown_ms: '60000',
     request_timeout_ms: '600000',
+    request_total_timeout_ms: '900000',
     auto_sync_models: DEFAULT_AUTO_SYNC_MODELS,
     model_sync_interval_ms: DEFAULT_MODEL_SYNC_INTERVAL_MS,
     // Minimal logging by default: keep three days of request logs (audit rows keep
     // their own default so the security trail is not shortened by log retention).
     log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
+    log_max_rows: '0',
+    rollup_retention_days: '90',
     model_allow_unknown: 'false',
+    alert_webhook_url: '',
+    alert_webhook_secret: '',
+    alert_min_severity: 'warn',
   })) {
     if (repo.getSetting(key) === null) repo.setSetting(key, value);
   }
@@ -119,18 +125,23 @@ export function pruneLogs(ctx: AppContext): number {
   const auditDays = retentionDays(ctx, 'audit_retention_days', 90);
   const logDays = retentionDays(ctx, 'log_retention_days', 3);
   ctx.repo.deleteAuditBefore(now - auditDays * DAY_MS);
-  return ctx.repo.deleteLogsBefore(now - logDays * DAY_MS);
+  const cutoff = now - logDays * DAY_MS;
+  ctx.repo.archiveLogsBefore(cutoff);
+  const timeRemoved = ctx.repo.deleteLogsBefore(cutoff);
+  ctx.repo.deleteArchivedBefore(now - retentionDays(ctx, 'rollup_retention_days', 90) * DAY_MS);
+  const maxRows = ctx.repo.getInt('log_max_rows', 0);
+  return timeRemoved + (maxRows > 0 ? ctx.repo.trimLogsToMaxRows(maxRows) : 0);
 }
 
 export function verifyDashboardPassword(ctx: AppContext, password: string): boolean {
   const hash = ctx.repo.getSetting('dashboard_password_hash') ?? '';
-  if (!hash) return password === ctx.config.defaultDashboardPassword;
+  if (!hash) return safeEqual(password, ctx.config.defaultDashboardPassword);
   return verifyPassword(password, hash);
 }
 
 export async function verifyDashboardPasswordAsync(ctx: AppContext, password: string): Promise<boolean> {
   const hash = ctx.repo.getSetting('dashboard_password_hash') ?? '';
-  if (!hash) return password === ctx.config.defaultDashboardPassword;
+  if (!hash) return safeEqual(password, ctx.config.defaultDashboardPassword);
   return verifyPasswordAsync(password, hash);
 }
 

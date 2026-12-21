@@ -164,7 +164,17 @@ export async function runSmokeDist(options: SmokeOptions = {}): Promise<SmokeRes
       child.kill('SIGKILL');
       return failure(`server did not exit within ${shutdownTimeoutMs}ms of SIGTERM`);
     }
-    log('smoke: clean SIGTERM shutdown');
+    // Windows cannot deliver POSIX SIGTERM to a Node handler: `child.kill('SIGTERM')`
+    // terminates the process with signalCode SIGTERM. Treat that exact forced-stop as
+    // the platform's normal shutdown; every other non-zero exit/crash still fails.
+    const windowsForcedTermination =
+      process.platform === 'win32' && child.exitCode === null && child.signalCode === 'SIGTERM';
+    if (!windowsForcedTermination && (child.exitCode !== 0 || child.signalCode !== null)) {
+      return failure(
+        `server did not shut down cleanly after SIGTERM (code=${child.exitCode ?? 'none'}, signal=${child.signalCode ?? 'none'})`,
+      );
+    }
+    log(windowsForcedTermination ? 'smoke: Windows terminated the process after SIGTERM' : 'smoke: clean SIGTERM shutdown');
 
     return { status: 'passed', detail: 'health 200, /dashboard 302 → /login, clean SIGTERM' };
   } finally {

@@ -67,7 +67,7 @@ export function normalizeBody(
   surface: Surface,
   body: Json,
   model: ModelRow | null,
-  options: { countTokens?: boolean } = {},
+  options: { countTokens?: boolean; plain?: boolean } = {},
 ): NormalizedBody {
   const next: Json = { ...body };
   let changed = false;
@@ -83,7 +83,7 @@ export function normalizeBody(
   // C2: embeddings has no reasoning concept, so the reasoning hints below must never
   // rewrite (or drop) anything in an embeddings payload — those bodies are forwarded
   // byte-for-byte, like every other field the gateway does not own.
-  const reasonsOn = surface !== 'embeddings';
+  const reasonsOn = surface !== 'embeddings' && options.plain !== true;
   if (reasonsOn && model && model.reasoning.supported === false) {
     // Non-reasoning models: providers reject unknown reasoning hints. Only a key that
     // is actually present counts as a change (`undefined` is dropped by JSON anyway).
@@ -142,7 +142,7 @@ export function normalizeBody(
   }
 
   let usageInjected = false;
-  if (surface === 'chat' && options.countTokens !== true && body.stream === true) {
+  if (surface === 'chat' && options.plain !== true && options.countTokens !== true && body.stream === true) {
     const existing = asJson(body.stream_options);
     // G6: inject only when the client left `include_usage` unset; an explicit `false`
     // is the client's documented opt-out and must be forwarded unchanged (SPEC §2.5).

@@ -12,9 +12,24 @@ export interface ProviderForm {
   apiKey: string;
   priority: string;
   enabled: boolean;
+  headersText: string;
+  modelAliasesText: string;
+  maxConcurrency: string;
+  weight: string;
 }
 
-export const EMPTY_FORM: ProviderForm = { id: '', name: '', baseUrl: '', apiKey: '', priority: '0', enabled: true };
+export const EMPTY_FORM: ProviderForm = {
+  id: '',
+  name: '',
+  baseUrl: '',
+  apiKey: '',
+  priority: '0',
+  enabled: true,
+  headersText: '',
+  modelAliasesText: '{}',
+  maxConcurrency: '0',
+  weight: '1',
+};
 
 /** Mirrors `MAX_PROVIDER_PRIORITY` in `src/admin/util.ts`; the admin API rejects outliers. */
 export const PROVIDER_PRIORITY_MIN = 0;
@@ -28,6 +43,10 @@ export function toForm(provider: Provider): ProviderForm {
     apiKey: '',
     priority: String(provider.priority),
     enabled: provider.enabled,
+    headersText: '',
+    modelAliasesText: JSON.stringify(provider.modelAliases ?? {}, null, 2),
+    maxConcurrency: String(provider.maxConcurrency ?? 0),
+    weight: String(provider.weight ?? 1),
   };
 }
 
@@ -52,6 +71,25 @@ export function validate(draft: ProviderForm, editing: boolean): Record<string, 
     ) {
       next.priority = `Priority must be a whole number between ${PROVIDER_PRIORITY_MIN} and ${PROVIDER_PRIORITY_MAX}.`;
     }
+  }
+  const parseObject = (value: string): boolean => {
+    if (!value.trim()) return true;
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+    } catch {
+      return false;
+    }
+  };
+  if (!parseObject(draft.headersText)) next.headersText = 'Enter a JSON object of header names to values.';
+  if (!parseObject(draft.modelAliasesText)) next.modelAliasesText = 'Enter a JSON object of model aliases.';
+  const concurrency = Number(draft.maxConcurrency || '0');
+  if (!Number.isInteger(concurrency) || concurrency < 0 || concurrency > 1000) {
+    next.maxConcurrency = 'Concurrency must be a whole number between 0 and 1000.';
+  }
+  const weight = Number(draft.weight || '1');
+  if (!Number.isInteger(weight) || weight < 1 || weight > 100) {
+    next.weight = 'Weight must be a whole number between 1 and 100.';
   }
   return next;
 }

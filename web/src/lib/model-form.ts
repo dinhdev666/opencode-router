@@ -64,6 +64,11 @@ export function toggleValue(list: string[], value: string): string[] {
   return list.includes(value) ? list.filter((entry) => entry !== value) : [...list, value];
 }
 
+/** Keep stored values visible as selectable pills even when they are outside the new preset list. */
+export function optionsIncludingStored(base: readonly string[], stored: readonly string[]): string[] {
+  return [...base, ...stored.filter((value) => !base.includes(value))];
+}
+
 /**
  * Keeps the form consistent: the default effort must always be one of the supported
  * efforts, otherwise the `<select>` shows "Provider default" while a stale value is sent.

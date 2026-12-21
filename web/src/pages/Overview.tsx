@@ -1,5 +1,5 @@
-import { useMemo, useState, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { useMemo, type ReactNode } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Activity,
   ArrowUpRight,
@@ -28,6 +28,7 @@ import { SetupBanner } from '../components/SetupBanner';
 import { useReadiness, useRealtimeState } from '../lib/readiness';
 import { useDocumentTitle, useNow, useResource } from '../lib/hooks';
 import { api } from '../lib/api';
+import { isLive } from '../lib/realtime';
 import { isSuccessRatePlaceholder, successRateOf, successRateValue } from '../lib/stats-view';
 import { RelativeTime } from '../lib/relative-time.js';
 import {
@@ -73,7 +74,17 @@ export function OverviewPage(): ReactNode {
   useDocumentTitle('Overview · OpenCode Router');
   const { bootstrap } = useReadiness();
   const realtime = useRealtimeState();
-  const [windowKey, setWindowKey] = useState<StatsWindow>('24h');
+  const liveNow = useNow(5_000);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedWindow = searchParams.get('window');
+  const windowKey: StatsWindow = STATS_WINDOWS.includes(requestedWindow as StatsWindow)
+    ? (requestedWindow as StatsWindow)
+    : '24h';
+  const setWindowKey = (next: StatsWindow): void => {
+    const params = new URLSearchParams(searchParams);
+    params.set('window', next);
+    setSearchParams(params, { replace: true });
+  };
 
   const statsResource = useResource((signal) => api.stats(windowKey, signal), [windowKey], { pollMs: 5000 });
   // `/activity` is only a fallback for the feed: while SSE is healthy the poll is dead
@@ -96,7 +107,8 @@ export function OverviewPage(): ReactNode {
 
   const activeRequests = realtime.stats?.activeRequests ?? stats?.activeRequests ?? bootstrap?.activeRequests ?? 0;
   const totals = stats?.totals;
-  const requestsLast60s = realtime.stats?.requestsLast60s;
+  const requestsLast60s = realtime.stats?.requestsLast60s ?? stats?.requestsLast60s;
+  const realtimeLive = realtime.mode === 'sse' && isLive(realtime.stats, liveNow);
 
   const surfaceSlices = useMemo(
     () => (stats?.bySurface ?? []).map((entry) => ({ label: surfaceLabel(entry.surface), value: entry.requests })),
@@ -243,7 +255,7 @@ export function OverviewPage(): ReactNode {
           icon={<Gauge className="h-4 w-4" aria-hidden />}
           hint={`${formatNumber(requestsLast60s ?? 0)} requests in the last 60s`}
           tone={activeRequests > 0 ? 'ok' : 'neutral'}
-          live
+          live={realtimeLive}
           index={4}
         />
       </div>
@@ -526,7 +538,7 @@ function ProviderHealthBadge({
   cooldownUntil: number | null;
   successRate: number;
 }): ReactNode {
-  const now = useNow(1000);
+  const now = useNow(cooldownUntil && cooldownUntil > Date.now() ? 1000 : 0);
   if (cooldownUntil && cooldownUntil > now) {
     return <span className="pill pill-warn num">cooldown {formatCountdown(cooldownUntil, now)}</span>;
   }

@@ -28,6 +28,7 @@ import {
   EMPTY_FORM,
   buildPayload,
   formFromModel,
+  optionsIncludingStored,
   toggleValue,
   validateModelDraft,
   withEfforts,
@@ -639,7 +640,7 @@ export function ModelsPage(): ReactNode {
                 <div>
                   <p className="text-[11.5px] font-medium t-muted">Input modalities</p>
                   <TogglePills
-                    options={IO_MODALITIES}
+                    options={optionsIncludingStored(IO_MODALITIES, form.input)}
                     selected={form.input}
                     onToggle={(modality) => setForm({ ...form, input: toggleValue(form.input, modality) })}
                     keyPrefix="input"
@@ -648,7 +649,7 @@ export function ModelsPage(): ReactNode {
                 <div>
                   <p className="text-[11.5px] font-medium t-muted">Output modalities</p>
                   <TogglePills
-                    options={IO_MODALITIES}
+                    options={optionsIncludingStored(IO_MODALITIES, form.output)}
                     selected={form.output}
                     onToggle={(modality) => setForm({ ...form, output: toggleValue(form.output, modality) })}
                     keyPrefix="output"

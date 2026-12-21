@@ -97,9 +97,23 @@ export class KeyRateLimiter {
       if (refilled) this.buckets.delete(key);
     }
     while (this.buckets.size > this.maxTracked) {
-      const oldest = this.buckets.keys().next();
-      if (oldest.done === true) break;
-      this.buckets.delete(oldest.value);
+      let scanned = 0;
+      let bestKey: string | null = null;
+      let bestFilled = -1;
+      for (const [key, bucket] of this.buckets) {
+        if (scanned >= SWEEP_BUDGET) break;
+        scanned += 1;
+        const filled = Math.min(
+          bucket.capacity,
+          bucket.tokens + (Math.max(0, now - bucket.updatedAt) * bucket.capacity) / 60_000,
+        );
+        if (filled > bestFilled) {
+          bestFilled = filled;
+          bestKey = key;
+        }
+      }
+      if (bestKey === null) break;
+      this.buckets.delete(bestKey);
     }
   }
 }

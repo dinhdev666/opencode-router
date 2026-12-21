@@ -37,6 +37,10 @@ interface AttemptRecord {
 
 const attempts = new Map<string, AttemptRecord>();
 let globalAttempts: AttemptRecord = { count: 0, firstAt: 0 };
+/** Attempts whose scrypt verification is still running; counted by the limiter but not
+ * recorded as failures until the promise settles. */
+const inFlightByIp = new Map<string, number>();
+let inFlightGlobal = 0;
 
 const PUBLIC_ADMIN_ROUTES = new Set([
   'POST /admin/api/login',
@@ -48,6 +52,8 @@ const PUBLIC_ADMIN_ROUTES = new Set([
 export function resetLoginAttempts(): void {
   attempts.clear();
   globalAttempts = { count: 0, firstAt: 0 };
+  inFlightByIp.clear();
+  inFlightGlobal = 0;
 }
 
 /**
@@ -119,12 +125,47 @@ export function checkLoginRateLimit(ip: string): RateLimitHit | null {
   if (record && now - record.firstAt > LOGIN_WINDOW_MS) {
     attempts.delete(ip);
   } else {
-    const retryAfterMs = windowHit(record, now, LOGIN_MAX_ATTEMPTS);
+    const pending = inFlightByIp.get(ip) ?? 0;
+    const effective = record
+      ? { count: record.count + pending, firstAt: record.firstAt }
+      : pending > 0
+        ? { count: pending, firstAt: now }
+        : undefined;
+    const retryAfterMs = windowHit(effective, now, LOGIN_MAX_ATTEMPTS);
     if (retryAfterMs !== null) return { retryAfterMs, scope: 'ip' };
   }
-  const globalRetry = windowHit(globalAttempts, now, LOGIN_GLOBAL_MAX_ATTEMPTS);
+  const globalRecord =
+    globalAttempts.count > 0 || inFlightGlobal > 0
+      ? {
+          count: globalAttempts.count + inFlightGlobal,
+          firstAt: globalAttempts.count > 0 ? globalAttempts.firstAt : now,
+        }
+      : undefined;
+  const globalRetry = windowHit(globalRecord, now, LOGIN_GLOBAL_MAX_ATTEMPTS);
   if (globalRetry !== null) return { retryAfterMs: globalRetry, scope: 'global' };
   return null;
+}
+
+/**
+ * Atomically checks both limits and reserves one in-flight slot before the caller
+ * awaits scrypt. Without this reservation a burst reads the same stale failure count.
+ */
+export function reserveLoginAttempt(ip: string): RateLimitHit | null {
+  pruneAttempts();
+  const limited = checkLoginRateLimit(ip);
+  if (limited) return limited;
+  inFlightByIp.set(ip, (inFlightByIp.get(ip) ?? 0) + 1);
+  inFlightGlobal += 1;
+  return null;
+}
+
+/** Releases a reservation; failed verifications are then recorded as normal failures. */
+export function finishLoginAttempt(ip: string, failed: boolean): void {
+  const pending = inFlightByIp.get(ip) ?? 0;
+  if (pending <= 1) inFlightByIp.delete(ip);
+  else inFlightByIp.set(ip, pending - 1);
+  inFlightGlobal = Math.max(0, inFlightGlobal - 1);
+  if (failed) recordLoginFailure(ip);
 }
 
 export function recordLoginFailure(ip: string): void {
@@ -167,33 +208,34 @@ function isCrossSiteRequest(ctx: AppContext, request: FastifyRequest): boolean {
   if (typeof site === 'string' && site.trim().toLowerCase() === 'cross-site') return true;
 
   const originHeader = request.headers.origin;
-  const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
-  if (typeof origin !== 'string' || origin.length === 0) return false;
+  const originValue = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (typeof originValue !== 'string' || originValue.length === 0) return false;
 
-  let originHost: string;
+  let parsedOrigin: URL;
   try {
-    originHost = new URL(origin).host.toLowerCase();
+    parsedOrigin = new URL(originValue);
   } catch {
     // `Origin: null` (sandboxed frame, data: URL) and junk have no usable host.
     return true;
   }
-  if (originHost.length === 0) return true;
-  return originHost !== expectedHost(ctx, request);
+  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') return true;
+  return parsedOrigin.origin.toLowerCase() !== expectedOrigin(ctx, request);
 }
 
-function expectedHost(ctx: AppContext, request: FastifyRequest): string {
+function expectedOrigin(ctx: AppContext, request: FastifyRequest): string {
   const publicUrl = ctx.config.publicUrl;
   if (publicUrl) {
     try {
-      const host = new URL(publicUrl).host.toLowerCase();
-      if (host.length > 0) return host;
+      const origin = new URL(publicUrl).origin.toLowerCase();
+      if (origin !== 'null') return origin;
     } catch {
       /* fall back to the Host header */
     }
   }
   const hostHeader = request.headers.host;
   const host = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
-  return typeof host === 'string' ? host.toLowerCase() : '';
+  if (typeof host !== 'string' || host.length === 0) return '';
+  return `${request.protocol}://${host.toLowerCase()}`;
 }
 
 /** `onRequest` hook: rejects unauthenticated requests with `401 unauthorized`. */
@@ -248,12 +290,32 @@ export function registerAuthRoutes(scope: FastifyInstance, ctx: AppContext): voi
     if (!password) throw new HttpError(400, 'invalid_request', 'password is required');
     assertPasswordLength(password, 'password');
 
-    if (!(await verifyDashboardPasswordAsync(ctx, password))) {
-      recordLoginFailure(ip);
+    const reservation = reserveLoginAttempt(ip);
+    if (reservation) {
+      const seconds = Math.max(1, Math.ceil(reservation.retryAfterMs / 1000));
+      reply.header('retry-after', String(seconds));
+      await reply.status(429).send({
+        error: {
+          message: `Too many failed login attempts. Try again in ${seconds}s.`,
+          code: 'too_many_attempts',
+          retryAfter: seconds,
+        },
+      });
+      return;
+    }
+    let verified = false;
+    try {
+      verified = await verifyDashboardPasswordAsync(ctx, password);
+    } catch (error) {
+      finishLoginAttempt(ip, false);
+      throw error;
+    }
+    if (!verified) {
+      finishLoginAttempt(ip, true);
       audit(ctx, 'auth.login.failed', ip, `userAgent=${userAgent(request) ?? '-'}`, request);
       throw new HttpError(401, 'invalid_password', 'Invalid password');
     }
-
+    finishLoginAttempt(ip, false);
     attempts.delete(ip);
     const session = createSession(ctx, request);
     setSessionCookie(ctx, request, reply, session.id, session.expiresAt);

@@ -79,7 +79,7 @@ failure never lowers or shortens an active cooldown, and a non-cooling failure l
 `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON` and `PRAGMA busy_timeout = 5000`, so a second connection
 (dashboard, script or a second server on one data dir) waits for the write lock instead of surfacing
 `SQLITE_BUSY` as `500 internal_error`. `openDatabase` additionally stamps `PRAGMA user_version` with
-`SCHEMA_VERSION` (currently `4`, exported from the schema module and bumped on every migration) only when
+`SCHEMA_VERSION` (currently `5`, exported from the schema module and bumped on every migration) only when
 the file's version is lower (or absent), so the boot script stays lock-free for an already-initialized file
 and an older binary never downgrades the stamp of a file written by a newer build;
 `/admin/api/diagnostics` can therefore report a data file written by a different build, including that
@@ -96,12 +96,19 @@ empty means every model) to `api_keys`. A fresh file gets them from `CREATE TABL
 them through an idempotent `ALTER TABLE ... ADD COLUMN` guarded by `PRAGMA table_info(api_keys)`, which never
 re-stamps a file whose `user_version` is newer. Schema generation 4 adds nullable `expires_at INTEGER` (epoch
 ms; `NULL` means the key never expires) to `api_keys` through the same guarded migration.
+Schema generation 5 adds the long-window log archive/FTS tables, per-key daily/monthly quota columns and
+usage counters, provider routing-control columns (`headers`, `model_aliases`, `max_concurrency`, `weight`),
+upstream request correlation IDs, and the audit action/time index; all are additive and idempotent.
 
 Settings keys with defaults: `dashboard_password_hash`, `rotation_strategy` (`round-robin`),
 `max_retries` (`3`), `provider_cooldown_ms` (`60000`), `request_timeout_ms` (`600000`),
 `auto_sync_models` (`false`), `model_sync_interval_ms` (`10800000`), `log_retention_days` (`3`),
 `audit_retention_days` (`90`), `model_allow_unknown` (`false`), `upstream_user_agent` (`opencode-router/1.0`),
-`stream_idle_timeout_ms` (`120000`), `upstream_response_max_bytes` (`0`).
+`stream_idle_timeout_ms` (`120000`), `upstream_response_max_bytes` (`0`),
+`request_total_timeout_ms` (`900000`), `log_max_rows` (`0`), `rollup_retention_days` (`90`),
+`alert_min_severity` (`warn`),
+`alert_webhook_url`, `alert_webhook_secret`.
+`request_total_timeout_ms=0` disables the whole-request deadline.
 
 Legacy defaults: a stored setting row always wins over the default, so a database still holding a value
 this project used to ship as a default is migrated **once** at boot to the current default — audited as
@@ -256,11 +263,14 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
 | Route | Notes |
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI Chat Completions, stream + non-stream, tools, vision, `reasoning_effort` |
+| `POST /v1/completions` | Legacy OpenAI Completions pass-through (plain JSON/SSE; no chat-only option injection) |
 | `POST /v1/responses` | OpenAI Responses API, stream + non-stream |
 | `POST /v1/responses/input_tokens` | pass-through token counter for the Responses surface |
 | `POST /v1/messages` | Anthropic Messages, stream + non-stream |
 | `POST /v1/messages/count_tokens` | pass-through |
 | `POST /v1/embeddings` | OpenAI Embeddings, buffered pass-through (see §2.1a) |
+| `POST /v1/moderations` | OpenAI Moderations buffered pass-through |
+| `POST /v1/images/generations` | OpenAI Images generations buffered pass-through |
 | `GET /v1/models` | OpenAI list built from enabled DB models (see §2.4); the Anthropic list shape when the request carries `anthropic-version` |
 | `GET /v1/models/:id` | single model or `404 model_not_found` (Anthropic model object with `anthropic-version`) |
 | `ALL /v1`, `ALL /v1/*` | authenticated catch-all for unknown endpoints (see § Auth) |
@@ -720,13 +730,13 @@ errors are masked as `invalid_request` where the admin scope owns them.
   `buildDiagnostics()` remains for startup/tests.
 
 **Providers**
-- `GET /admin/api/providers` → `{providers:[{id,name,baseUrl,apiKeyMasked,hasApiKey,enabled,priority,status,cooldownUntil,lastError,lastCheckedAt,lastLatencyMs,successCount,failureCount,createdAt,updatedAt}]}` (never return the raw key).
+- `GET /admin/api/providers` → `{providers:[{id,name,baseUrl,apiKeyMasked,hasApiKey,enabled,priority,status,cooldownUntil,lastError,lastCheckedAt,lastLatencyMs,successCount,failureCount,createdAt,updatedAt,headerNames,modelAliases,maxConcurrency,weight}]}` (never return raw keys or custom header values).
   `apiKeyMasked` reveals at most 4 characters and is `****` for keys shorter than 12 characters.
-- `POST /admin/api/providers {id?, name, baseUrl, apiKey, enabled?, priority?}` → `{provider}` (validate: name and baseUrl required, baseUrl must start with http:// or https://, apiKey required; `id`/`name`/`baseUrl` reject control characters, `baseUrl` rejects userinfo; shared caps: `id` ≤ 64 chars, `name` ≤ 120 chars, `baseUrl` ≤ 2000 chars and `priority` an integer `0`…`10000`).
+- `POST /admin/api/providers {id?, name, baseUrl, apiKey, enabled?, priority?, headers?, modelAliases?, maxConcurrency?, weight?}` → `{provider}` (validate: name and baseUrl required, baseUrl must start with http:// or https://, apiKey required; `id`/`name`/`baseUrl` reject control characters, `baseUrl` rejects userinfo; shared caps: `id` ≤ 64 chars, `name` ≤ 120 chars, `baseUrl` ≤ 2000 chars and `priority` an integer `0`…`10000`; custom headers reject reserved/hop-by-hop names and non-printable-ASCII values; aliases map model ids; concurrency is 0…1000; weight is 1…100).
   `apiKey` must additionally be a non-empty printable ASCII string (`0x20`–`0x7E`) of at most 4096 characters (control
   characters, NUL/CR/LF and other byte ranges that would make an HTTP header value invalid are rejected with
   `400 invalid_request`, without echoing the submitted value).
-- `PATCH /admin/api/providers/:id {name?, baseUrl?, apiKey?, enabled?, priority?}` → `{provider}`.
+- `PATCH /admin/api/providers/:id {name?, baseUrl?, apiKey?, enabled?, priority?, headers?, modelAliases?, maxConcurrency?, weight?}` → `{provider}`.
   Changing `baseUrl`, `apiKey` or `enabled` resets `status='unknown'` and `cooldownUntil=null`.
 - `DELETE /admin/api/providers/:id` → `{ok:true, modelsRemoved}` — the provider's **synced** models are removed
   (`modelsRemoved` counts only those), a manual model that referenced the provider survives with its
@@ -734,6 +744,7 @@ errors are masked as `invalid_request` where the admin scope owns them.
   cleared, all in the same transaction. The delete also bumps the process config generation, so a model sync
   that was probing this provider concurrently aborts with `409 config_changed` instead of resurrecting rows.
 - `POST /admin/api/providers/:id/test` → `{ok, status, latencyMs, models:number, error:null|string}` (GET `{baseUrl}/models`).
+- `POST /admin/api/providers/:id/test-model {model}` and `POST /admin/api/providers/test-model {baseUrl, apiKey?, id?, model}` → `{ok, status, latencyMs, error, kind}`; sends one minimal non-streaming `/chat/completions` request (model-level 4xx does not cool the provider).
   A failed test updates the provider's status/failure counters/`lastError` and emits `provider:update`,
   exactly like a gateway failure. The detailed upstream error text kept for the server log is scrubbed of
   the provider credential (A-05 policy), so a provider echoing the request cannot leak its key into a log
@@ -843,7 +854,7 @@ errors are masked as `invalid_request` where the admin scope owns them.
   128 entries, or more than 32 unknown/ignored keys (or over 1024 ignored-key characters total), is
   `413 payload_too_large` so a huge unrecognized object is never materialized or echoed.
 - `POST /admin/api/settings/password {currentPassword, newPassword}` → `{ok:true}` (`400` wrong current,
-  `400` when shorter than 4 chars); invalidates all other sessions. Wrong `currentPassword` values share the
+  `400` when shorter than 8 chars or equal to the shipped default); invalidates all other sessions. Wrong `currentPassword` values share the
   per-session transfer limiter: the 11th failure within 5 minutes answers `429 too_many_attempts` with
   `Retry-After`, failures are audited as `settings.password.denied` (the throttled rejection as
   `settings.password.throttled`) and a success clears that session's bucket.
@@ -858,6 +869,11 @@ errors are masked as `invalid_request` where the admin scope owns them.
   `cache-control: no-store`). The file is written `0600` and re-`chmod`ed to `0600` afterwards, because the
   `mode` option only applies when the file is created. Gateway key hashes are sha256 of the plaintext, so
   existing keys keep working.
+- `POST /admin/api/alerts/test` → `{ok:true}` sends a signed test payload to the configured alert webhook;
+  `400 invalid_request` when no webhook URL is configured. Webhook settings are `alert_webhook_url`,
+  `alert_webhook_secret` and `alert_min_severity`; payloads contain sanitized metadata only and are
+  HMAC-SHA256 signed in `x-opencode-router-signature` when a secret is set. The GET settings view never
+  returns the webhook secret, only `alertWebhookSecretSet`.
 - `GET /admin/api/audit?limit&offset&action&actor&since&until` → `{items, total, limit, offset}`.
   `limit` is `1..500` (default `100`) and `offset` `0..1000000` (default `0`), both strict integers; a repeated
   filter parameter or an out-of-range value is `400 invalid_request`. `action` is a literal **prefix** match
@@ -872,7 +888,7 @@ errors are masked as `invalid_request` where the admin scope owns them.
   records. Both set an attachment `content-disposition` with an `opencode-router-audit-<stamp>` filename and
   audit the export as `audit.export` with the format/row/total counts (no exported secrets beyond what the
   audit row already contains).
-- `POST /admin/api/settings/export {password}` → JSON snapshot download (headers
+- `POST /admin/api/settings/export {password, encrypt?}` → JSON snapshot download (headers
   `content-type: application/json`, `content-disposition: attachment; filename="opencode-router-settings-<stamp>.json"`,
   `cache-control: no-store`). The snapshot is
   `{kind:'opencode-router.settings', version:1, exportedAt, app:{name,version}, settings, providers, models, apiKeys}`:
@@ -885,6 +901,12 @@ errors are masked as `invalid_request` where the admin scope owns them.
   `429 too_many_attempts` (with `Retry-After`) on both transfer routes, so the endpoints cannot be used as a
   password oracle; the bucket is the same per-session limiter `POST /admin/api/settings/password` uses and a
   success clears it; the action is audited as `settings.export`.
+  With `encrypt:true` the response is an AES-256-GCM envelope
+  `{kind:'opencode-router.settings.encrypted', version:1, kdf:{name:'scrypt',N,r,p,salt}, cipher:'aes-256-gcm', iv, tag, data}`
+  whose key is derived from the dashboard password; `import` accepts either the plain snapshot or this
+  envelope (decrypting it with the supplied password) and rejects tampering/wrong passwords with 400.
+  Export refuses configurations exceeding the import caps or the 16 MiB body ceiling with
+  `413 payload_too_large` instead of producing a backup its own import would reject.
 - `POST /admin/api/settings/import {password, data}` where `data` is such a snapshot → `{ok:true,
   imported:{settings,providers,models,apiKeys}, sessionsRevoked}`. The whole configuration is replaced in
   one transaction (`Repo.restoreSnapshot`); logs, audit rows and the signing secret are untouched. Unknown
@@ -917,6 +939,10 @@ errors are masked as `invalid_request` where the admin scope owns them.
   the route it mirrors; a snapshot written before generation 3 may omit the two key-limit fields, which then
   restore as `0` (unlimited) and `[]` (every model); a snapshot that omits `expiresAt` restores as
   never-expiring, while an explicitly past expiry is preserved (it only makes the key unusable at auth time).
+  Snapshot keys also carry `dailyRequestLimit`, `dailyTokenLimit` and `monthlyTokenLimit` (all `0` when
+  omitted by an older snapshot); providers carry optional `headers`, `modelAliases`, `maxConcurrency` and
+  `weight`. Synced models must reference a provider present in the snapshot and enabled keys must not also
+  carry `revokedAt`.
   The admin-internal bookkeeping keys an export writes (`models_synced_at`,
   `models_sync_provider_id`) are accepted so a snapshot always re-imports. A successful import also invalidates the stats TTL cache and the SSE heartbeat memo, resets
   the round-robin rotation cursor and drops the transfer rate-limit buckets, so no derived process state keeps
@@ -1124,6 +1150,36 @@ shared `src/gateway/security-headers.ts` helper, so a proxied response cannot ca
 than the shell. `/admin/api/*` responses also
 carry `cache-control: no-store`; the SSE `/admin/api/events` route writes its own headers through `raw.writeHead`
 and is unaffected.
+
+### Operational extensions (schema generation 5)
+
+- **Key quotas and usage**: `api_keys` carries `daily_request_limit`, `daily_token_limit` and
+  `monthly_token_limit` (`0` = unlimited). Requests and tokens are accumulated per UTC day/month in
+  `api_key_usage`; pre-auth rejects exhausted request/token quotas with `429 quota_exceeded` and a
+  `Retry-After` until the period resets. `GET /admin/api/keys` includes current `usage.day`/`usage.month`.
+- **Long-window analytics**: retention archives raw rows into `request_logs_archive` before deleting them;
+  `request_logs_all` unions raw + archive for stats so 7d/30d windows survive the 3-day raw retention.
+  `rollup_retention_days` (default 90) bounds the archive. When the runtime SQLite provides FTS5, an optional
+  index accelerates log model/provider/key/error search; runtimes without FTS5 (some Linux builds) fall back
+  to LIKE without failing boot. Log export accepts `format=ndjson` for streaming pages without the 500-row cap.
+- **Gateway reliability**: provider rows support validated custom `headers`, `modelAliases`,
+  `maxConcurrency` (in-flight bulkhead, 0 = unlimited) and `weight`; rotation also supports `health`.
+  `prompt_cache_key` or `x-opencode-router-sticky` pins a request to the last healthy provider for a bounded
+  TTL. `request_total_timeout_ms` bounds all attempts; provider generation smoke tests use
+  `/providers/:id/test-model` (and draft `/providers/test-model`) with minimal non-streaming requests.
+  Legacy `/v1/completions`, buffered `/v1/moderations` and `/v1/images/generations` are pass-throughs.
+- **Observability and operations**: upstream `x-request-id`/`request-id` values are persisted on attempts and
+  request logs (CSV includes `upstreamRequestId`); `/metrics` adds process-lifetime request/token/attempt
+  counters and a request-duration histogram; `/ready` reports readiness/draining. Provider transitions and
+  all-providers-failed events can call an opt-in HMAC-signed webhook (`alert_webhook_url`,
+  `alert_webhook_secret`, `alert_min_severity`); `POST /admin/api/alerts/test` sends a test payload.
+- **Backup/restore**: `POST /admin/api/settings/export {password, encrypt:true}` emits an AES-256-GCM
+  envelope whose scrypt-derived key comes from the dashboard password; import decrypts it. Export refuses
+  snapshots over the import count/16 MiB caps with `413 payload_too_large`. `pnpm backup` runs
+  `VACUUM INTO` + `PRAGMA integrity_check`, prints size/SHA-256 and keeps the newest 14 copies.
+- **CI supply chain**: external GitHub Actions are pinned to full commit SHAs (enforced by
+  `pnpm check:workflows`), the Node base image is digest-pinned, `pnpm audit --prod --audit-level=high` runs
+  in CI, and the optional `Browser UI smoke` job runs the screenshot harness only on manual dispatch.
 
 ## 5. Verification requirements
 - `pnpm typecheck` clean (server, dashboard, `tests/**` + `scripts/**` via `tsconfig.test.json`),
