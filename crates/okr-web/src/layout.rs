@@ -313,7 +313,7 @@ pub fn Sidebar(#[prop(into)] mobile_open: Signal<bool>, on_close: Callback<()>) 
         let version = bootstrap
             .as_ref()
             .map(|b| b.version.clone())
-            .unwrap_or_else(|| "1.0.0".into());
+            .unwrap_or_else(|| "2.0.0".into());
         let pathname = location.pathname.get();
         let port = web_sys::window()
             .map(|w| {

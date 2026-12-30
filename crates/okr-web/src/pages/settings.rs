@@ -1454,7 +1454,7 @@ pub fn SettingsPage() -> impl IntoView {
                         let data = resource.data.get();
                         let b = bootstrap.get();
                         let c = counts.get();
-                        let version = data.as_ref().map(|d| d.version.clone()).or_else(|| b.as_ref().map(|b| b.version.clone())).unwrap_or_else(|| "1.0.0".into());
+                        let version = data.as_ref().map(|d| d.version.clone()).or_else(|| b.as_ref().map(|b| b.version.clone())).unwrap_or_else(|| "2.0.0".into());
                         let uptime = data.as_ref().map(|d| d.uptime_ms).or_else(|| b.as_ref().map(|b| b.uptime_ms)).unwrap_or(0.0);
                         let started = b.as_ref().map(|b| b.started_at).unwrap_or(0.0);
                         let active = b.as_ref().map(|b| b.active_requests as f64).unwrap_or(0.0);

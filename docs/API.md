@@ -315,7 +315,7 @@ request (successes and rejections alike).
 ## `GET /health`
 
 ```json
-{"status":"ok","name":"OpenCode Router","version":"1.0.0","uptimeMs":86400000,
+{"status":"ok","name":"OpenCode Router","version":"2.0.0","uptimeMs":86400000,
  "startedAt":1765000000000,"providers":1,"models":12,"apiKeys":true}
 ```
 
