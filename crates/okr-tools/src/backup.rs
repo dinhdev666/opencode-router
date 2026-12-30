@@ -143,11 +143,15 @@ mod tests {
         assert!(first
             .path
             .contains("opencode-router-2026-12-30T09-26-12-000Z.db"));
-        let conn = Connection::open(&first.path).unwrap();
-        let name: String = conn
-            .query_row("SELECT name FROM t", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(name, "alpha");
+        {
+            let conn = Connection::open(&first.path).unwrap();
+            let name: String = conn
+                .query_row("SELECT name FROM t", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(name, "alpha");
+            // Close the SQLite handle before rotation: Windows refuses to unlink an open
+            // file, while Unix would silently unlink it and hide the test gap.
+        }
 
         let second = backup_database(
             &db_path,
