@@ -88,25 +88,12 @@ pub fn seed_defaults(state: &AdminState) -> AdminResult<()> {
             Some("Default dashboard password hashed at first boot"),
         );
     }
-    let seeded: &[(&str, &str)] = &[
-        ("rotation_strategy", "round-robin"),
-        ("max_retries", "3"),
-        ("provider_cooldown_ms", "60000"),
-        ("request_timeout_ms", "600000"),
-        ("request_total_timeout_ms", "900000"),
-        ("auto_sync_models", DEFAULT_AUTO_SYNC_MODELS),
-        ("model_sync_interval_ms", DEFAULT_MODEL_SYNC_INTERVAL_MS),
-        ("log_retention_days", DEFAULT_LOG_RETENTION_DAYS),
-        ("log_max_rows", "0"),
-        ("rollup_retention_days", "90"),
-        ("model_allow_unknown", "false"),
-        ("alert_webhook_url", ""),
-        ("alert_webhook_secret", ""),
-        ("alert_min_severity", "warn"),
-    ];
-    for (key, value) in seeded {
-        if repo.get_setting(key).or500()?.is_none() {
-            repo.set_setting(key, value).or500()?;
+    for (key, value) in default_settings() {
+        if key == "dashboard_password_hash" {
+            continue;
+        }
+        if repo.get_stored_setting(&key).or500()?.is_none() {
+            repo.set_setting(&key, &value).or500()?;
         }
     }
     migrate_legacy_defaults(state)?;
@@ -131,8 +118,12 @@ pub fn prune_logs(state: &AdminState) -> AdminResult<i64> {
     repo.delete_audit_before(now - audit_days * DAY_MS)
         .or500()?;
     let cutoff = now - log_days * DAY_MS;
-    repo.archive_logs_before(cutoff).or500()?;
-    let time_removed = repo.delete_logs_before(cutoff).or500()?;
+    let time_removed = repo
+        .transaction(|repo| {
+            repo.archive_logs_before(cutoff)?;
+            repo.delete_logs_before(cutoff)
+        })
+        .or500()?;
     let rollup_days = retention_days(state, "rollup_retention_days", 90);
     repo.delete_archived_before(now - rollup_days * DAY_MS)
         .or500()?;

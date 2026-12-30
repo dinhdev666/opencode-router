@@ -20,6 +20,7 @@ use okr_core::errors::{unknown_endpoint_message, ApiError, ErrorType};
 use okr_core::models::MAX_MODEL_ID_CHARS;
 use okr_core::types::{now_ms, ApiKeyRow, ModelRow, Surface};
 use serde_json::{json, Map, Value};
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -140,17 +141,21 @@ fn client_ip(extensions: &http::Extensions, headers: &HeaderMap, state: &Gateway
     {
         return addr.ip().to_string();
     }
-    // Fall back to the first X-Forwarded-For hop only when TRUST_PROXY is enabled.
-    let trust = match &state.config.trust_proxy {
-        okr_core::config::TrustProxySetting::Bool(value) => *value,
-        okr_core::config::TrustProxySetting::List(_) => false,
-    };
-    if trust {
-        if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = forwarded.split(',').next() {
-                let trimmed = first.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
+    // Fall back to the rightmost valid X-Forwarded-For hop only when TRUST_PROXY is enabled:
+    // proxies append the peer they saw, so the left of the list is client-controlled.
+    if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for candidate in forwarded.rsplit(',') {
+            let Ok(ip) = candidate.trim().parse::<IpAddr>() else {
+                continue;
+            };
+            match &state.config.trust_proxy {
+                okr_core::config::TrustProxySetting::Bool(false) => break,
+                okr_core::config::TrustProxySetting::Bool(true) => return ip.to_string(),
+                okr_core::config::TrustProxySetting::List(entries) => {
+                    if entries.iter().any(|entry| trusted_entry_matches(ip, entry)) {
+                        continue;
+                    }
+                    return ip.to_string();
                 }
             }
         }
@@ -193,11 +198,62 @@ fn known_methods_for(path: &str) -> Option<&'static [&'static str]> {
         | "/v1/messages/count_tokens"
         | "/v1/embeddings"
         | "/v1/moderations"
-        | "/v1/images/generations" => Some(&["POST"]),
+        | "/v1/images/generations"
+        | "/v1/audio/speech"
+        | "/v1/audio/transcriptions"
+        | "/v1/audio/translations" => Some(&["POST"]),
         "/v1/models" => Some(&["GET", "HEAD"]),
         _ if path.starts_with("/v1/models/") => Some(&["GET", "HEAD"]),
         _ => None,
     }
+}
+
+fn route_surface_name(path: &str) -> &'static str {
+    match path {
+        "/v1/chat/completions"
+        | "/v1/completions"
+        | "/v1/moderations"
+        | "/v1/images/generations"
+        | "/v1/audio/speech"
+        | "/v1/audio/transcriptions"
+        | "/v1/audio/translations" => "chat",
+        "/v1/responses" | "/v1/responses/input_tokens" => "responses",
+        "/v1/messages" | "/v1/messages/count_tokens" => "messages",
+        "/v1/embeddings" => "embeddings",
+        "/v1/models" => "models",
+        _ if path.starts_with("/v1/models/") => "models",
+        _ => "chat",
+    }
+}
+
+fn key_ip_allowed(key: &ApiKeyRow, client_ip: &str) -> bool {
+    if key.allowed_cidrs.is_empty() {
+        return true;
+    }
+    let Ok(ip) = client_ip.parse::<IpAddr>() else {
+        return false;
+    };
+    key.allowed_cidrs.iter().any(|raw| {
+        let trimmed = raw.trim();
+        if let Ok(net) = trimmed.parse::<ipnet::IpNet>() {
+            net.contains(&ip)
+        } else if let Ok(single) = trimmed.parse::<IpAddr>() {
+            single == ip
+        } else {
+            false
+        }
+    })
+}
+
+fn trusted_entry_matches(ip: IpAddr, entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if let Ok(parsed) = trimmed.parse::<IpAddr>() {
+        return parsed == ip;
+    }
+    if let Ok(net) = trimmed.parse::<ipnet::IpNet>() {
+        return net.contains(&ip);
+    }
+    false
 }
 
 /// Percent-decodes the path parameter the way the TS router (find-my-way) decodes
@@ -571,12 +627,50 @@ pub async fn gateway_dispatch(
     };
     request_state.key = Some(key.clone());
 
+    if !key_ip_allowed(&key, &client_ip) {
+        let error = ApiError::new(
+            ErrorType::PermissionError,
+            format!("This API key is not allowed to be used from IP address \"{client_ip}\"."),
+            Some("ip_not_allowed".to_string()),
+            None,
+            Some(403),
+        );
+        error_log_row(&state, &mut request_state, surface, &error, true, None);
+        let mut response = error_response(&error, surface, &request_state.request_id, Vec::new());
+        apply_common_headers(&state, &headers, &mut response);
+        return attach_guards(response, guards);
+    }
+    if !key.allowed_surfaces.is_empty() {
+        let route_surface = route_surface_name(&path);
+        if !key
+            .allowed_surfaces
+            .iter()
+            .any(|allowed| allowed.trim() == route_surface)
+        {
+            let error = ApiError::new(
+                ErrorType::PermissionError,
+                format!("This API key is not allowed to use the {route_surface} surface."),
+                Some("surface_not_allowed".to_string()),
+                None,
+                Some(403),
+            );
+            error_log_row(&state, &mut request_state, surface, &error, true, None);
+            let mut response =
+                error_response(&error, surface, &request_state.request_id, Vec::new());
+            apply_common_headers(&state, &headers, &mut response);
+            return attach_guards(response, guards);
+        }
+    }
+
     // C3: per-key request budget before body parsing.
     let budget = {
         let mut limiter = state.key_limiter.lock().unwrap_or_else(|e| e.into_inner());
         limiter.consume(&key.id, key.rate_limit_rpm)
     };
     if !budget.allowed {
+        state
+            .alerts
+            .key_rate_limited(&key.id, &key.name, budget.retry_after_seconds);
         let error = ApiError::new(
             ErrorType::RateLimitError,
             format!(
@@ -600,6 +694,9 @@ pub async fn gateway_dispatch(
 
     match check_key_quota(&state, &key) {
         Ok(Some((period, retry_after_seconds))) => {
+            state
+                .alerts
+                .key_quota_exhausted(&key.id, &key.name, period, retry_after_seconds);
             let error = ApiError::new(
                 ErrorType::RateLimitError,
                 format!("The {period} quota for this API key is exhausted. Retry in {retry_after_seconds}s."),

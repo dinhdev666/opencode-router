@@ -38,9 +38,9 @@ impl ApiError {
 }
 
 thread_local! {
-    static UNAUTHORIZED: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+    static UNAUTHORIZED: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     static SUSPENDED: Cell<bool> = const { Cell::new(false) };
-    static SUSPENDED_SIGNAL: RefCell<Option<RwSignal<bool>>> = RefCell::new(None);
+    static SUSPENDED_SIGNAL: RefCell<Option<RwSignal<bool>>> = const { RefCell::new(None) };
 }
 
 pub fn set_unauthorized_handler(handler: Option<Rc<dyn Fn()>>) {
@@ -409,6 +409,11 @@ fn parse_diagnostics(payload: &Value) -> Option<DiagnosticsResponse> {
                 .map(|s| s.to_string()),
             next_sync_in_ms: num(scheduler, "nextSyncInMs"),
             last_recovery_at: num(scheduler, "lastRecoveryAt"),
+            last_backup_at: num(scheduler, "lastBackupAt"),
+            last_backup_error: scheduler
+                .get("lastBackupError")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
         },
         storage: DiagnosticsStorage {
             db_path: storage

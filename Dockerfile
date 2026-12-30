@@ -7,8 +7,11 @@
 #              the release binaries and the static dashboard (web/dist)
 #   runtime  → slim Debian with CA certs, non-root uid 1000, /data volume, port 20125
 
+# Base images are pinned to multi-arch index digests so a retagged upstream image
+# cannot silently change what ships. Update the digest together with the SHA-256
+# constants below (also mirrored in the workflow env) when upgrading.
 # --------------------------------------------------------------------------- builder
-FROM rust:1-bookworm AS builder
+FROM rust:1-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS builder
 WORKDIR /app
 
 ARG TARGETARCH
@@ -26,22 +29,25 @@ RUN rustup show \
  && rustup target add wasm32-unknown-unknown
 
 # Pinned Tailwind standalone CLI (no Node). The asset name follows TARGETARCH so the
-# same Dockerfile builds linux/amd64 and linux/arm64.
+# same Dockerfile builds linux/amd64 and linux/arm64; the download must match the
+# release's published SHA-256 before it is installed.
 RUN case "$TARGETARCH" in \
-      amd64) TAILWIND_ARCH=x64 ;; \
-      arm64) TAILWIND_ARCH=arm64 ;; \
+      amd64) TAILWIND_ARCH=x64; TAILWIND_SHA256=bc34c301b080b6e6b98ed24118419833f966f6f347e556945d6557d36a44a56e ;; \
+      arm64) TAILWIND_ARCH=arm64; TAILWIND_SHA256=314941f5f6e143e74e740c587ad1fbaaede5462572dd330bbe0937e611e966db ;; \
       *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
  && curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-${TAILWIND_ARCH}" -o /usr/local/bin/tailwindcss \
+ && echo "${TAILWIND_SHA256}  /usr/local/bin/tailwindcss" | sha256sum -c - \
  && chmod +x /usr/local/bin/tailwindcss
 
 # Prebuilt Trunk (per target arch) keeps the arm64 build from compiling Trunk under QEMU.
 RUN case "$TARGETARCH" in \
-      amd64) TRUNK_ARCH=x86_64 ;; \
-      arm64) TRUNK_ARCH=aarch64 ;; \
+      amd64) TRUNK_ARCH=x86_64; TRUNK_SHA256=755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797 ;; \
+      arm64) TRUNK_ARCH=aarch64; TRUNK_SHA256=daa2bc863f4efd682f0b7497f7e2f798072e36d76a127993b5a8c37eba6fb67f ;; \
       *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
  && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${TRUNK_ARCH}-unknown-linux-gnu.tar.gz" -o /tmp/trunk.tar.gz \
+ && echo "${TRUNK_SHA256}  /tmp/trunk.tar.gz" | sha256sum -c - \
  && tar -xzf /tmp/trunk.tar.gz -C /usr/local/bin trunk \
  && chmod +x /usr/local/bin/trunk \
  && rm /tmp/trunk.tar.gz
@@ -52,7 +58,7 @@ RUN cargo build --release --bin okr --bin okr-tools \
  && trunk build --release --config crates/okr-web/Trunk.toml
 
 # --------------------------------------------------------------------------- runtime
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \

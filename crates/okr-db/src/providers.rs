@@ -111,31 +111,32 @@ impl Repo {
         id: &str,
         patch: &ProviderPatch,
     ) -> Result<Option<ProviderRow>, DbError> {
-        let Some(current) = self.get_provider(id)? else {
-            return Ok(None);
-        };
-        let name = patch.name.clone().unwrap_or(current.name);
-        let base_url = patch.base_url.clone().unwrap_or(current.base_url);
-        let api_key = patch.api_key.clone().unwrap_or(current.api_key);
-        let enabled = patch.enabled.unwrap_or(current.enabled);
-        let priority = patch.priority.unwrap_or(current.priority);
-        let status = patch.status.unwrap_or(current.status);
-        let cooldown_until = match patch.cooldown_until {
-            Some(value) => value,
-            None => current.cooldown_until,
-        };
-        let last_error = match &patch.last_error {
-            Some(value) => value.clone(),
-            None => current.last_error,
-        };
-        let headers = serde_json::to_string(&patch.headers.clone().unwrap_or(current.headers))?;
-        let aliases =
-            serde_json::to_string(&patch.model_aliases.clone().unwrap_or(current.model_aliases))?;
-        let max_concurrency = patch.max_concurrency.unwrap_or(current.max_concurrency);
-        let weight = patch.weight.unwrap_or(current.weight);
-        let updated_at = now_ms();
-        {
-            let conn = self.lock();
+        self.transaction(|repo| {
+            let Some(current) = repo.get_provider(id)? else {
+                return Ok(None);
+            };
+            let name = patch.name.clone().unwrap_or(current.name);
+            let base_url = patch.base_url.clone().unwrap_or(current.base_url);
+            let api_key = patch.api_key.clone().unwrap_or(current.api_key);
+            let enabled = patch.enabled.unwrap_or(current.enabled);
+            let priority = patch.priority.unwrap_or(current.priority);
+            let status = patch.status.unwrap_or(current.status);
+            let cooldown_until = match patch.cooldown_until {
+                Some(value) => value,
+                None => current.cooldown_until,
+            };
+            let last_error = match &patch.last_error {
+                Some(value) => value.clone(),
+                None => current.last_error,
+            };
+            let headers = serde_json::to_string(&patch.headers.clone().unwrap_or(current.headers))?;
+            let aliases = serde_json::to_string(
+                &patch.model_aliases.clone().unwrap_or(current.model_aliases),
+            )?;
+            let max_concurrency = patch.max_concurrency.unwrap_or(current.max_concurrency);
+            let weight = patch.weight.unwrap_or(current.weight);
+            let updated_at = now_ms();
+            let conn = repo.lock();
             conn.execute(
                 "UPDATE providers SET name=?, base_url=?, api_key=?, enabled=?, priority=?, status=?,\n           cooldown_until=?, last_error=?, updated_at=?, headers=?, model_aliases=?, max_concurrency=?, weight=?\n         WHERE id=?",
                 params![
@@ -155,8 +156,9 @@ impl Repo {
                     id,
                 ],
             )?;
-        }
-        self.get_provider(id)
+            drop(conn);
+            repo.get_provider(id)
+        })
     }
 
     pub fn delete_provider(&self, id: &str) -> Result<bool, DbError> {

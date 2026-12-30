@@ -1,5 +1,6 @@
 //! Shared gateway state, repository/event/alert seams and request metadata.
 
+use crate::cache::ResponseCache;
 use crate::limits::ProviderSlots;
 use crate::rotation::RotationCursor;
 use crate::throttle::{IpFailureThrottle, KeyRateLimiter};
@@ -91,10 +92,21 @@ pub trait GatewayEvents: Send + Sync {
 pub trait GatewayAlerts: Send + Sync {
     fn provider_event(&self, _event: &ProviderEvent) {}
     fn all_providers_failed(&self, _status: u16, _message: &str) {}
+    fn key_quota_exhausted(
+        &self,
+        _key_id: &str,
+        _key_name: &str,
+        _period: &str,
+        _retry_after_seconds: i64,
+    ) {
+    }
+    fn key_rate_limited(&self, _key_id: &str, _key_name: &str, _retry_after_seconds: i64) {}
+    fn provider_rate_limited(&self, _provider_id: &str, _provider_name: &str, _status: i64) {}
 }
 
 pub trait GatewayMetrics: Send + Sync {
     fn record_request(&self, _log: &RequestLogRow) {}
+    fn record_cache_hit(&self) {}
 }
 
 #[derive(Default)]
@@ -136,6 +148,7 @@ pub struct GatewayState {
     pub touch_cache: Arc<Mutex<HashMap<String, i64>>>,
     pub rotation: Arc<Mutex<RotationCursor>>,
     pub affinity: Arc<Mutex<AffinityState>>,
+    pub response_cache: Arc<Mutex<ResponseCache>>,
     pub provider_slots: Arc<ProviderSlots>,
     pub started_at: i64,
 }
@@ -160,6 +173,7 @@ impl GatewayState {
             touch_cache: Arc::new(Mutex::new(HashMap::new())),
             rotation: Arc::new(Mutex::new(RotationCursor::default())),
             affinity: Arc::new(Mutex::new(AffinityState::default())),
+            response_cache: Arc::new(Mutex::new(ResponseCache::default())),
             provider_slots: Arc::new(ProviderSlots::default()),
             started_at: now_ms(),
         }
@@ -194,7 +208,7 @@ pub struct GatewayRequestState {
     pub started_at: i64,
     pub key: Option<ApiKeyRow>,
     pub logged: bool,
-    pub raw_body: Option<Vec<u8>>,
+    pub raw_body: Option<Arc<Vec<u8>>>,
     pub client_ip: Option<String>,
     pub user_agent: Option<String>,
 }

@@ -84,6 +84,26 @@ fn commit_self_test_and_invert_cli() {
 }
 
 #[test]
+fn check_workflows_cli_passes_on_workspace() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let output = bin()
+        .args(["check-workflows"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Workflow action pins: all external actions use full commit SHAs."),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn semver_cli() {
     assert!(bin()
         .args(["strict-semver", "1.2.3-rc.1"])

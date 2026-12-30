@@ -1,5 +1,6 @@
 use crate::harness::{
-    port_from_env, resolve_okr_bin, sleep_ms, stop_child, truncate_chars, wait_for_http_ok, TempDir,
+    assert_port_free, port_from_env, resolve_okr_bin, sleep_ms, stop_child, truncate_chars,
+    wait_for_http_ok, ChildLogs, TempDir,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -268,6 +269,10 @@ pub async fn run_live_cli(options: &LiveOptions) -> i32 {
             return 1;
         }
     };
+    if let Err(err) = assert_port_free(port, "LIVE_PORT") {
+        eprintln!("{err}");
+        return 1;
+    }
     let base = format!("http://127.0.0.1:{port}");
     let upstream = std::env::var("LIVE_UPSTREAM")
         .ok()
@@ -329,8 +334,8 @@ pub async fn run_live_cli(options: &LiveOptions) -> i32 {
         .env_clear()
         .envs(crate::harness::harness_env(&env_overrides))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut server = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -338,6 +343,7 @@ pub async fn run_live_cli(options: &LiveOptions) -> i32 {
             return 1;
         }
     };
+    let logs = ChildLogs::attach(&mut server);
 
     println!("\nOpenCode Router live check — {upstream} via {base}\n");
 
@@ -349,6 +355,7 @@ pub async fn run_live_cli(options: &LiveOptions) -> i32 {
         &vision_model,
         timeout,
         &mut server,
+        &logs,
     )
     .await;
 
@@ -358,6 +365,10 @@ pub async fn run_live_cli(options: &LiveOptions) -> i32 {
         Ok(outcomes) => outcomes,
         Err(err) => {
             eprintln!("live check failed: {err}");
+            let tail = logs.tail(2_000);
+            if !tail.trim().is_empty() {
+                eprintln!("server output:\n{tail}");
+            }
             return 1;
         }
     };
@@ -404,6 +415,7 @@ async fn run_live_checks(
     vision_model: &str,
     timeout: Duration,
     server: &mut tokio::process::Child,
+    logs: &ChildLogs,
 ) -> Result<Vec<Outcome>, String> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -412,6 +424,8 @@ async fn run_live_checks(
     wait_for_http_ok(
         &client,
         &format!("{base}/health"),
+        server,
+        logs,
         Duration::from_secs(30),
         200,
     )
@@ -864,7 +878,7 @@ async fn run_live_checks(
     })
     .await;
 
-    let _ = (server, sleep_ms);
+    let _ = (server, logs, sleep_ms);
     Ok(outcomes)
 }
 

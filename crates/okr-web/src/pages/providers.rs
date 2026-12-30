@@ -302,12 +302,7 @@ pub fn ProvidersPage() -> impl IntoView {
         if let Some(headers) = headers {
             body.insert("headers".into(), headers);
         }
-        if editing.is_none() {
-            body.insert(
-                "apiKey".into(),
-                Value::String(draft.api_key.trim().to_string()),
-            );
-        } else if !draft.api_key.trim().is_empty() {
+        if editing.is_none() || !draft.api_key.trim().is_empty() {
             body.insert(
                 "apiKey".into(),
                 Value::String(draft.api_key.trim().to_string()),
@@ -613,7 +608,7 @@ pub fn ProvidersPage() -> impl IntoView {
                                     <code class="mono min-w-0 flex-1 truncate t-subtle">
                                         {if provider.has_api_key { provider.api_key_masked.clone() } else { "no api key".to_string() }}
                                     </code>
-                                    <span class=format!("pill num")>{format!("priority {}", provider.priority)}</span>
+                                    <span class="pill num">{format!("priority {}", provider.priority)}</span>
                                 </div>
 
                                 <dl class="mt-3.5 grid grid-cols-3 gap-2">

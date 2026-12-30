@@ -232,7 +232,6 @@ pub fn DynCard(
     #[prop(default = "p-4")] body_class: &'static str,
     children: ChildrenFn,
 ) -> impl IntoView {
-    let description = description.clone();
     view! {
         <section class=format!("panel overflow-hidden {class_name}")>
             <header class="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5" style="border-bottom: 1px solid var(--border)">

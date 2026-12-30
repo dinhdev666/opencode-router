@@ -39,6 +39,16 @@ pub struct RuntimeMetrics {
     pub duration_sum: i64,
     pub duration_count: i64,
     pub buckets: [i64; 10],
+    pub cache_hits: i64,
+}
+
+/// Counts one gateway response-cache hit for the process-lifetime Prometheus counter.
+pub fn record_cache_hit_metric(state: &AdminState) {
+    let mut metrics = state
+        .runtime_metrics
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    metrics.cache_hits += 1;
 }
 
 pub fn record_request_metrics(state: &AdminState, log: &RequestLogRow) {
@@ -522,6 +532,13 @@ fn build_prometheus_metrics(state: &AdminState, now: i64) -> AdminResult<String>
         "counter",
         "Upstream attempts made by completed requests.",
         &[MetricSample::bare(runtime.attempts as f64)],
+    );
+    render_metric(
+        &mut lines,
+        "opencode_router_response_cache_hits_total",
+        "counter",
+        "Gateway responses served from the optional response cache in this process.",
+        &[MetricSample::bare(runtime.cache_hits as f64)],
     );
     lines.push(
         "# HELP opencode_router_request_duration_ms Request duration in milliseconds.".to_string(),

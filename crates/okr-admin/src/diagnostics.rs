@@ -8,12 +8,15 @@ use crate::scheduler::{get_scheduler_status, SchedulerStatus};
 use crate::util::ADMIN_VERSION;
 use crate::AdminState;
 const REQUIRED_TABLES: &[&str] = &[
+    "schema_meta",
     "settings",
     "providers",
     "models",
     "api_keys",
     "request_logs",
+    "request_logs_archive",
     "request_attempts",
+    "api_key_usage",
     "sessions",
     "audit_logs",
 ];

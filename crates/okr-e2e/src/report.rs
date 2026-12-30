@@ -1,5 +1,4 @@
-//! Check results, completeness floor and required check names (mirrors F7 in
-//! scripts/e2e.ts).
+//! Check results, completeness floor and required check names.
 
 use std::future::Future;
 use std::time::Instant;

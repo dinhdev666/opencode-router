@@ -8,8 +8,9 @@ use crate::components::{
 use crate::format::*;
 use crate::layout::SetupBanner;
 use crate::logic::{
-    client_page, date_time_local_value, expiry_from_input, key_edit_patch, key_status,
-    limits_from_fields, models_to_text, pagination_page_count,
+    client_page, date_time_local_value, expiry_from_input, key_access_from_fields, key_edit_patch,
+    key_status, limits_from_fields, models_to_text, pagination_page_count, restrictions_to_text,
+    KeyEditForm,
 };
 use crate::pages::{err_text, parse_json, pill_class, s, CreatedKey, FormField, KeysResponse};
 use crate::state::{load_resource, now_signal, set_document_title, Resource};
@@ -57,21 +58,31 @@ pub fn KeysPage() -> impl IntoView {
     let new_name = RwSignal::new(String::new());
     let new_rate_limit = RwSignal::new(String::new());
     let new_models = RwSignal::new(String::new());
+    let new_cidrs = RwSignal::new(String::new());
+    let new_surfaces = RwSignal::new(String::new());
     let new_expires_at = RwSignal::new(String::new());
     let name_error = RwSignal::new(None::<String>);
     let rate_limit_error = RwSignal::new(None::<String>);
     let models_error = RwSignal::new(None::<String>);
+    let cidrs_error = RwSignal::new(None::<String>);
+    let surfaces_error = RwSignal::new(None::<String>);
     let expires_at_error = RwSignal::new(None::<String>);
     let creating = RwSignal::new(false);
     let fresh_key = RwSignal::new(None::<FreshKey>);
+    let fresh_copy_ok = RwSignal::new(false);
+    let fresh_manual_confirm = RwSignal::new(false);
     let editing = RwSignal::new(None::<ApiKey>);
     let edit_name = RwSignal::new(String::new());
     let edit_rate_limit = RwSignal::new(String::new());
     let edit_models = RwSignal::new(String::new());
+    let edit_cidrs = RwSignal::new(String::new());
+    let edit_surfaces = RwSignal::new(String::new());
     let edit_expires_at = RwSignal::new(String::new());
     let edit_name_error = RwSignal::new(None::<String>);
     let edit_rate_limit_error = RwSignal::new(None::<String>);
     let edit_models_error = RwSignal::new(None::<String>);
+    let edit_cidrs_error = RwSignal::new(None::<String>);
+    let edit_surfaces_error = RwSignal::new(None::<String>);
     let edit_expires_at_error = RwSignal::new(None::<String>);
     let saving_edit = RwSignal::new(false);
     let pending_action = RwSignal::new(None::<PendingAction>);
@@ -136,10 +147,14 @@ pub fn KeysPage() -> impl IntoView {
         new_name.set(String::new());
         new_rate_limit.set(String::new());
         new_models.set(String::new());
+        new_cidrs.set(String::new());
+        new_surfaces.set(String::new());
         new_expires_at.set(String::new());
         name_error.set(None);
         rate_limit_error.set(None);
         models_error.set(None);
+        cidrs_error.set(None);
+        surfaces_error.set(None);
         expires_at_error.set(None);
         create_open.set(true);
     });
@@ -152,10 +167,14 @@ pub fn KeysPage() -> impl IntoView {
             String::new()
         });
         edit_models.set(models_to_text(&key.allowed_models));
+        edit_cidrs.set(restrictions_to_text(&key.allowed_cidrs));
+        edit_surfaces.set(restrictions_to_text(&key.allowed_surfaces));
         edit_expires_at.set(date_time_local_value(key.expires_at));
         edit_name_error.set(None);
         edit_rate_limit_error.set(None);
         edit_models_error.set(None);
+        edit_cidrs_error.set(None);
+        edit_surfaces_error.set(None);
         edit_expires_at_error.set(None);
         editing.set(Some(key));
     });
@@ -232,6 +251,20 @@ pub fn KeysPage() -> impl IntoView {
                 (0, Vec::new())
             }
         };
+        let (cidrs, surfaces) =
+            match key_access_from_fields(&new_cidrs.get_untracked(), &new_surfaces.get_untracked())
+            {
+                Ok(values) => {
+                    cidrs_error.set(None);
+                    surfaces_error.set(None);
+                    values
+                }
+                Err((cidr_err, surface_err)) => {
+                    cidrs_error.set(cidr_err);
+                    surfaces_error.set(surface_err);
+                    (Vec::new(), Vec::new())
+                }
+            };
         let expires = match expiry_from_input(&new_expires_at.get_untracked(), now_ms()) {
             Ok(value) => {
                 expires_at_error.set(None);
@@ -244,6 +277,8 @@ pub fn KeysPage() -> impl IntoView {
         };
         if rate_limit_error.get_untracked().is_some()
             || models_error.get_untracked().is_some()
+            || cidrs_error.get_untracked().is_some()
+            || surfaces_error.get_untracked().is_some()
             || expires_at_error.get_untracked().is_some()
         {
             return;
@@ -252,6 +287,8 @@ pub fn KeysPage() -> impl IntoView {
             "name": name,
             "rateLimitRpm": rate,
             "allowedModels": models,
+            "allowedCidrs": cidrs,
+            "allowedSurfaces": surfaces,
             "expiresAt": expires,
         });
         creating.set(true);
@@ -262,6 +299,8 @@ pub fn KeysPage() -> impl IntoView {
                 .and_then(parse_json::<CreatedKey>)
             {
                 Ok(created) => {
+                    fresh_copy_ok.set(false);
+                    fresh_manual_confirm.set(false);
                     fresh_key.set(Some(FreshKey {
                         plaintext: created.plaintext,
                         key: created.key,
@@ -271,10 +310,14 @@ pub fn KeysPage() -> impl IntoView {
                     new_name.set(String::new());
                     new_rate_limit.set(String::new());
                     new_models.set(String::new());
+                    new_cidrs.set(String::new());
+                    new_surfaces.set(String::new());
                     new_expires_at.set(String::new());
                     name_error.set(None);
                     rate_limit_error.set(None);
                     models_error.set(None);
+                    cidrs_error.set(None);
+                    surfaces_error.set(None);
                     expires_at_error.set(None);
                     resource.refresh();
                     toast.success(
@@ -326,20 +369,31 @@ pub fn KeysPage() -> impl IntoView {
             return;
         }
         edit_name_error.set(None);
+        let rate_limit = edit_rate_limit.get_untracked();
+        let models = edit_models.get_untracked();
+        let cidrs = edit_cidrs.get_untracked();
+        let surfaces = edit_surfaces.get_untracked();
+        let expires_at = edit_expires_at.get_untracked();
         let patch = match key_edit_patch(
             &key,
-            &name,
-            &edit_rate_limit.get_untracked(),
-            &edit_models.get_untracked(),
-            &edit_expires_at.get_untracked(),
+            KeyEditForm {
+                name: &name,
+                rate_limit: &rate_limit,
+                models: &models,
+                cidrs: &cidrs,
+                surfaces: &surfaces,
+                expires_at: &expires_at,
+            },
             now_ms(),
         ) {
             Ok(patch) => patch,
-            Err((name_err, rate_err, models_err, expires_err)) => {
-                edit_name_error.set(name_err);
-                edit_rate_limit_error.set(rate_err);
-                edit_models_error.set(models_err);
-                edit_expires_at_error.set(expires_err);
+            Err(errors) => {
+                edit_name_error.set(errors.name);
+                edit_rate_limit_error.set(errors.rate_limit);
+                edit_models_error.set(errors.models);
+                edit_expires_at_error.set(errors.expires_at);
+                edit_cidrs_error.set(errors.cidrs);
+                edit_surfaces_error.set(errors.surfaces);
                 return;
             }
         };
@@ -388,6 +442,8 @@ pub fn KeysPage() -> impl IntoView {
                     {
                         Ok(rotated) => {
                             pending_action.set(None);
+                            fresh_copy_ok.set(false);
+                            fresh_manual_confirm.set(false);
                             fresh_key.set(Some(FreshKey {
                                 plaintext: rotated.plaintext,
                                 key: rotated.key,
@@ -525,7 +581,7 @@ pub fn KeysPage() -> impl IntoView {
                                         <tr>
                                             <th>
                                                 <input type="checkbox" aria-label="Select all keys on this page"
-                                                    prop:checked=move || page_all_selected()
+                                                    prop:checked=page_all_selected
                                                     on:change=move |_| toggle_page_selection.run(())/>
                                             </th>
                                             <th>"Name"</th>
@@ -534,6 +590,7 @@ pub fn KeysPage() -> impl IntoView {
                                             <th>"Rate limit"</th>
                                             <th>"Expires"</th>
                                             <th>"Models"</th>
+                                            <th>"Restrictions"</th>
                                             <th class="text-right">"Requests"</th>
                                             <th>"Last used"</th>
                                             <th>"Created"</th>
@@ -597,6 +654,27 @@ pub fn KeysPage() -> impl IntoView {
                                                     <span class="block max-w-[18rem] truncate" title=title>{joined}</span>
                                                 }.into_any()
                                             };
+                                            let restrictions_cell = if key.allowed_cidrs.is_empty() && key.allowed_surfaces.is_empty() {
+                                                view! { <span class="t-subtle">"Any"</span> }.into_any()
+                                            } else {
+                                                let cidrs_text = key.allowed_cidrs.join(", ");
+                                                let surfaces_text = key.allowed_surfaces.join(", ");
+                                                let full = format!(
+                                                    "CIDRs: {}\nSurfaces: {}",
+                                                    if cidrs_text.is_empty() { "any" } else { &cidrs_text },
+                                                    if surfaces_text.is_empty() { "all" } else { &surfaces_text }
+                                                );
+                                                view! {
+                                                    <div class="flex max-w-[16rem] flex-col gap-0.5 text-[11px] t-muted" title=full>
+                                                        {(!key.allowed_cidrs.is_empty()).then(|| view! {
+                                                            <span class="truncate"><span class="t-subtle">"CIDR "</span>{cidrs_text}</span>
+                                                        })}
+                                                        {(!key.allowed_surfaces.is_empty()).then(|| view! {
+                                                            <span class="truncate"><span class="t-subtle">"Surfaces "</span>{surfaces_text}</span>
+                                                        })}
+                                                    </div>
+                                                }.into_any()
+                                            };
                                             let last_used = match key.last_used_at {
                                                 Some(ts) if ts != 0.0 => format_relative(Some(ts), current_now),
                                                 _ => "never".to_string(),
@@ -630,6 +708,7 @@ pub fn KeysPage() -> impl IntoView {
                                                     </td>
                                                     <td class="num t-muted">{expires_text}</td>
                                                     <td class="t-muted">{models_cell}</td>
+                                                    <td class="t-muted">{restrictions_cell}</td>
                                                     <td class="text-right num t-fg">{format_number(Some(key.request_count as f64))}</td>
                                                     <td class="t-muted">{last_used}</td>
                                                     <td class="t-muted">{created}</td>
@@ -687,7 +766,7 @@ pub fn KeysPage() -> impl IntoView {
                             </div>
                             <div class="px-4 py-3" style="border-top: 1px solid var(--border)">
                                 <Pagination
-                                    page=Signal::derive(move || safe_page())
+                                    page=Signal::derive(safe_page)
                                     page_size=Signal::derive(move || page_size.get())
                                     total=Signal::derive(move || filtered().len() as u64)
                                     on_page_change=Callback::new(move |next: u32| page.set(next))
@@ -744,6 +823,26 @@ pub fn KeysPage() -> impl IntoView {
                             aria-describedby=move || if models_error.get().is_some() { "key-models-error" } else { "key-models-hint" }
                             on:input=move |ev| { new_models.set(event_target_value(&ev)); models_error.set(None); }></textarea>
                     </FormField>
+                    <FormField label="Allowed CIDRs" html_for=Some("key-cidrs")
+                        error=Some(err_text(cidrs_error))
+                        hint=Some(s("One CIDR or IP per line or comma-separated, e.g. 203.0.113.0/24 or 2001:db8::/32. Leave empty to allow any source address."))>
+                        <textarea id="key-cidrs" rows="3" class="textarea input-mono"
+                            placeholder="203.0.113.0/24\n2001:db8::/32"
+                            prop:value=move || new_cidrs.get()
+                            aria-invalid=move || if cidrs_error.get().is_some() { Some("true") } else { None }
+                            aria-describedby=move || if cidrs_error.get().is_some() { "key-cidrs-error" } else { "key-cidrs-hint" }
+                            on:input=move |ev| { new_cidrs.set(event_target_value(&ev)); cidrs_error.set(None); }></textarea>
+                    </FormField>
+                    <FormField label="Allowed surfaces" html_for=Some("key-surfaces")
+                        error=Some(err_text(surfaces_error))
+                        hint=Some(s("Comma- or newline-separated: chat, responses, messages, embeddings, models. Leave empty to allow every surface."))>
+                        <textarea id="key-surfaces" rows="2" class="textarea input-mono"
+                            placeholder="chat, responses"
+                            prop:value=move || new_surfaces.get()
+                            aria-invalid=move || if surfaces_error.get().is_some() { Some("true") } else { None }
+                            aria-describedby=move || if surfaces_error.get().is_some() { "key-surfaces-error" } else { "key-surfaces-hint" }
+                            on:input=move |ev| { new_surfaces.set(event_target_value(&ev)); surfaces_error.set(None); }></textarea>
+                    </FormField>
                     <FormField label="Expires" html_for=Some("key-expires-at")
                         error=Some(err_text(expires_at_error))
                         hint=Some(s("Optional. Leave empty for a key that never expires."))>
@@ -758,7 +857,7 @@ pub fn KeysPage() -> impl IntoView {
 
             <Modal
                 open=Signal::derive(move || fresh_key.get().is_some())
-                on_close=Callback::new(move |_| fresh_key.set(None))
+                on_close=Callback::new(move |_| { fresh_key.set(None); fresh_copy_ok.set(false); fresh_manual_confirm.set(false); })
                 title=Signal::derive(move || if fresh_key.get().map(|f| f.rotated).unwrap_or(false) {
                     "Key rotated — copy the new key".to_string()
                 } else {
@@ -772,7 +871,8 @@ pub fn KeysPage() -> impl IntoView {
                 size="sm"
                 busy=Some(Signal::derive(move || fresh_key.get().is_some()))
                 footer=children_opt(move || view! {
-                    <button type="button" class="btn btn-primary" on:click=move |_| fresh_key.set(None)>"I copied it"</button>
+                    <button type="button" class="btn btn-primary" disabled=move || !(fresh_copy_ok.get() || fresh_manual_confirm.get())
+                        on:click=move |_| { fresh_key.set(None); fresh_copy_ok.set(false); fresh_manual_confirm.set(false); }>"I copied it"</button>
                 })>
                 {move || fresh_key.get().map(|fresh| view! {
                     <div class="space-y-3">
@@ -784,11 +884,17 @@ pub fn KeysPage() -> impl IntoView {
                         </div>
                         <div class="code-block">{fresh.plaintext.clone()}</div>
                         <div class="flex items-center gap-2">
-                            <CopyButton value=fresh.plaintext.clone() label="Copy key" size="md"/>
+                            <CopyButton value=fresh.plaintext.clone() label="Copy key" size="md"
+                                on_result=Callback::new(move |ok: bool| fresh_copy_ok.set(ok))/>
                             <span class="hint">
                                 "Use "<code class="mono">"Authorization: Bearer"</code>" or "<code class="mono">"x-api-key"</code>"."
                             </span>
                         </div>
+                        <label class="flex items-start gap-2 text-[12.5px] t-muted">
+                            <input type="checkbox" class="mt-0.5" prop:checked=move || fresh_manual_confirm.get()
+                                on:change=move |ev| fresh_manual_confirm.set(event_target_checked(&ev))/>
+                            <span>"I saved the key somewhere else without copying it here."</span>
+                        </label>
                     </div>
                 })}
             </Modal>
@@ -835,6 +941,26 @@ pub fn KeysPage() -> impl IntoView {
                             aria-invalid=move || if edit_models_error.get().is_some() { Some("true") } else { None }
                             aria-describedby=move || if edit_models_error.get().is_some() { "key-edit-models-error" } else { "key-edit-models-hint" }
                             on:input=move |ev| { edit_models.set(event_target_value(&ev)); edit_models_error.set(None); }></textarea>
+                    </FormField>
+                    <FormField label="Allowed CIDRs" html_for=Some("key-edit-cidrs")
+                        error=Some(err_text(edit_cidrs_error))
+                        hint=Some(s("One CIDR or IP per line or comma-separated, e.g. 203.0.113.0/24 or 2001:db8::/32. Leave empty to allow any source address."))>
+                        <textarea id="key-edit-cidrs" rows="3" class="textarea input-mono"
+                            placeholder="203.0.113.0/24\n2001:db8::/32"
+                            prop:value=move || edit_cidrs.get()
+                            aria-invalid=move || if edit_cidrs_error.get().is_some() { Some("true") } else { None }
+                            aria-describedby=move || if edit_cidrs_error.get().is_some() { "key-edit-cidrs-error" } else { "key-edit-cidrs-hint" }
+                            on:input=move |ev| { edit_cidrs.set(event_target_value(&ev)); edit_cidrs_error.set(None); }></textarea>
+                    </FormField>
+                    <FormField label="Allowed surfaces" html_for=Some("key-edit-surfaces")
+                        error=Some(err_text(edit_surfaces_error))
+                        hint=Some(s("Comma- or newline-separated: chat, responses, messages, embeddings, models. Leave empty to allow every surface."))>
+                        <textarea id="key-edit-surfaces" rows="2" class="textarea input-mono"
+                            placeholder="chat, responses"
+                            prop:value=move || edit_surfaces.get()
+                            aria-invalid=move || if edit_surfaces_error.get().is_some() { Some("true") } else { None }
+                            aria-describedby=move || if edit_surfaces_error.get().is_some() { "key-edit-surfaces-error" } else { "key-edit-surfaces-hint" }
+                            on:input=move |ev| { edit_surfaces.set(event_target_value(&ev)); edit_surfaces_error.set(None); }></textarea>
                     </FormField>
                     <FormField label="Expires" html_for=Some("key-rename-expires")
                         error=Some(err_text(edit_expires_at_error))

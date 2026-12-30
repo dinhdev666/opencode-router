@@ -293,19 +293,42 @@ pub fn assert_password_attempt_allowed(
     .with_retry_after(retry_after))
 }
 
-/** Reserves one password-verification slot after checking the shared limit. */
+/** Prunes, checks both limits and reserves one slot under a single mutex acquisition. */
 pub fn reserve_password_attempt(
     state: &AdminState,
     session_id: Option<&str>,
     action: &str,
     req: Option<&RequestInfo>,
 ) -> AdminResult<()> {
-    assert_password_attempt_allowed(state, session_id, action, req)?;
-    if let Some(session_id) = session_id {
+    let now = now_ms();
+    let retry_after = {
         let mut limiter = state.transfer.lock().unwrap_or_else(|e| e.into_inner());
-        *limiter.in_flight.entry(session_id.to_string()).or_insert(0) += 1;
+        prune_transfer_attempts(&mut limiter, now);
+        let retry_after = transfer_rate_limit(&limiter, session_id, now);
+        if retry_after <= 0 {
+            if let Some(session_id) = session_id {
+                *limiter.in_flight.entry(session_id.to_string()).or_insert(0) += 1;
+            }
+        }
+        retry_after
+    };
+    if retry_after <= 0 {
+        return Ok(());
     }
-    Ok(())
+    audit(
+        state,
+        &format!("{action}.throttled"),
+        None,
+        Some(&format!("retryAfter={retry_after}s")),
+        req,
+        None,
+    );
+    Err(HttpError::new(
+        429,
+        "too_many_attempts",
+        format!("Too many failed password attempts. Try again in {retry_after}s."),
+    )
+    .with_retry_after(retry_after))
 }
 
 /** Releases the reservation and records the failure only when verification failed. */
@@ -697,6 +720,16 @@ fn parse_api_keys(value: Option<&Value>) -> AdminResult<Vec<ApiKeyRow>> {
             &format!("{field}.allowedModels"),
             Vec::new(),
         )?;
+        let allowed_cidrs = key_allowed_cidrs_import_from(
+            entry.get("allowedCidrs"),
+            &format!("{field}.allowedCidrs"),
+            Vec::new(),
+        )?;
+        let allowed_surfaces = key_allowed_surfaces_import_from(
+            entry.get("allowedSurfaces"),
+            &format!("{field}.allowedSurfaces"),
+            Vec::new(),
+        )?;
         let expires_at =
             key_expires_at_import_from(entry.get("expiresAt"), &format!("{field}.expiresAt"))?;
         let daily_request_limit = key_quota_limit_from(
@@ -737,6 +770,8 @@ fn parse_api_keys(value: Option<&Value>) -> AdminResult<Vec<ApiKeyRow>> {
             daily_request_limit,
             daily_token_limit,
             monthly_token_limit,
+            allowed_cidrs,
+            allowed_surfaces,
         });
     }
     Ok(out)
@@ -897,7 +932,9 @@ pub async fn export(
             "The configuration exceeds the import limits (500 providers, 20000 models, 1000 keys); export was not created",
         );
     }
-    let encrypt = body.get("encrypt") == Some(&Value::Bool(true));
+    // Snapshots carry provider keys and the dashboard password hash: encrypt unless the
+    // caller explicitly opts out with encrypt:false (backward-compatible plaintext export).
+    let encrypt = body.get("encrypt") != Some(&Value::Bool(false));
     let output = if encrypt {
         encrypt_snapshot_json(&snapshot, &password)?
     } else {
@@ -979,6 +1016,21 @@ pub async fn import(
         other => other.clone(),
     };
     let snapshot = parse_snapshot(&state, &imported_data)?;
+    if let Some(url) = snapshot
+        .settings
+        .get("alert_webhook_url")
+        .filter(|url| !url.is_empty())
+    {
+        assert_public_provider_url_resolved(url, false)
+            .await
+            .map_err(|_| {
+                HttpError::new(
+                    400,
+                    "invalid_request",
+                    "data.settings.alert_webhook_url must be a public http(s) URL without credentials",
+                )
+            })?;
+    }
     for provider in &snapshot.providers {
         assert_public_provider_url_resolved(
             &provider.base_url,

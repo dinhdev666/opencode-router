@@ -14,7 +14,7 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware as axum_middleware;
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::get;
 use axum::{Json, Router};
 use bridges::{AdminAlertsBridge, AdminEventBridge, AdminMetricsBridge, GatewayHooksBridge};
 use okr_admin::{AdminState, EventBus};
@@ -65,29 +65,40 @@ fn spa_response(state: &ServerState) -> Response {
     response
 }
 
-fn serve_file(path: &std::path::Path, head_only: bool) -> Response {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let len = bytes.len();
-            let mut response = Response::new(if head_only {
-                Body::empty()
-            } else {
-                Body::from(bytes)
-            });
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(WebDist::content_type(path)),
-            );
-            if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
-                response.headers_mut().insert(header::CONTENT_LENGTH, value);
-            }
-            response
-        }
-        Err(_) => asset_not_found(),
-    }
+async fn serve_asset(
+    state: &ServerState,
+    url_path: &str,
+    file: &std::path::Path,
+    accept_encoding: Option<&str>,
+    if_none_match: Option<&str>,
+    head_only: bool,
+) -> Response {
+    static_files::serve_file(
+        &state.web,
+        url_path,
+        file,
+        accept_encoding,
+        if_none_match,
+        head_only,
+    )
+    .await
 }
 
-fn asset_not_found() -> Response {
+fn asset_request_headers(req: &Request) -> (Option<String>, Option<String>, bool) {
+    let accept_encoding = req
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let if_none_match = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    (accept_encoding, if_none_match, req.method() == Method::HEAD)
+}
+
+pub(crate) fn asset_not_found() -> Response {
     let mut response =
         Json(json!({ "error": { "message": "Not found", "type": "not_found_error" } }))
             .into_response();
@@ -118,10 +129,21 @@ async fn dashboard_page(State(state): State<ServerState>, req: Request) -> Respo
 }
 
 async fn asset_route(State(state): State<ServerState>, req: Request) -> Response {
-    let path = req.uri().path().trim_start_matches('/');
-    let head_only = req.method() == Method::HEAD;
-    match state.web.resolve_static(path) {
-        Some(file) => serve_file(&file, head_only),
+    let path = req.uri().path().to_string();
+    let trimmed = path.trim_start_matches('/');
+    match state.web.resolve_static(trimmed).await {
+        Some(file) => {
+            let (accept_encoding, if_none_match, head_only) = asset_request_headers(&req);
+            serve_asset(
+                &state,
+                &path,
+                &file,
+                accept_encoding.as_deref(),
+                if_none_match.as_deref(),
+                head_only,
+            )
+            .await
+        }
         None => asset_not_found(),
     }
 }
@@ -138,8 +160,17 @@ async fn root_fallback(State(state): State<ServerState>, req: Request) -> Respon
         return asset_not_found();
     }
     if req.method() == Method::GET || req.method() == Method::HEAD {
-        if let Some(file) = state.web.resolve_static(&path) {
-            return serve_file(&file, req.method() == Method::HEAD);
+        if let Some(file) = state.web.resolve_static(&path).await {
+            let (accept_encoding, if_none_match, head_only) = asset_request_headers(&req);
+            return serve_asset(
+                &state,
+                &path,
+                &file,
+                accept_encoding.as_deref(),
+                if_none_match.as_deref(),
+                head_only,
+            )
+            .await;
         }
     }
     if okr_admin::resolve_session(&state.admin, req.headers()).is_none() {
@@ -156,7 +187,7 @@ pub fn build_app(state: ServerState) -> Router {
         .route("/login", get(login_page))
         .route("/dashboard", get(dashboard_page))
         .route("/dashboard/{*rest}", get(dashboard_page))
-        .route("/assets/{*rest}", any(asset_route))
+        .route("/assets/{*rest}", get(asset_route))
         .fallback(root_fallback)
         .with_state(state.clone());
 

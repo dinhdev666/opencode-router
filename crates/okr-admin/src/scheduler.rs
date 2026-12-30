@@ -9,12 +9,13 @@
 use okr_core::types::{now_ms, ProviderStatus};
 use serde::Serialize;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::events::ProviderEvent;
-use crate::sync::{probe_and_record, sync_all_enabled_providers};
+use crate::sync::{probe_and_record, record_probe_success, sync_all_enabled_providers};
 use crate::AdminState;
 
 const DEFAULT_SYNC_INTERVAL_MS: i64 = 10_800_000;
@@ -33,6 +34,8 @@ pub struct SchedulerRuntime {
     pub last_sync_at: Option<i64>,
     pub last_sync_error: Option<String>,
     pub last_recovery_at: Option<i64>,
+    pub last_backup_at: Option<i64>,
+    pub last_backup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +47,8 @@ pub struct SchedulerStatus {
     pub last_sync_error: Option<String>,
     pub next_sync_in_ms: Option<i64>,
     pub last_recovery_at: Option<i64>,
+    pub last_backup_at: Option<i64>,
+    pub last_backup_error: Option<String>,
 }
 
 pub fn reset_scheduler_status(state: &AdminState) {
@@ -75,6 +80,8 @@ pub fn get_scheduler_status(state: &AdminState) -> SchedulerStatus {
         last_sync_error: runtime.last_sync_error.clone(),
         next_sync_in_ms,
         last_recovery_at: runtime.last_recovery_at,
+        last_backup_at: runtime.last_backup_at,
+        last_backup_error: runtime.last_backup_error.clone(),
     }
 }
 
@@ -179,6 +186,94 @@ async fn maybe_sync(
     }
 }
 
+async fn maybe_backup(state: &AdminState, backing_up: Arc<AtomicBool>, stopped: Arc<AtomicBool>) {
+    if stopped.load(Ordering::SeqCst)
+        || backing_up.load(Ordering::SeqCst)
+        || !state.repo.get_bool("auto_backup_enabled").unwrap_or(false)
+    {
+        return;
+    }
+    let interval_ms = state
+        .repo
+        .get_int("backup_interval_ms", 86_400_000)
+        .unwrap_or(86_400_000)
+        .clamp(60_000, 2_592_000_000);
+    let now = now_ms();
+    let due = state
+        .scheduler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_backup_at
+        .map(|last| now - last >= interval_ms)
+        .unwrap_or(true);
+    if !due || backing_up.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _guard = FlagGuard(backing_up);
+    let keep = state
+        .repo
+        .get_int("backup_keep", 14)
+        .unwrap_or(14)
+        .clamp(1, 100) as usize;
+    let db_path = PathBuf::from(&state.config.db_path);
+    let data_dir = PathBuf::from(&state.config.data_dir);
+    let result = tokio::task::spawn_blocking(move || {
+        okr_db::backup_database(&db_path, &data_dir, now, keep)
+    })
+    .await;
+    let (last_error, detail) = match result {
+        Ok(Ok(info)) => {
+            let detail = format!("path={} sizeBytes={}", info.path, info.size_bytes);
+            tracing::info!(backup = %info.path, size_bytes = info.size_bytes, "scheduled database backup completed");
+            (None, Some(detail))
+        }
+        Ok(Err(error)) => {
+            let message: String = error.to_string().chars().take(500).collect();
+            tracing::warn!(error = %message, "scheduled database backup failed");
+            (
+                Some(message.clone()),
+                Some(format!("failed error={message}")),
+            )
+        }
+        Err(error) => {
+            let message: String = format!("backup task failed: {error}")
+                .chars()
+                .take(500)
+                .collect();
+            tracing::warn!(error = %message, "scheduled database backup failed");
+            (
+                Some(message.clone()),
+                Some(format!("failed error={message}")),
+            )
+        }
+    };
+    {
+        let mut runtime = state.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+        runtime.last_backup_at = Some(now);
+        runtime.last_backup_error = last_error.clone();
+    }
+    if let Some(detail) = detail {
+        if let Err(error) =
+            state
+                .repo
+                .audit("system", "settings.backup", Some("auto"), Some(&detail))
+        {
+            tracing::warn!(error = %error, "failed to write backup audit entry");
+        }
+    }
+}
+
+/** Runs one backup tick immediately. Used by tests and manual maintenance hooks. */
+#[doc(hidden)]
+pub async fn run_backup_tick(state: &AdminState) {
+    maybe_backup(
+        state,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+}
+
 async fn maybe_recover_cooldowns(
     state: &AdminState,
     probed_this_round: Arc<Mutex<HashSet<String>>>,
@@ -263,6 +358,11 @@ async fn maybe_recover_cooldowns(
                     .repo
                     .clear_lapsed_provider_cooldown(&provider.id, now_ms())
                     .unwrap_or(false);
+                if let Err(error) =
+                    record_probe_success(state, &provider.id, probe.latency_ms, probe.status)
+                {
+                    tracing::warn!(provider_id = %provider.id, error = %error.message, "failed to record recovered provider health");
+                }
                 if !cleared {
                     continue;
                 }
@@ -286,6 +386,18 @@ async fn maybe_recover_cooldowns(
             }
         }
     }
+}
+
+/** Runs one cooldown-recovery sweep immediately. Used by tests and maintenance hooks. */
+#[doc(hidden)]
+pub async fn recover_cooldowns_once(state: &AdminState) {
+    maybe_recover_cooldowns(
+        state,
+        Arc::new(Mutex::new(HashSet::new())),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
 }
 
 pub struct SchedulerHandle {
@@ -323,10 +435,13 @@ pub fn start_scheduler(state: &AdminState) -> SchedulerHandle {
             last_sync_at: None,
             last_sync_error: None,
             last_recovery_at: None,
+            last_backup_at: None,
+            last_backup_error: None,
         };
     }
     let last_sync_at = Arc::new(AtomicI64::new(0));
     let syncing = Arc::new(AtomicBool::new(false));
+    let backing_up = Arc::new(AtomicBool::new(false));
     let recovering = Arc::new(AtomicBool::new(false));
     let probed_this_round = Arc::new(Mutex::new(HashSet::new()));
     let mut handles = Vec::new();
@@ -336,6 +451,7 @@ pub fn start_scheduler(state: &AdminState) -> SchedulerHandle {
         let stop = stop.clone();
         let last_sync_at = last_sync_at.clone();
         let syncing = syncing.clone();
+        let backing_up = backing_up.clone();
         let recovering = recovering.clone();
         let probed_this_round = probed_this_round.clone();
         handles.push(tokio::spawn(async move {
@@ -344,6 +460,7 @@ pub fn start_scheduler(state: &AdminState) -> SchedulerHandle {
                 return;
             }
             maybe_sync(&state, last_sync_at.clone(), syncing.clone(), stop.clone()).await;
+            maybe_backup(&state, backing_up.clone(), stop.clone()).await;
             maybe_recover_cooldowns(
                 &state,
                 probed_this_round.clone(),
@@ -357,6 +474,7 @@ pub fn start_scheduler(state: &AdminState) -> SchedulerHandle {
                     break;
                 }
                 maybe_sync(&state, last_sync_at.clone(), syncing.clone(), stop.clone()).await;
+                maybe_backup(&state, backing_up.clone(), stop.clone()).await;
                 maybe_recover_cooldowns(
                     &state,
                     probed_this_round.clone(),

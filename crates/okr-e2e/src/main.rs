@@ -113,11 +113,19 @@ async fn run_harness(skip_if_missing: bool, filter: Option<String>) -> i32 {
             return 1;
         }
     };
-    let harness = match Harness::start(binary, cfg).await {
-        Ok(harness) => harness,
-        Err(error) => {
-            eprintln!("e2e setup failed: {error}");
-            return 1;
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+    let harness = tokio::select! {
+        result = Harness::start(binary, cfg) => match result {
+            Ok(harness) => harness,
+            Err(error) => {
+                eprintln!("e2e setup failed: {error}");
+                return 1;
+            }
+        },
+        _ = &mut shutdown => {
+            eprintln!("interrupted during e2e setup; exiting");
+            return 130;
         }
     };
     println!(
@@ -128,8 +136,18 @@ async fn run_harness(skip_if_missing: bool, filter: Option<String>) -> i32 {
         harness.data_dir.display()
     );
     let mut reporter = Reporter::with_filter(filter);
-    okr_e2e::scenarios::run_all(&harness, &mut reporter).await;
-    harness.shutdown().await;
+    // Default signal termination skips Drop, leaving the server child (and its fixed
+    // ports) alive; tear the harness down explicitly before exiting.
+    tokio::select! {
+        _ = okr_e2e::scenarios::run_all(&harness, &mut reporter) => {
+            harness.shutdown().await;
+        }
+        _ = &mut shutdown => {
+            println!("\ninterrupted; shutting down e2e harness");
+            harness.shutdown().await;
+            return 130;
+        }
+    }
 
     let failed = reporter.failed();
     let total = reporter.results.len();

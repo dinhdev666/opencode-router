@@ -17,7 +17,7 @@
 #   DOCKERHUB_NAMESPACE  publish into an organisation namespace instead of the account
 #                        (defaults to DOCKERHUB_USERNAME)
 #
-# `docs/SPEC.md` §5/§6 document this pipeline and `tests/repo/docker.test.ts` asserts its wiring.
+# `docs/SPEC.md` §5/§6 document this pipeline and its container contract.
 name: Publish image
 
 on:
@@ -60,6 +60,9 @@ env:
   PLATFORMS: linux/amd64,linux/arm64
   TAILWIND_VERSION: v4.1.14
   TRUNK_VERSION: v0.22.3
+  # SHA-256 of the pinned linux-x64 release assets (keep in sync with the Dockerfile).
+  TAILWIND_SHA256_LINUX_X64: bc34c301b080b6e6b98ed24118419833f966f6f347e556945d6557d36a44a56e
+  TRUNK_SHA256_LINUX_X64: 755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797
 
 jobs:
   version:
@@ -270,9 +273,12 @@ jobs:
 
       - name: Install Trunk and Tailwind
         run: |
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xzf - -C "$RUNNER_TEMP"
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" -o "$RUNNER_TEMP/trunk.tar.gz"
+          echo "${TRUNK_SHA256_LINUX_X64}  $RUNNER_TEMP/trunk.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$RUNNER_TEMP"
           chmod +x "$RUNNER_TEMP/trunk"
           curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64" -o "$RUNNER_TEMP/tailwindcss"
+          echo "${TAILWIND_SHA256_LINUX_X64}  $RUNNER_TEMP/tailwindcss" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/tailwindcss"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 

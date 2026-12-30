@@ -13,7 +13,9 @@ struct ThemeState {
     preference: Option<RwSignal<String>>,
     theme: Option<RwSignal<String>>,
     handles: Vec<Closure<dyn FnMut(Event)>>,
+    media: Option<MediaListener>,
 }
+type MediaListener = (MediaQueryList, Closure<dyn FnMut(Event)>);
 thread_local! { static STATE: RefCell<ThemeState> = RefCell::new(ThemeState::default()); }
 
 fn ensure() -> (RwSignal<String>, RwSignal<String>) {
@@ -66,6 +68,39 @@ fn resolve(preference: &str) -> &'static str {
         _ => system_theme(),
     }
 }
+
+fn detach_media(st: &mut ThemeState) {
+    if let Some((media, callback)) = st.media.take() {
+        let _ =
+            media.remove_event_listener_with_callback("change", callback.as_ref().unchecked_ref());
+    }
+}
+
+/// Follow `prefers-color-scheme` only while the operator has not chosen a fixed theme.
+fn sync_media_listener(st: &mut ThemeState, preference: &str) {
+    if preference != "system" {
+        detach_media(st);
+        return;
+    }
+    if st.media.is_some() {
+        return;
+    }
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(media)) = win.match_media("(prefers-color-scheme: light)") else {
+        return;
+    };
+    let callback = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let (preference, _) = ensure();
+        if preference.get_untracked() == "system" {
+            apply(resolve("system"), None);
+        }
+    });
+    let _ = media.add_event_listener_with_callback("change", callback.as_ref().unchecked_ref());
+    st.media = Some((media, callback));
+}
+
 fn apply(theme: &str, persist: Option<&str>) {
     let Some(win) = web_sys::window() else {
         return;
@@ -106,6 +141,8 @@ fn apply(theme: &str, persist: Option<&str>) {
         pref.set(p.to_string());
     }
     current.set(theme.to_string());
+    let preference = pref.get_untracked();
+    STATE.with(|cell| sync_media_listener(&mut cell.borrow_mut(), &preference));
 }
 
 pub fn set_theme_preference(preference: &str) {
@@ -124,38 +161,29 @@ pub fn init_theme() {
         return;
     };
     let pref = stored().unwrap_or_else(|| "system".into());
-    apply(resolve(&pref), None);
     let (pref_signal, _) = ensure();
     pref_signal.set(pref.clone());
+    apply(resolve(&pref), None);
 
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         for handle in st.handles.drain(..) {
             drop(handle);
         }
+        detach_media(&mut st);
         let storage_cb = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
             let key = event.dyn_ref::<StorageEvent>().and_then(|e| e.key());
             if key.as_deref() == Some(THEME_STORAGE_KEY) {
                 let pref = stored().unwrap_or_else(|| "system".into());
-                apply(resolve(&pref), None);
                 let (pref_signal, _) = ensure();
-                pref_signal.set(pref);
+                pref_signal.set(pref.clone());
+                apply(resolve(&pref), None);
             }
         });
-        let _ =
-            win.add_event_listener_with_callback("storage", storage_cb.as_ref().unchecked_ref());
+        let win_for_listener = win.clone();
+        let _ = win_for_listener
+            .add_event_listener_with_callback("storage", storage_cb.as_ref().unchecked_ref());
         st.handles.push(storage_cb);
-
-        let media_cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-            let pref = stored().unwrap_or_else(|| "system".into());
-            if pref == "system" {
-                apply(resolve("system"), None);
-            }
-        });
-        if let Ok(Some(media)) = win.match_media("(prefers-color-scheme: light)") {
-            let _ =
-                media.add_event_listener_with_callback("change", media_cb.as_ref().unchecked_ref());
-        }
-        st.handles.push(media_cb);
     });
+    STATE.with(|cell| sync_media_listener(&mut cell.borrow_mut(), &pref));
 }

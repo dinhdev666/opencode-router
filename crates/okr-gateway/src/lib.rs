@@ -3,6 +3,7 @@
 
 pub mod affinity;
 pub mod auth;
+pub mod cache;
 pub mod cors;
 pub mod db_impl;
 pub mod forward_headers;

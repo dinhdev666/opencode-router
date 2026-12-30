@@ -321,7 +321,7 @@ fn fill_gaps(
     for i in 0..count {
         let t = t0 + i as f64 * step;
         if let Some(p) = sorted.iter().find(|p| (p.0 - t).abs() < 1e-6) {
-            dense.push(p.clone());
+            dense.push(*p);
         } else {
             dense.push((t, 0.0, if has_secondary { Some(0.0) } else { None }));
         }
@@ -442,7 +442,7 @@ pub fn AreaChart(
         let hovered = hover
             .get()
             .filter(|i| *i < series.len())
-            .map(|i| (i, series[i].clone()));
+            .map(|i| (i, series[i]));
         let label_for = |t: f64| format_axis_time(t, span);
         view! {
             <div class="relative w-full" style=format!("height: {height}px")>
@@ -485,7 +485,7 @@ pub fn AreaChart(
                         <path d=secondary_path fill="none" stroke="var(--err)" stroke-width="1.35" stroke-dasharray="4 3" stroke-linejoin="round"/>
                     })}
                     {x_ticks.iter().map(|(_, x, t)| view! { <text x=*x y=height_f - 6.0 text-anchor="middle" font-size="10" fill="var(--fg-subtle)" class="num">{label_for(*t)}</text> }).collect_view()}
-                    {hovered.clone().map(|(_index, point)| {
+                    {hovered.map(|(_index, point)| {
                         let x = x_for_time(point.0); let y = y_for(point.1);
                         view! {
                             <g>

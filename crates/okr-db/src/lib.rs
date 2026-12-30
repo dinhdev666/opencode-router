@@ -2,6 +2,7 @@
 //!
 //! See `API.md` for the full public surface.
 
+pub mod backup;
 pub mod error;
 pub mod migrations;
 pub mod schema;
@@ -16,6 +17,7 @@ mod repos;
 mod rows;
 mod sessions;
 
+pub use backup::{backup_database, backup_dir, BackupInfo};
 pub use error::DbError;
 pub use okr_core::types::*;
 pub use repos::Repo;

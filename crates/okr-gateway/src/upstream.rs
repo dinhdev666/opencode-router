@@ -140,7 +140,9 @@ impl AbortHandle {
 
 fn is_timeout_reason(reason: Option<&str>) -> bool {
     match reason {
-        Some(r) => r == "upstream timeout" || r.contains("idle timeout"),
+        Some(r) => {
+            r == "upstream timeout" || r.contains("idle timeout") || r == "error_body_timeout"
+        }
         None => false,
     }
 }

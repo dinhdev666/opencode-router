@@ -129,8 +129,8 @@ fn column_names(repo: &Repo, table: &str) -> Vec<String> {
 fn open_applies_schema_pragmas_and_creates_secret() {
     let dir = TempDir::new("schema");
     let repo = Repo::open(&app_config(dir.path(), "")).unwrap();
-    assert_eq!(SCHEMA_VERSION, 5);
-    assert_eq!(repo.user_version().unwrap(), 5);
+    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(repo.user_version().unwrap(), 6);
     assert_eq!(repo.query_i64("PRAGMA busy_timeout").unwrap(), Some(5000));
     assert_eq!(repo.query_i64("PRAGMA foreign_keys").unwrap(), Some(1));
     let journal: String = repo
@@ -201,7 +201,7 @@ fn open_applies_schema_pragmas_and_creates_secret() {
     // Reopen: same secret, schema idempotent.
     let repo = Repo::open(&app_config(dir.path(), "")).unwrap();
     assert_eq!(repo.secret(), secret);
-    assert_eq!(repo.user_version().unwrap(), 5);
+    assert_eq!(repo.user_version().unwrap(), 6);
 }
 
 #[test]
@@ -259,7 +259,7 @@ fn secret_handling_env_precedence_and_legacy_files() {
             & 0o777;
         assert_eq!(mode, 0o600);
     }
-    assert_eq!(repo.user_version().unwrap(), 5);
+    assert_eq!(repo.user_version().unwrap(), 6);
 }
 
 #[test]
@@ -297,7 +297,7 @@ fn migrations_upgrade_legacy_columns_and_preserve_newer_version() {
         .unwrap();
     }
     let repo = Repo::open_paths(&db_path, dir.path(), "").unwrap();
-    assert_eq!(repo.user_version().unwrap(), 5);
+    assert_eq!(repo.user_version().unwrap(), 6);
     let key_columns = column_names(&repo, "api_keys");
     for column in [
         "rate_limit_rpm",
@@ -346,7 +346,7 @@ fn migrations_upgrade_legacy_columns_and_preserve_newer_version() {
     drop(repo);
     // Idempotent re-open.
     let repo = Repo::open_paths(&db_path, dir.path(), "").unwrap();
-    assert_eq!(repo.user_version().unwrap(), 5);
+    assert_eq!(repo.user_version().unwrap(), 6);
     drop(repo);
     // A newer file keeps its generation.
     let newer_dir = TempDir::new("newer");
@@ -923,6 +923,8 @@ fn api_keys_limits_rotation_expiry_usage_and_malformed_allowlists() {
         daily_request_limit: Some(10),
         daily_token_limit: Some(1000),
         monthly_token_limit: Some(10000),
+        allowed_cidrs: None,
+        allowed_surfaces: None,
     };
     let limited = repo.create_api_key("phone", &limits).unwrap();
     assert_eq!(limited.row.rate_limit_rpm, 60);
@@ -1845,7 +1847,7 @@ fn oracle_fixture_is_readable_and_writable_in_a_copy() {
         std::fs::copy(&source_secret, dir.path().join(".secret")).unwrap();
     }
     let repo = Repo::open_paths(&db_copy, dir.path(), "").unwrap();
-    assert_eq!(repo.user_version().unwrap(), 5);
+    assert_eq!(repo.user_version().unwrap(), 6);
     if source_secret.exists() {
         assert_eq!(repo.secret(), "oracle-secret");
     }
@@ -1957,4 +1959,56 @@ fn oracle_fixture_is_readable_and_writable_in_a_copy() {
         .query_row("SELECT COUNT(*) FROM request_logs", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 1);
+}
+
+#[test]
+fn archive_preserves_upstream_id_and_union_view_dedupes() {
+    let repo = Repo::open_in_memory().unwrap();
+    let mut entry = log_row("arch-up", 1_000);
+    entry.upstream_request_id = Some("up-123".to_string());
+    repo.insert_log(&entry).unwrap();
+    assert_eq!(repo.archive_logs_before(2_000).unwrap(), 1);
+    let archived = repo.get_log("arch-up").unwrap().unwrap();
+    assert_eq!(archived.upstream_request_id.as_deref(), Some("up-123"));
+    let view_id: Option<String> = repo
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT upstream_request_id FROM request_logs_all WHERE id = 'arch-up'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .unwrap();
+    assert_eq!(view_id.as_deref(), Some("up-123"));
+    let duplicates: i64 = repo
+        .query_i64("SELECT COUNT(*) FROM request_logs_all WHERE id = 'arch-up'")
+        .unwrap()
+        .unwrap();
+    assert_eq!(duplicates, 1);
+}
+
+#[test]
+fn api_key_restrictions_round_trip_and_patch() {
+    let repo = Repo::open_in_memory().unwrap();
+    let limits = ApiKeyLimitsInput {
+        allowed_cidrs: Some(vec!["10.0.0.0/8".to_string()]),
+        allowed_surfaces: Some(vec!["chat".to_string()]),
+        ..ApiKeyLimitsInput::default()
+    };
+    let created = repo.create_api_key("restricted", &limits).unwrap();
+    assert_eq!(created.row.allowed_cidrs, vec!["10.0.0.0/8"]);
+    assert_eq!(created.row.allowed_surfaces, vec!["chat"]);
+    let patched = repo
+        .update_api_key(
+            &created.row.id,
+            &ApiKeyPatch {
+                allowed_surfaces: Some(vec!["models".to_string()]),
+                ..ApiKeyPatch::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(patched.allowed_cidrs, vec!["10.0.0.0/8"]);
+    assert_eq!(patched.allowed_surfaces, vec!["models"]);
 }

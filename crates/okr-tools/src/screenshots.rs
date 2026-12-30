@@ -1,6 +1,6 @@
 use crate::harness::{
-    harness_env, parse_port, resolve_e2e_bin, resolve_okr_bin, sleep_ms, stop_child,
-    wait_for_http_ok, TempDir,
+    assert_port_free, harness_env, parse_port, resolve_e2e_bin, resolve_okr_bin, sleep_ms,
+    stop_child, wait_for_http_ok, ChildLogs, TempDir,
 };
 use base64::Engine as _;
 use serde::Serialize;
@@ -123,12 +123,6 @@ fn chrome_version(binary: &str, timeout_ms: u64) -> Option<String> {
 
 /// Verifies a Chrome binary is usable; returns Ok(false) for a non-strict SKIP.
 pub async fn ensure_chrome(chrome_path: &str, strict: bool) -> Result<bool, String> {
-    if std::env::var("CHROME_PATH")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
-        return Ok(true);
-    }
     let path = Path::new(chrome_path);
     let mut problem = String::new();
     match std::fs::metadata(path) {
@@ -274,7 +268,11 @@ struct Cdp {
 }
 
 impl Cdp {
-    async fn attach(port: u16) -> Result<Self, String> {
+    async fn attach(
+        port: u16,
+        child: &mut tokio::process::Child,
+        logs: &ChildLogs,
+    ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))
@@ -283,6 +281,13 @@ impl Cdp {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut ws_url: Option<String> = None;
         while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!(
+                    "Chrome exited (code={:?}) before CDP on port {port} became ready\n{}",
+                    status.code(),
+                    logs.tail(2_000)
+                ));
+            }
             if let Ok(response) = client
                 .get(format!("http://127.0.0.1:{port}/json/list"))
                 .send()
@@ -645,21 +650,23 @@ async fn spawn_child(
     args: &[&str],
     env: Vec<(String, String)>,
     cwd: Option<&Path>,
-) -> Result<tokio::process::Child, String> {
+) -> Result<(tokio::process::Child, ChildLogs), String> {
     let mut command = Command::new(bin);
     command
         .args(args)
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    command
+    let mut child = command
         .spawn()
-        .map_err(|err| format!("could not start {}: {err}", bin.display()))
+        .map_err(|err| format!("could not start {}: {err}", bin.display()))?;
+    let logs = ChildLogs::attach(&mut child);
+    Ok((child, logs))
 }
 
 /// Runs the screenshot/CDP check; returns the process exit code.
@@ -734,14 +741,32 @@ async fn run_inner(
             options.root.display()
         ));
     };
+    assert_port_free(options.port, "--port")?;
+    assert_port_free(options.mock_port, "--mockPort")?;
+    assert_port_free(options.cdp_port, "--cdpPort")?;
     let base = format!("http://127.0.0.1:{}", options.port);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|err| format!("could not build HTTP client: {err}"))?;
     let mock_env = harness_env(&[
         ("MOCK_PORT", &options.mock_port.to_string()),
         ("MOCK_NAME", "demo"),
         ("MOCK_KEY", "sk-dummy-123"),
     ]);
-    let mock = spawn_child(&mock_bin, &["mock-upstream"], mock_env, Some(data_dir)).await?;
+    let (mock, mock_logs) =
+        spawn_child(&mock_bin, &["mock-upstream"], mock_env, Some(data_dir)).await?;
     children.push(mock);
+    wait_for_http_ok(
+        &client,
+        &format!("http://127.0.0.1:{}/__stats", options.mock_port),
+        children.last_mut().expect("mock child was just pushed"),
+        &mock_logs,
+        Duration::from_secs(30),
+        150,
+    )
+    .await?;
     let overrides = [
         ("PORT", options.port.to_string()),
         ("HOST", "127.0.0.1".to_string()),
@@ -763,24 +788,14 @@ async fn run_inner(
         .iter()
         .map(|(key, value)| (*key, value.as_str()))
         .collect();
-    let server = spawn_child(&okr_bin, &[], harness_env(&env_overrides), Some(data_dir)).await?;
+    let (server, server_logs) =
+        spawn_child(&okr_bin, &[], harness_env(&env_overrides), Some(data_dir)).await?;
     children.push(server);
-
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|err| format!("could not build HTTP client: {err}"))?;
-    wait_for_http_ok(
-        &client,
-        &format!("http://127.0.0.1:{}/__stats", options.mock_port),
-        Duration::from_secs(30),
-        150,
-    )
-    .await?;
     wait_for_http_ok(
         &client,
         &format!("{base}/health"),
+        children.last_mut().expect("server child was just pushed"),
+        &server_logs,
         Duration::from_secs(30),
         150,
     )
@@ -905,9 +920,15 @@ async fn run_inner(
         "about:blank".to_string(),
     ];
     let arg_refs: Vec<&str> = chrome_args.iter().map(|s| s.as_str()).collect();
-    let chrome = spawn_child(Path::new(chrome_path), &arg_refs, harness_env(&[]), None).await?;
+    let (chrome, chrome_logs) =
+        spawn_child(Path::new(chrome_path), &arg_refs, harness_env(&[]), None).await?;
     children.push(chrome);
-    let mut cdp = Cdp::attach(options.cdp_port).await?;
+    let mut cdp = Cdp::attach(
+        options.cdp_port,
+        children.last_mut().expect("chrome child was just pushed"),
+        &chrome_logs,
+    )
+    .await?;
     cdp.send("Page.enable", json!({})).await?;
     cdp.send("Runtime.enable", json!({})).await?;
     cdp.send(
@@ -1080,5 +1101,17 @@ mod tests {
         let parsed = parse_screenshot_args(root, &args).unwrap();
         assert_eq!(parsed.port, 20200);
         assert!(parsed.strict);
+    }
+
+    #[tokio::test]
+    async fn chrome_path_override_is_validated_like_default() {
+        let err = ensure_chrome("/nonexistent/okr-test-chrome", true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Chrome unusable"), "{err}");
+        let skipped = ensure_chrome("/nonexistent/okr-test-chrome", false)
+            .await
+            .unwrap();
+        assert!(!skipped);
     }
 }

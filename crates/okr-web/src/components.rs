@@ -317,13 +317,12 @@ pub fn Modal(
     let width = modal_width(size);
     let children = children.clone();
     let footer = footer.clone();
-    let description = description.clone();
     view! {
         {move || {
             if !open.get() { return None; }
             let children = children.clone();
             let footer = footer.clone();
-            let description = description.clone();
+            let description = description;
             let title_text = title.get();
             let title_attr = title_text.clone();
             let desc_text = description.as_ref().map(|d| d.get());
@@ -514,6 +513,7 @@ pub fn CopyButton(
     value: String,
     #[prop(default = "Copy")] label: &'static str,
     #[prop(default = "sm")] size: &'static str,
+    #[prop(optional)] on_result: Option<Callback<bool>>,
 ) -> impl IntoView {
     let copied = RwSignal::new(false);
     let failed = RwSignal::new(false);
@@ -522,23 +522,30 @@ pub fn CopyButton(
     let click = move |_| {
         let value = value_for_click.clone();
         let toast = toast;
+        let on_result = on_result;
         spawn_local(async move {
             let ok = copy_text(&value).await;
             copied.set(ok);
             failed.set(!ok);
+            if let Some(cb) = on_result {
+                cb.run(ok);
+            }
             if !ok {
                 toast.error(
                     "Copy failed",
                     Some("Select the value and copy it manually before closing this dialog."),
                 );
             }
-            if let Some(win) = web_sys::window() {
-                let reset = Closure::once_into_js(move || {
-                    copied.set(false);
-                    failed.set(false);
-                });
-                if let Ok(func) = reset.dyn_into::<js_sys::Function>() {
-                    let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&func, 1600);
+            // Success feedback is transient; a failure stays visible until retry succeeds.
+            if ok {
+                if let Some(win) = web_sys::window() {
+                    let reset = Closure::once_into_js(move || {
+                        copied.set(false);
+                    });
+                    if let Ok(func) = reset.dyn_into::<js_sys::Function>() {
+                        let _ =
+                            win.set_timeout_with_callback_and_timeout_and_arguments_0(&func, 1600);
+                    }
                 }
             }
         });
@@ -553,7 +560,7 @@ pub fn CopyButton(
         }
     };
     view! {
-        <button type="button" class="btn btn-ghost btn-sm" on:click=click aria-label=aria.clone() title=aria>
+        <button type="button" class="btn btn-ghost btn-sm" on:click=click aria-label=aria title=aria>
             {move || if copied.get() {
                 view! { <span style="color: var(--ok)"><Icon name="Check" class="h-3.5 w-3.5"/></span> }.into_any()
             } else if failed.get() {
@@ -720,7 +727,6 @@ pub fn SectionCard(
     #[prop(optional_no_strip)] body_id: Option<&'static str>,
     children: ChildrenFn,
 ) -> impl IntoView {
-    let description = description.clone();
     view! {
         <section class=format!("panel overflow-hidden {class_name}")>
             <header class="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5" style="border-bottom: 1px solid var(--border)">
@@ -886,6 +892,23 @@ fn prefers_reduced_motion() -> bool {
         .unwrap_or(false)
 }
 
+struct NumberAnimation {
+    handle: Option<i32>,
+    closure: Option<Closure<dyn FnMut()>>,
+}
+
+fn stop_number_animation(slot: &Rc<RefCell<Option<NumberAnimation>>>) {
+    let Some(animation) = slot.borrow_mut().take() else {
+        return;
+    };
+    if let Some(handle) = animation.handle {
+        if let Some(win) = web_sys::window() {
+            win.clear_interval_with_handle(handle);
+        }
+    }
+    drop(animation.closure);
+}
+
 #[component]
 pub fn AnimatedNumber(
     #[prop(into)] value: Signal<f64>,
@@ -898,7 +921,14 @@ pub fn AnimatedNumber(
         0.0
     });
     let last_reset = RwSignal::new(reset_key.map(|k| k.get_untracked()).unwrap_or_default());
+    let animation: Rc<RefCell<Option<NumberAnimation>>> = Rc::new(RefCell::new(None));
+    let generation = Rc::new(Cell::new(0u64));
+    {
+        let animation = animation.clone();
+        on_cleanup_local(move || stop_number_animation(&animation));
+    }
     Effect::new(move |_| {
+        stop_number_animation(&animation);
         let target = value.get();
         let target = if target.is_finite() { target } else { 0.0 };
         let reset_now = reset_key.map(|k| k.get()).unwrap_or_default();
@@ -917,18 +947,39 @@ pub fn AnimatedNumber(
             display.set(target);
             return;
         };
-        let handle: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+        let next_generation = generation.get().wrapping_add(1);
+        generation.set(next_generation);
         let started = crate::format::now_ms();
-        let handle_tick = handle.clone();
         let window_tick = win.clone();
+        let animation_tick = animation.clone();
+        let generation_tick = generation.clone();
         let tick = Closure::<dyn FnMut()>::new(move || {
             let progress = ((crate::format::now_ms() - started) / 750.0).min(1.0);
             let eased = 1.0 - (1.0 - progress).powi(3);
             let next = from + (target - from) * eased;
             if progress >= 1.0 {
                 display.set(target);
-                if let Some(h) = handle_tick.take() {
-                    window_tick.clear_interval_with_handle(h);
+                if let Some(anim) = animation_tick.borrow_mut().as_mut() {
+                    if let Some(handle) = anim.handle.take() {
+                        window_tick.clear_interval_with_handle(handle);
+                    }
+                }
+                // Drop the callback after it returns: dropping a closure while it is
+                // executing would free the wasm-bindgen trampoline still on the stack.
+                let animation_drop = animation_tick.clone();
+                let generation_drop = generation_tick.clone();
+                let drop_cb = Closure::once_into_js(move || {
+                    if generation_drop.get() != next_generation {
+                        return;
+                    }
+                    if let Ok(mut slot) = animation_drop.try_borrow_mut() {
+                        slot.take();
+                    }
+                });
+                if let Ok(func) = drop_cb.dyn_into::<js_sys::Function>() {
+                    if let Some(win) = web_sys::window() {
+                        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&func, 0);
+                    }
                 }
             } else {
                 display.set(next);
@@ -938,16 +989,11 @@ pub fn AnimatedNumber(
             tick.as_ref().unchecked_ref(),
             16,
         ) {
-            handle.set(Some(h));
-            std::mem::forget(tick);
+            *animation.borrow_mut() = Some(NumberAnimation {
+                handle: Some(h),
+                closure: Some(tick),
+            });
         }
-        on_cleanup_local(move || {
-            if let Some(h) = handle.take() {
-                if let Some(w) = web_sys::window() {
-                    w.clear_interval_with_handle(h);
-                }
-            }
-        });
     });
     view! { <span class="num">{move || format(display.get())}</span> }
 }

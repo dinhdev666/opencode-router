@@ -67,7 +67,11 @@ pub async fn run(h: &Harness, r: &mut Reporter) {
             format!("wrong password code={}", code(&denied_body)),
         )?;
         let exported = h
-            .admin_resp("POST", "/settings/export", Some(json!({"password": "123456"})))
+            .admin_resp(
+                "POST",
+                "/settings/export",
+                Some(json!({"password": "123456", "encrypt": false})),
+            )
             .await?;
         crate::http::require(exported.ok(), format!("export failed: {}", exported.status))?;
         crate::http::require(

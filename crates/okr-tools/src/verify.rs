@@ -36,7 +36,14 @@ pub fn verify_stages() -> Vec<VerifyStage> {
             timeout_ms: 15 * 60_000,
             commands: vec![command(
                 "cargo",
-                &["clippy", "--all-targets", "--", "-D", "warnings"],
+                &[
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
             )],
         },
         VerifyStage {
@@ -44,7 +51,7 @@ pub fn verify_stages() -> Vec<VerifyStage> {
             label: "unit tests",
             slow: false,
             timeout_ms: 15 * 60_000,
-            commands: vec![command("cargo", &["test"])],
+            commands: vec![command("cargo", &["test", "--workspace"])],
         },
         VerifyStage {
             id: "check-docs",
@@ -59,6 +66,13 @@ pub fn verify_stages() -> Vec<VerifyStage> {
             slow: false,
             timeout_ms: 3 * 60_000,
             commands: vec![command("__self__", &["check-env-example"])],
+        },
+        VerifyStage {
+            id: "check-workflows",
+            label: "workflow action pins",
+            slow: false,
+            timeout_ms: 3 * 60_000,
+            commands: vec![command("__self__", &["check-workflows"])],
         },
         VerifyStage {
             id: "self-test-docs",
@@ -426,7 +440,12 @@ mod tests {
         assert_eq!(ids.last().copied(), Some("e2e"));
         assert!(ids.contains(&"check-docs"));
         assert!(ids.contains(&"self-test-docs"));
+        assert!(ids.contains(&"check-workflows"));
         assert!(ids.contains(&"smoke"));
+        let clippy = stages.iter().find(|s| s.id == "clippy").unwrap();
+        assert!(clippy.commands[0].iter().any(|arg| arg == "--workspace"));
+        let test = stages.iter().find(|s| s.id == "test").unwrap();
+        assert!(test.commands[0].iter().any(|arg| arg == "--workspace"));
         let fast = plan_stages(true);
         assert!(fast.iter().all(|stage| !stage.slow || stage.id == "smoke"));
         assert!(!fast

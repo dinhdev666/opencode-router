@@ -213,9 +213,13 @@ pub fn request_info_from_headers(state: &AdminState, headers: &HeaderMap) -> Req
         headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .and_then(|s| {
+                s.split(',')
+                    .rev()
+                    .map(str::trim)
+                    .find(|part| !part.is_empty())
+                    .map(str::to_string)
+            })
     } else {
         None
     };

@@ -37,7 +37,7 @@ pub fn pagination_page_count(total: u64, page_size: u32, override_count: Option<
     if page_size == 0 {
         return 1;
     }
-    (((total + page_size as u64 - 1) / page_size as u64).max(1)) as u32
+    total.div_ceil(page_size as u64).max(1) as u32
 }
 pub fn page_size_options(presets: &[u32], page_size: u32) -> Vec<u32> {
     let mut usable: Vec<u32> = presets
@@ -579,6 +579,84 @@ pub fn models_from_text(value: &str) -> Vec<String> {
         .filter(|l| !l.is_empty())
         .collect()
 }
+pub const KEY_SURFACES: [&str; 5] = ["chat", "responses", "messages", "embeddings", "models"];
+
+/// Comma- or newline-separated list input used by key restriction fields.
+pub fn list_from_text(value: &str) -> Vec<String> {
+    value
+        .split([',', '\n', '\r'])
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_string())
+        .collect()
+}
+pub fn restrictions_to_text(items: &[String]) -> String {
+    items.join("\n")
+}
+fn valid_cidr(raw: &str) -> bool {
+    let (ip, prefix) = match raw.split_once('/') {
+        Some((ip, prefix)) => (ip, Some(prefix)),
+        None => (raw, None),
+    };
+    let Ok(addr) = ip.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Some(prefix) = prefix else {
+        return true;
+    };
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    prefix
+        <= match addr {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        }
+}
+pub type KeyFieldErrors = (Option<String>, Option<String>);
+pub fn key_access_from_fields(
+    cidrs_text: &str,
+    surfaces_text: &str,
+) -> Result<(Vec<String>, Vec<String>), KeyFieldErrors> {
+    let mut cidr_error = None;
+    let mut surface_error = None;
+    let mut cidrs: Vec<String> = Vec::new();
+    for cidr in list_from_text(cidrs_text) {
+        if cidrs.len() >= 64 {
+            cidr_error = Some("List at most 64 CIDR ranges.".to_string());
+            break;
+        }
+        if cidr.chars().count() > 64 {
+            cidr_error = Some("Every CIDR range must be at most 64 characters.".to_string());
+        } else if !valid_cidr(&cidr) {
+            cidr_error =
+                Some("Enter CIDR ranges like 203.0.113.0/24 or 2001:db8::/32.".to_string());
+        } else if !cidrs.contains(&cidr) {
+            cidrs.push(cidr);
+        }
+    }
+    let mut surfaces: Vec<String> = Vec::new();
+    for surface in list_from_text(surfaces_text) {
+        let surface = surface.to_ascii_lowercase();
+        if surfaces.len() >= 8 {
+            surface_error = Some("List at most 8 surfaces.".to_string());
+            break;
+        }
+        if !KEY_SURFACES.contains(&surface.as_str()) {
+            surface_error = Some(format!("Allowed surfaces: {}.", KEY_SURFACES.join(", ")));
+        } else if !surfaces.contains(&surface) {
+            surfaces.push(surface);
+        }
+    }
+    if cidr_error.is_some() || surface_error.is_some() {
+        Err((cidr_error, surface_error))
+    } else {
+        Ok((cidrs, surfaces))
+    }
+}
 pub fn date_time_local_value(ts: Option<f64>) -> String {
     let Some(ms) = ts.filter(|v| v.is_finite()) else {
         return String::new();
@@ -608,7 +686,7 @@ pub fn key_status(key: &ApiKey, now: f64) -> &'static str {
 pub fn limits_from_fields(
     rate_limit: &str,
     models_text: &str,
-) -> Result<(u64, Vec<String>), (Option<String>, Option<String>)> {
+) -> Result<(u64, Vec<String>), KeyFieldErrors> {
     let raw = rate_limit.trim();
     let mut err_rate = None;
     let mut rate = 0u64;
@@ -658,33 +736,45 @@ pub struct KeyEditPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_cidrs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_surfaces: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Option<f64>>,
+}
+#[derive(Default)]
+pub struct KeyEditErrors {
+    pub name: Option<String>,
+    pub rate_limit: Option<String>,
+    pub models: Option<String>,
+    pub expires_at: Option<String>,
+    pub cidrs: Option<String>,
+    pub surfaces: Option<String>,
+}
+pub struct KeyEditForm<'a> {
+    pub name: &'a str,
+    pub rate_limit: &'a str,
+    pub models: &'a str,
+    pub cidrs: &'a str,
+    pub surfaces: &'a str,
+    pub expires_at: &'a str,
 }
 pub fn key_edit_patch(
     key: &ApiKey,
-    name: &str,
-    rate_limit: &str,
-    models: &str,
-    expires_at: &str,
+    form: KeyEditForm<'_>,
     now: f64,
-) -> Result<
-    KeyEditPatch,
-    (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ),
-> {
+) -> Result<KeyEditPatch, Box<KeyEditErrors>> {
     let mut en = None;
     let mut er = None;
     let mut em = None;
     let mut ee = None;
-    let name = name.trim();
+    let mut ec = None;
+    let mut es = None;
+    let name = form.name.trim();
     if name.is_empty() {
         en = Some("Give the key a name so you can identify it later.".into());
     }
-    let raw_rate = rate_limit.trim();
+    let raw_rate = form.rate_limit.trim();
     let mut rate_limit_rpm = 0u64;
     if !raw_rate.is_empty() {
         let parsed = if raw_rate.bytes().all(|b| b.is_ascii_digit()) {
@@ -699,29 +789,46 @@ pub fn key_edit_patch(
             }
         }
     }
-    let allowed = models_from_text(models);
+    let allowed = models_from_text(form.models);
     if allowed.len() > 200 {
         em = Some("List at most 200 model ids.".into());
     } else if allowed.iter().any(|m| m.chars().count() > 200) {
         em = Some("Every model id must be at most 200 characters.".into());
     }
+    let (allowed_cidrs, allowed_surfaces) = match key_access_from_fields(form.cidrs, form.surfaces)
+    {
+        Ok(values) => values,
+        Err((cidr_error, surface_error)) => {
+            ec = cidr_error;
+            es = surface_error;
+            (Vec::new(), Vec::new())
+        }
+    };
     let current_local = date_time_local_value(key.expires_at);
     let mut expiry_patch: Option<Option<f64>> = None;
-    if expires_at.trim() != current_local {
-        if expires_at.trim().is_empty() {
+    if form.expires_at.trim() != current_local {
+        if form.expires_at.trim().is_empty() {
             if key.expires_at.is_some() {
                 expiry_patch = Some(None);
             }
         } else {
-            match local_input_to_epoch_ms(expires_at.trim()) {
+            match local_input_to_epoch_ms(form.expires_at.trim()) {
                 None => ee = Some("Enter a valid expiry date and time.".into()),
                 Some(ms) if ms <= now => ee = Some("Expiry must be in the future.".into()),
                 Some(ms) => expiry_patch = Some(Some(ms)),
             }
         }
     }
-    if en.is_some() || er.is_some() || em.is_some() || ee.is_some() {
-        return Err((en, er, em, ee));
+    if en.is_some() || er.is_some() || em.is_some() || ee.is_some() || ec.is_some() || es.is_some()
+    {
+        return Err(Box::new(KeyEditErrors {
+            name: en,
+            rate_limit: er,
+            models: em,
+            expires_at: ee,
+            cidrs: ec,
+            surfaces: es,
+        }));
     }
     Ok(KeyEditPatch {
         name: name.into(),
@@ -732,6 +839,16 @@ pub fn key_edit_patch(
         },
         allowed_models: if allowed != key.allowed_models {
             Some(allowed)
+        } else {
+            None
+        },
+        allowed_cidrs: if allowed_cidrs != key.allowed_cidrs {
+            Some(allowed_cidrs)
+        } else {
+            None
+        },
+        allowed_surfaces: if allowed_surfaces != key.allowed_surfaces {
+            Some(allowed_surfaces)
         } else {
             None
         },
@@ -1038,18 +1155,29 @@ pub fn settings_defaults() -> SettingsValues {
         ("upstream_user_agent", "opencode-router/1.0"),
         ("stream_idle_timeout_ms", "120"),
         ("upstream_response_max_bytes", "0"),
+        ("alert_event_quota", "true"),
+        ("alert_event_rate_limit", "true"),
+        ("alert_error_rate_threshold_percent", "0"),
         ("alert_webhook_url", ""),
         ("alert_min_severity", "warn"),
+        ("response_cache_enabled", "false"),
+        ("response_cache_ttl_ms", "60"),
+        ("response_cache_max_entries", "256"),
+        ("auto_backup_enabled", "false"),
+        ("backup_interval_ms", "86400"),
+        ("backup_keep", "14"),
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect()
 }
-pub const SECOND_SETTINGS: [&str; 4] = [
+pub const SECOND_SETTINGS: [&str; 6] = [
     "provider_cooldown_ms",
     "request_timeout_ms",
     "model_sync_interval_ms",
     "stream_idle_timeout_ms",
+    "response_cache_ttl_ms",
+    "backup_interval_ms",
 ];
 fn ms_to_seconds(value: &str) -> String {
     value
@@ -1196,6 +1324,41 @@ pub fn numeric_specs() -> Vec<(&'static str, i64, i64, Option<i64>, &'static str
             1_073_741_824,
             Some(1024),
             "Bytes buffered from one upstream response (0 = unlimited, otherwise 1 KiB–1 GiB).",
+        ),
+        (
+            "alert_error_rate_threshold_percent",
+            0,
+            100,
+            None,
+            "Alert when the request error rate exceeds this percent (0 = disabled).",
+        ),
+        (
+            "response_cache_ttl_ms",
+            1,
+            86_400,
+            None,
+            "Seconds a cached response stays fresh (default 60).",
+        ),
+        (
+            "response_cache_max_entries",
+            1,
+            10_000,
+            None,
+            "Maximum number of cached responses (default 256).",
+        ),
+        (
+            "backup_interval_ms",
+            60,
+            2_592_000,
+            None,
+            "Seconds between automatic backups (default 86400 = one day).",
+        ),
+        (
+            "backup_keep",
+            1,
+            100,
+            None,
+            "Number of automatic backups kept (default 14).",
         ),
     ]
 }
@@ -1533,10 +1696,12 @@ mod tests {
 
     #[test]
     fn absolute_range_validation_and_query() {
-        let mut f = LogFilters::default();
-        f.range = "custom".into();
-        f.from = "100".into();
-        f.to = "200".into();
+        let mut f = LogFilters {
+            range: "custom".into(),
+            from: "100".into(),
+            to: "200".into(),
+            ..Default::default()
+        };
         let q = log_filters_to_query(&f, 1_000.0);
         assert!(q.contains(&("since".into(), "100".into())));
         assert!(q.contains(&("until".into(), "200".into())));
@@ -1544,8 +1709,10 @@ mod tests {
         assert!(!log_filters_to_query(&f, 1_000.0)
             .iter()
             .any(|(k, _)| k == "since"));
-        let mut rel = LogFilters::default();
-        rel.range = "1h".into();
+        let rel = LogFilters {
+            range: "1h".into(),
+            ..Default::default()
+        };
         let q = log_filters_to_query(&rel, 10_000_000.0);
         assert!(q.contains(&("since".into(), "6400000".into())));
     }
@@ -1611,6 +1778,26 @@ mod tests {
             compute_dirty_keys(Some(&display), Some(&vals)),
             vec!["request_timeout_ms".to_string()]
         );
+        let defaults = settings_defaults();
+        for key in [
+            "response_cache_enabled",
+            "response_cache_ttl_ms",
+            "response_cache_max_entries",
+            "auto_backup_enabled",
+            "backup_interval_ms",
+            "backup_keep",
+            "alert_event_quota",
+            "alert_event_rate_limit",
+            "alert_error_rate_threshold_percent",
+        ] {
+            assert!(defaults.contains_key(key), "missing default for {key}");
+        }
+        let mut new_vals: SettingsValues = HashMap::new();
+        new_vals.insert("response_cache_ttl_ms".into(), "60".into());
+        new_vals.insert("backup_interval_ms".into(), "86400".into());
+        let server = to_server_settings(&new_vals);
+        assert_eq!(server.get("response_cache_ttl_ms").unwrap(), "60000");
+        assert_eq!(server.get("backup_interval_ms").unwrap(), "86400000");
     }
 
     #[test]
@@ -1639,6 +1826,22 @@ mod tests {
         );
         let (rate_error, _) = limits_from_fields("abc", "").unwrap_err();
         assert!(rate_error.unwrap().contains("whole number"));
+        let (cidrs, surfaces) = key_access_from_fields(
+            "203.0.113.0/24, 2001:db8::/32\n198.51.100.7",
+            "chat, embeddings",
+        )
+        .unwrap();
+        assert_eq!(cidrs.len(), 3);
+        assert_eq!(surfaces, vec!["chat", "embeddings"]);
+        assert!(key_access_from_fields("", "models").is_ok());
+        let (cidr_error, _) = key_access_from_fields("not-a-cidr", "").unwrap_err();
+        assert!(cidr_error.unwrap().contains("CIDR"));
+        let (_, surface_error) = key_access_from_fields("", "chat, admin").unwrap_err();
+        assert!(surface_error.unwrap().contains("Allowed surfaces"));
+        assert_eq!(
+            restrictions_to_text(&["chat".into(), "responses".into()]),
+            "chat\nresponses"
+        );
         let draft = ProviderForm {
             name: "P".into(),
             base_url: "ftp://x".into(),

@@ -29,6 +29,15 @@ pub const DEFAULT_SETTINGS_ENTRIES: &[(&str, &str)] = &[
     ("alert_webhook_url", ""),
     ("alert_webhook_secret", ""),
     ("alert_min_severity", "warn"),
+    ("alert_event_quota", "true"),
+    ("alert_event_rate_limit", "true"),
+    ("alert_error_rate_threshold_percent", "0"),
+    ("response_cache_enabled", "false"),
+    ("response_cache_ttl_ms", "60000"),
+    ("response_cache_max_entries", "256"),
+    ("auto_backup_enabled", "false"),
+    ("backup_interval_ms", "86400000"),
+    ("backup_keep", "14"),
 ];
 
 pub const LEGACY_DEFAULTS: &[(&str, &str, &str)] = &[

@@ -1,6 +1,6 @@
 # okr-db public API
 
-SQLite schema, migrations and repositories ported from `src/db/{schema,index,repos}.ts`.
+SQLite schema, migrations and repositories for OpenCode Router.
 All methods return `Result<_, DbError>`. `Repo` is cheaply cloneable (`Clone`) and
 `Send + Sync`; all access is serialized through one connection guarded by a reentrant
 mutex. Transactions are synchronous and re-entrant: calling `transaction` inside a

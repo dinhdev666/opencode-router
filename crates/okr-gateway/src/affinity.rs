@@ -7,13 +7,12 @@ pub const STICKY_AFFINITY_MAX_ENTRIES: usize = 1_000;
 
 use crate::state::AffinityState;
 
-fn lookup(entries: &mut Vec<(String, String, i64)>, key: &str, now: i64) -> Option<String> {
-    let index = entries.iter().position(|(k, _, _)| k == key)?;
-    if entries[index].2 <= now {
-        entries.remove(index);
+fn lookup(entries: &[(String, String, i64)], key: &str, now: i64) -> Option<String> {
+    let entry = entries.iter().find(|(k, _, _)| k == key)?;
+    if entry.2 <= now {
         return None;
     }
-    Some(entries[index].1.clone())
+    Some(entry.1.clone())
 }
 
 fn remember(
@@ -31,8 +30,7 @@ fn remember(
 }
 
 pub fn learned_model_owner(state: &AffinityState, model_id: &str, now: i64) -> Option<String> {
-    let mut entries = state.model_owner.clone();
-    lookup(&mut entries, model_id, now)
+    lookup(&state.model_owner, model_id, now)
 }
 
 pub fn remember_model_owner(
@@ -54,8 +52,7 @@ pub fn remember_model_owner(
 }
 
 pub fn learned_sticky_provider(affinity: &AffinityState, key: &str, now: i64) -> Option<String> {
-    let mut entries = affinity.sticky.clone();
-    lookup(&mut entries, key, now)
+    lookup(&affinity.sticky, key, now)
 }
 
 pub fn remember_sticky_provider(

@@ -174,7 +174,11 @@ impl ChildLogs {
         if text.len() <= limit {
             text
         } else {
-            text[text.len() - limit..].to_string()
+            let mut start = text.len() - limit;
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            text[start..].to_string()
         }
     }
 }
@@ -1180,5 +1184,20 @@ mod tests {
         assert!(first.is_dir());
         std::fs::remove_dir_all(&first).unwrap();
         std::fs::remove_dir_all(&second).unwrap();
+    }
+
+    #[test]
+    fn child_logs_tail_respects_char_boundaries() {
+        let logs = ChildLogs::new();
+        logs.buf
+            .lock()
+            .unwrap()
+            .push_str("boot failed: nhà cung cấp không khả dụng — 提供者失敗");
+        assert_eq!(logs.tail(4), "敗");
+        assert_eq!(logs.tail(7), "失敗");
+        for limit in 0..=logs.text().len() {
+            let tail = logs.tail(limit);
+            assert!(tail.len() <= limit);
+        }
     }
 }

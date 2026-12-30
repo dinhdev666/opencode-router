@@ -145,6 +145,8 @@ pub struct ApiKeyPatch {
     pub daily_request_limit: Option<i64>,
     pub daily_token_limit: Option<i64>,
     pub monthly_token_limit: Option<i64>,
+    pub allowed_cidrs: Option<Vec<String>>,
+    pub allowed_surfaces: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default)]

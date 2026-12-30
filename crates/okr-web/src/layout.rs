@@ -159,7 +159,7 @@ pub fn ReadinessChecklist(
             </ul>
         }.into_any();
     }
-    let full = view! {
+    view! {
         <ol class="grid gap-2.5 sm:grid-cols-3">
             {steps.into_iter().enumerate().map(|(index, step)| {
                 let to = step.to.to_string();
@@ -184,8 +184,7 @@ pub fn ReadinessChecklist(
                 }
             }).collect_view()}
         </ol>
-    }.into_any();
-    full
+    }.into_any()
 }
 
 #[component]
@@ -317,17 +316,15 @@ pub fn Sidebar(#[prop(into)] mobile_open: Signal<bool>, on_close: Callback<()>) 
             .unwrap_or_else(|| "1.0.0".into());
         let pathname = location.pathname.get();
         let port = web_sys::window()
-            .and_then(|w| {
+            .map(|w| {
                 let loc = w.location();
                 let port = loc.port().unwrap_or_default();
                 if !port.is_empty() {
-                    Some(port)
+                    port
+                } else if loc.protocol().unwrap_or_default() == "https:" {
+                    "443".into()
                 } else {
-                    Some(if loc.protocol().unwrap_or_default() == "https:" {
-                        "443".into()
-                    } else {
-                        "80".into()
-                    })
+                    "80".into()
                 }
             })
             .unwrap_or_else(|| "80".into());

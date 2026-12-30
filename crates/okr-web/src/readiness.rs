@@ -91,7 +91,7 @@ pub fn ReadinessProvider(children: Children) -> impl IntoView {
         resource,
         || "bootstrap".to_string(),
         move || auth.status.get() == AuthStatus::Authenticated && !suspended.get(),
-        |signal| api::bootstrap(signal),
+        api::bootstrap,
     );
     poll_resource(resource, move || {
         if auth.status.get() == AuthStatus::Authenticated && !suspended.get() {

@@ -1,7 +1,6 @@
 # okr-e2e — Rust acceptance harness
 
-Rust port of `scripts/e2e.ts`, `scripts/lib/e2e-http.ts`, `scripts/lib/harness.ts` and
-`scripts/mock-upstream.ts`. It boots the built `okr` binary against a throw-away `DATA_DIR`,
+Rust acceptance harness. It boots the built `okr` binary against a throw-away `DATA_DIR`,
 runs deterministic in-process mock upstreams (A/B) plus a recording upstream, and exercises the
 HTTP/SSE/Admin contract from `docs/SPEC.md` §2 and §3 with 148 named checks.
 
@@ -37,14 +36,14 @@ and exits 0.
 Exit codes: `0` all checks pass (and completeness floor holds), `1` any check failed /
 completeness failure / setup error / missing binary without skip.
 
-## Env knobs (same defaults as the TS harness)
+## Env knobs
 
 | Knob | Default | Meaning |
 | --- | --- | --- |
 | `E2E_PORT` | 20197 | Gateway port of the main harness |
 | `E2E_MOCK_A_PORT` | 20196 | Mock upstream A port |
 | `E2E_MOCK_B_PORT` | 20195 | Mock upstream B port |
-| `E2E_ALT_PORT` | free ephemeral port | Fixed port for auxiliary servers (SSRF, brute-force, boot failures, secondary server) |
+| `E2E_ALT_PORT` | free ephemeral port | Fixed port for auxiliary servers (SSRF, brute-force, secondary server) |
 | `E2E_REQUEST_TIMEOUT_MS` | 30000 | Per-request deadline for every harness HTTP call |
 | `OKR_BIN` | target/{debug,release}/okr | Path to the built `okr` binary |
 | `E2E_SKIP_MISSING_BINARY` | unset | `1`/`true` = exit 0 with `SKIP:` when the binary is missing |
@@ -52,13 +51,12 @@ completeness failure / setup error / missing binary without skip.
 | `MOCK_NAME` | `mock` | Provider/model name the mock advertises |
 | `MOCK_KEY` | `sk-dummy-123` | API key the mock expects |
 
-Ports are validated like the TS `parsePort`: non-digit / out-of-range overrides fail naming the
+Ports are validated as digits only: non-digit / out-of-range overrides fail naming the
 knob (`E2E_PORT must be a port number, got "abc"`).
 
 ## Mock upstream (`mock-upstream` subcommand)
 
-Standalone deterministic upstream, same behavior as `scripts/mock-upstream.ts` plus extra
-OpenAI surfaces:
+Standalone deterministic mock upstream with extra OpenAI surfaces:
 
 - `GET /v1/models` (and `/models`), `POST /v1/chat/completions`, `/v1/responses`,
   `/v1/messages`, `/v1/embeddings`, `/v1/completions`, `/v1/moderations`,
@@ -111,23 +109,22 @@ cargo test -p okr-e2e
 cargo test -p okr-e2e --test acceptance -- --ignored --nocapture
 ```
 
-## Deliberate differences from the TS harness
+## Deliberate design choices
 
 - Mock upstreams A/B and the recorder run in-process (real HTTP servers on the fixed/ephemeral
-  ports) instead of as spawned Node children; `/__control` and `/__stats` behave identically.
-- Extra checks not in TS: `/v1/completions` (plain + stream), `/v1/moderations`,
+  ports); `/__control` and `/__stats` expose their state.
+- Extra checks: `/v1/completions` (plain + stream), `/v1/moderations`,
   `/v1/images/generations`, encrypted settings export/import round-trip, wrong-current/short
   password rejection, rotate-secret success path, gateway auth-failure throttle, security
   headers/CSP on `/login` and `/health`, fresh-DB custom `DASHBOARD_PASSWORD` diagnostics.
-- Dashboard shell check asserts HTML + `/assets/` instead of the React mount id `id="root"`
-  (Leptos mount id may differ while rendering the same shell).
+- Dashboard shell check asserts HTML + `/assets/` and does not depend on the Leptos mount id.
 - `round-robin` waits (≤4s) for the `/stats` short TTL cache before asserting `byProvider`.
 - The 55 session logins for revoke-all run in parallel to keep debug-build scrypt runtime bounded.
-- `--filter` is a debugging aid not present in TS.
+- `--filter` is a debugging aid that disables the completeness floor.
 
 ## Known gaps
 
-- Live-provider smoke (`scripts/live-check.ts`) is not part of this crate.
+- Live-provider smoke (`okr-tools live-check`) is not part of this crate.
 - Alert webhook delivery is only covered by the no-webhook `400` validation; no outbound
   webhook receiver is started.
 - Scheduler/retention interval ticks are covered indirectly (diagnostics scheduler shape, prune

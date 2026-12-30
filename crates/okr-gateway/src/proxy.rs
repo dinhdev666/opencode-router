@@ -4,12 +4,13 @@
 use crate::affinity::{
     learned_model_owner, learned_sticky_provider, remember_model_owner, remember_sticky_provider,
 };
+use crate::cache::{CachedResponse, ResponseCache};
 use crate::forward_headers::forward_headers;
 use crate::logging::{
     emit_provider_transition, new_attempt, provider_failure_state, record_request_log, NewAttempt,
     RequestLogInput,
 };
-use crate::normalize::{normalize_body, NormalizeOptions};
+use crate::normalize::{normalize_body, requested_effort_for, NormalizeOptions};
 use crate::payload::{next_boundary, rewrite_sse_frame, strip_x_opencode_text};
 use crate::rotation::{order_providers, parse_rotation_strategy, RotationOptions};
 use crate::sse::SseParser;
@@ -24,9 +25,10 @@ use axum::body::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use okr_core::errors::{is_retryable_status, upstream_error_from, ApiError, ErrorType};
 use okr_core::models::MAX_MODEL_ID_CHARS;
-use okr_core::types::{now_ms, ApiKeyRow, ModelSource, ProviderRow, Surface, Usage};
+use okr_core::types::{now_ms, ApiKeyRow, ModelRow, ModelSource, ProviderRow, Surface, Usage};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -66,6 +68,7 @@ pub struct ProxyRoute {
     pub count_tokens: bool,
     pub buffered: bool,
     pub plain: bool,
+    pub raw_multipart: bool,
 }
 
 const fn route(
@@ -75,6 +78,7 @@ const fn route(
     count_tokens: bool,
     buffered: bool,
     plain: bool,
+    raw_multipart: bool,
 ) -> ProxyRoute {
     ProxyRoute {
         url,
@@ -83,6 +87,7 @@ const fn route(
         count_tokens,
         buffered,
         plain,
+        raw_multipart,
     }
 }
 
@@ -94,6 +99,7 @@ pub const PROXY_ROUTES: &[ProxyRoute] = &[
         false,
         false,
         false,
+        false,
     ),
     route(
         "/v1/completions",
@@ -102,11 +108,13 @@ pub const PROXY_ROUTES: &[ProxyRoute] = &[
         false,
         false,
         true,
+        false,
     ),
     route(
         "/v1/responses",
         Surface::Responses,
         "/responses",
+        false,
         false,
         false,
         false,
@@ -118,11 +126,13 @@ pub const PROXY_ROUTES: &[ProxyRoute] = &[
         true,
         false,
         false,
+        false,
     ),
     route(
         "/v1/messages",
         Surface::Messages,
         "/messages",
+        false,
         false,
         false,
         false,
@@ -134,6 +144,7 @@ pub const PROXY_ROUTES: &[ProxyRoute] = &[
         false,
         true,
         false,
+        false,
     ),
     route(
         "/v1/moderations",
@@ -142,6 +153,7 @@ pub const PROXY_ROUTES: &[ProxyRoute] = &[
         false,
         true,
         true,
+        false,
     ),
     route(
         "/v1/images/generations",
@@ -150,6 +162,7 @@ pub const PROXY_ROUTES: &[ProxyRoute] = &[
         false,
         true,
         true,
+        false,
     ),
     route(
         "/v1/messages/count_tokens",
@@ -158,6 +171,34 @@ pub const PROXY_ROUTES: &[ProxyRoute] = &[
         true,
         false,
         false,
+        false,
+    ),
+    route(
+        "/v1/audio/speech",
+        Surface::Chat,
+        "/audio/speech",
+        false,
+        true,
+        true,
+        false,
+    ),
+    route(
+        "/v1/audio/transcriptions",
+        Surface::Chat,
+        "/audio/transcriptions",
+        false,
+        true,
+        true,
+        true,
+    ),
+    route(
+        "/v1/audio/translations",
+        Surface::Chat,
+        "/audio/translations",
+        false,
+        true,
+        true,
+        true,
     ),
 ];
 
@@ -172,14 +213,6 @@ pub fn body_read_failure_status(upstream_status: u16, timed_out: bool) -> u16 {
     if timed_out {
         504
     } else if upstream_status >= 400 {
-        upstream_status
-    } else {
-        502
-    }
-}
-
-pub fn pre_body_write_failure_status(upstream_status: u16) -> u16 {
-    if upstream_status >= 400 {
         upstream_status
     } else {
         502
@@ -390,7 +423,7 @@ struct AttemptOptions<'a> {
     cooldown_ms: i64,
     user_agent: &'a str,
     headers: &'a [(String, String)],
-    raw_body: Option<Vec<u8>>,
+    raw_body: Option<&'a [u8]>,
     body: &'a Value,
     stream: bool,
     error_body_max_bytes: i64,
@@ -465,8 +498,8 @@ async fn run_attempt(
     };
     let upstream_body = if let Some(body) = body {
         UpstreamBody::Json(body)
-    } else if let Some(raw) = options.raw_body.clone() {
-        UpstreamBody::Raw(raw)
+    } else if let Some(raw) = options.raw_body {
+        UpstreamBody::Raw(raw.to_vec())
     } else {
         UpstreamBody::Json(options.body.clone())
     };
@@ -567,7 +600,20 @@ async fn run_attempt(
             let text = match read {
                 Err(_elapsed) => {
                     abort.abort("error_body_timeout");
-                    String::new()
+                    drop(response);
+                    let timeout_error = ApiError::new(
+                        ErrorType::TimeoutError,
+                        format!("Upstream provider \"{}\" timed out.", provider.name),
+                        Some("upstream_timeout".to_string()),
+                        None,
+                        None,
+                    );
+                    persist_terminal_failure(state, provider, options, &timeout_error, latency_ms);
+                    return AttemptResult::Abort {
+                        latency_ms,
+                        timed_out: true,
+                        error: Some(timeout_error),
+                    };
                 }
                 Ok(Ok(text)) => text,
                 Ok(Err(BodyReadError::Aborted(reason))) => {
@@ -676,6 +722,11 @@ async fn run_attempt(
                     Some(status as i64),
                     Some(mapped.message.clone()),
                 );
+                if status == 429 {
+                    state
+                        .alerts
+                        .provider_rate_limited(&provider.id, &provider.name, status as i64);
+                }
                 return AttemptResult::Retry {
                     status: Some(status),
                     error: mapped,
@@ -954,9 +1005,30 @@ async fn json_surface(
             None,
         );
     }
+    let parsed = serde_json::from_str::<Value>(&body_text);
+    if parsed.is_err() {
+        let status = upstream.status;
+        drop(upstream);
+        return (
+            surface_failure(
+                502,
+                true,
+                true,
+                "upstream_unexpected_stream",
+                format!(
+                    "Upstream provider \"{}\" answered HTTP {status} with a body that is not valid JSON.",
+                    provider.name
+                ),
+                false,
+                ttfb_ms.or(Some(header_latency_ms)),
+                empty_usage(),
+            ),
+            None,
+        );
+    }
     let usage = if extract_usage {
-        match serde_json::from_str::<Value>(&body_text) {
-            Ok(value) => merge_usage(empty_usage(), &extract_usage_from_json(Some(&value))),
+        match &parsed {
+            Ok(value) => merge_usage(empty_usage(), &extract_usage_from_json(Some(value))),
             Err(_) => empty_usage(),
         }
     } else {
@@ -1010,6 +1082,7 @@ async fn stream_surface(
     let mut complete_frames: usize = 0;
     let mut empty_stream = false;
     let mut stalled = false;
+    let mut write_failed = false;
 
     let raw_content_type = upstream.header_str("content-type");
     if !raw_content_type
@@ -1170,7 +1243,7 @@ async fn stream_surface(
                             overrides,
                         );
                         if !responder.head(upstream_status, headers).await {
-                            aborted = true;
+                            write_failed = true;
                             stop_outer = true;
                             break;
                         }
@@ -1224,7 +1297,7 @@ async fn stream_surface(
 
     if frame_too_large {
         // Nothing was written when the cap tripped before the first complete frame.
-    } else if !aborted && !stalled && !timed_out && ok {
+    } else if !aborted && !stalled && !timed_out && ok && !write_failed {
         if abort.reason().as_deref() == Some("client aborted") {
             aborted = true;
         } else if !headers_written && complete_frames == 0 {
@@ -1248,7 +1321,7 @@ async fn stream_surface(
                 if responder.head(upstream_status, headers).await {
                     headers_written = true;
                 } else {
-                    aborted = true;
+                    write_failed = true;
                 }
             }
             if headers_written && !aborted {
@@ -1298,6 +1371,18 @@ async fn stream_surface(
                 "Upstream provider \"{}\" closed the event stream without sending a frame.",
                 provider.name
             ),
+            false,
+            ttfb_ms,
+            usage,
+        );
+    }
+    if write_failed {
+        return surface_failure(
+            502,
+            false,
+            false,
+            "response_write_failed",
+            "Failed to write the response to the client.".to_string(),
             false,
             ttfb_ms,
             usage,
@@ -1366,7 +1451,17 @@ fn setting_int(settings: &BTreeMap<String, String>, key: &str, fallback: i64) ->
     }
 }
 
-async fn read_json_body(body: axum::body::Body, limit: u64) -> Result<(Value, Vec<u8>), ApiError> {
+/// `BODY_LIMIT=0` would otherwise reject every non-empty body; config validation rejects it
+/// upstream, and the gateway falls back to the documented default as defence in depth.
+pub fn effective_body_limit(configured: u64) -> u64 {
+    if configured == 0 {
+        128 * 1024 * 1024
+    } else {
+        configured
+    }
+}
+
+async fn read_body_raw(body: axum::body::Body, limit: u64) -> Result<Vec<u8>, ApiError> {
     use http_body_util::BodyExt;
     let mut body = body;
     let mut raw: Vec<u8> = Vec::new();
@@ -1403,6 +1498,11 @@ async fn read_json_body(body: axum::body::Body, limit: u64) -> Result<(Value, Ve
     if raw.is_empty() {
         return Err(api_invalid("Request body is required.", "invalid_request"));
     }
+    Ok(raw)
+}
+
+async fn read_json_body(body: axum::body::Body, limit: u64) -> Result<(Value, Vec<u8>), ApiError> {
+    let raw = read_body_raw(body, limit).await?;
     let parsed: Value = match serde_json::from_slice(&raw) {
         Ok(value) => value,
         Err(_) => {
@@ -1419,6 +1519,50 @@ async fn read_json_body(body: axum::body::Body, limit: u64) -> Result<(Value, Ve
         ));
     }
     Ok((parsed, raw))
+}
+
+fn normalization_required(
+    surface: Surface,
+    body: &Value,
+    model: Option<&ModelRow>,
+    options: NormalizeOptions,
+) -> bool {
+    if let Some(Value::String(model_id)) = body.get("model") {
+        let trimmed = model_id.trim();
+        if model_id != trimmed && !trimmed.is_empty() {
+            return true;
+        }
+    }
+    if options.count_tokens && body.get("stream").is_some() {
+        return true;
+    }
+    let reasons_on = surface != Surface::Embeddings && !options.plain;
+    if let Some(model) = model.filter(|_| reasons_on) {
+        if !model.reasoning.supported {
+            if ["reasoning_effort", "reasoning", "thinking"]
+                .iter()
+                .any(|key| body.get(*key).is_some())
+            {
+                return true;
+            }
+        } else if requested_effort_for(surface, body).is_some() {
+            return true;
+        }
+    }
+    if surface == Surface::Chat
+        && !options.plain
+        && !options.count_tokens
+        && body.get("stream").and_then(|v| v.as_bool()) == Some(true)
+    {
+        let existing = body.get("stream_options").and_then(|v| v.as_object());
+        let include_usage_present = existing
+            .map(|options| options.contains_key("include_usage"))
+            .unwrap_or(false);
+        if !include_usage_present {
+            return true;
+        }
+    }
+    false
 }
 
 fn api_invalid(message: &str, code: &str) -> ApiError {
@@ -1595,6 +1739,40 @@ fn rand_unit() -> f64 {
     rand::thread_rng().gen_range(0.0..1.0)
 }
 
+/// Per-attempt abort handle bridged from the request-wide client-cancel handle, so an
+/// attempt-level timeout never poisons failover for the next provider.
+struct AttemptAbort {
+    handle: AbortHandle,
+    bridge: tokio::task::JoinHandle<()>,
+}
+
+impl AttemptAbort {
+    fn new(client_abort: &AbortHandle) -> Self {
+        let (handle, _) = AbortHandle::new();
+        let attempt = handle.clone();
+        let client = client_abort.clone();
+        let bridge = tokio::spawn(async move {
+            let mut rx = client.subscribe();
+            loop {
+                if *rx.borrow() {
+                    attempt.abort("client aborted");
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        Self { handle, bridge }
+    }
+}
+
+impl Drop for AttemptAbort {
+    fn drop(&mut self) {
+        self.bridge.abort();
+    }
+}
+
 /// Runs the whole proxy pipeline for one request, sending head/chunks through `tx`.
 pub async fn run_proxy_task(
     state: GatewayState,
@@ -1627,8 +1805,8 @@ pub async fn run_proxy_task(
     let mut upstream_request_id: Option<String> = None;
     let mut terminal_upstream_headers: Option<HeaderMap> = None;
 
-    let abort = AbortHandle::new().0;
-    let abort_for_watch = abort.clone();
+    let client_abort = AbortHandle::new().0;
+    let abort_for_watch = client_abort.clone();
     let watch_task = tokio::spawn(async move {
         loop {
             if *cancel_rx.borrow() {
@@ -1642,7 +1820,34 @@ pub async fn run_proxy_task(
     });
 
     let result: Result<(), ()> = async {
-        let (body, raw) = match read_json_body(incoming.body, state.config.body_limit).await {
+        let body_limit = effective_body_limit(state.config.body_limit);
+        let (body, raw) = if route.raw_multipart {
+            match read_body_raw(incoming.body, body_limit).await {
+                Ok(raw) => (Value::Object(serde_json::Map::new()), raw),
+                Err(error) => {
+                    fail_and_log(
+                        &state,
+                        &mut request_state,
+                        &mut responder,
+                        &error,
+                        surface,
+                        &request_id,
+                        None,
+                        None,
+                        0,
+                        None,
+                        Vec::new(),
+                        false,
+                        None,
+                        empty_usage(),
+                        None,
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        } else {
+            match read_json_body(incoming.body, body_limit).await {
             Ok(value) => value,
             Err(error) => {
                 fail_and_log(
@@ -1665,8 +1870,10 @@ pub async fn run_proxy_task(
                 .await;
                 return Ok(());
             }
+            }
         };
-        request_state.raw_body = Some(raw);
+        let raw = Arc::new(raw);
+        request_state.raw_body = Some(raw.clone());
         let body_obj = body.as_object().cloned().unwrap_or_default();
 
         let invalid_model = |message: String, code: &str| {
@@ -1679,8 +1886,12 @@ pub async fn run_proxy_task(
             )
         };
 
+        let trimmed_model: String;
+        if route.raw_multipart {
+            trimmed_model = String::new();
+        } else {
         let requested = body_obj.get("model").and_then(|v| v.as_str());
-        let trimmed_model = match requested {
+        trimmed_model = match requested {
             Some(value) if !value.trim().is_empty() => value.trim().to_string(),
             _ => {
                 let error = invalid_model("Missing required field \"model\".".to_string(), "model_required");
@@ -1732,6 +1943,7 @@ pub async fn run_proxy_task(
         }
         let body_stream = body_obj.get("stream").and_then(|v| v.as_bool()) == Some(true);
         stream = !(route.count_tokens || route.buffered) && body_stream;
+        }
 
         let settings = match state.repo.all_settings() {
             Ok(settings) => settings,
@@ -1759,6 +1971,9 @@ pub async fn run_proxy_task(
             fail_and_log(&state, &mut request_state, &mut responder, &error, surface, &request_id, model_id.clone(), None, attempts, terminal_upstream_headers.clone(), Vec::new(), stream, ttfb_ms, usage, upstream_request_id.clone()).await;
             return Ok(());
         }
+        let model: Option<ModelRow> = if route.raw_multipart {
+            None
+        } else {
         let model_row = match state.repo.get_model(&trimmed_model) {
             Ok(row) => row,
             Err(error) => {
@@ -1802,16 +2017,28 @@ pub async fn run_proxy_task(
             fail_and_log(&state, &mut request_state, &mut responder, &error, surface, &request_id, model_id.clone(), None, attempts, terminal_upstream_headers.clone(), Vec::new(), stream, ttfb_ms, usage, upstream_request_id.clone()).await;
             return Ok(());
         }
+        model
+        };
 
-        let normalized = normalize_body(
-            surface,
-            &body,
-            model.as_ref(),
-            NormalizeOptions { count_tokens: route.count_tokens, plain: route.plain },
-        );
-        let normalized_body = normalized.body;
-        let raw_body_bytes = request_state.raw_body.clone();
-        let use_raw = raw_body_bytes.is_some() && !normalized.changed;
+        let normalize_options = NormalizeOptions {
+            count_tokens: route.count_tokens,
+            plain: route.plain,
+        };
+        let normalized = if route.raw_multipart
+            || !normalization_required(surface, &body, model.as_ref(), normalize_options)
+        {
+            None
+        } else {
+            Some(normalize_body(
+                surface,
+                &body,
+                model.as_ref(),
+                normalize_options,
+            ))
+        };
+        let normalized_changed = normalized.as_ref().map(|n| n.changed).unwrap_or(false);
+        let normalized_body: &Value = normalized.as_ref().map(|n| &n.body).unwrap_or(&body);
+        let use_raw = !normalized_changed;
         let upstream_path = match &incoming.query {
             Some(query) => format!("{}?{}", route.upstream_path, query),
             None => route.upstream_path.to_string(),
@@ -1840,7 +2067,120 @@ pub async fn run_proxy_task(
             ERROR_BODY_MAX_BYTES as i64
         };
         let strategy = parse_rotation_strategy(settings.get("rotation_strategy").map(|s| s.as_str()));
-        let request_headers = forward_headers(&incoming.headers, !stream || route.count_tokens);
+        let mut request_headers = forward_headers(&incoming.headers, !stream || route.count_tokens);
+        if route.raw_multipart {
+            if let Some(value) = incoming
+                .headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+            {
+                request_headers.retain(|(name, _)| name != "content-type");
+                request_headers.push(("content-type".to_string(), value.to_string()));
+            }
+        }
+
+        let cache_ttl_ms = setting_int(&settings, "response_cache_ttl_ms", 60_000).max(0);
+        let cache_max_entries =
+            setting_int(&settings, "response_cache_max_entries", 256).max(0) as usize;
+        let cache_bypass = incoming.headers.get_all("cache-control").iter().any(|value| {
+            value
+                .to_str()
+                .map(|text| text.to_ascii_lowercase().contains("no-store"))
+                .unwrap_or(false)
+        });
+        let cache_key = if setting_bool(&settings, "response_cache_enabled", false)
+            && !stream
+            && !route.count_tokens
+            && !route.raw_multipart
+            && !cache_bypass
+            && cache_ttl_ms > 0
+            && cache_max_entries > 0
+        {
+            let cache_path = match &incoming.query {
+                Some(query) => format!("{}?{}", incoming.path, query),
+                None => incoming.path.clone(),
+            };
+            let normalized_bytes = serde_json::to_vec(normalized_body).unwrap_or_default();
+            Some(ResponseCache::key(
+                "POST",
+                &cache_path,
+                &trimmed_model,
+                &normalized_bytes,
+            ))
+        } else {
+            None
+        };
+        if let Some(cache_key_value) = &cache_key {
+            let cached = {
+                let mut cache = state
+                    .response_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.get(cache_key_value, now_ms())
+            };
+            if let Some(entry) = cached {
+                let mut headers = entry.headers.clone();
+                if let Ok(value) = HeaderValue::from_str(&request_id) {
+                    headers.insert("x-opencode-router-request-id", value);
+                }
+                headers.insert("x-opencode-router-cache", HeaderValue::from_static("hit"));
+                if let Ok(value) = HeaderValue::from_str("0") {
+                    headers.insert("x-opencode-router-attempts", value);
+                }
+                if !responder.head(entry.status, headers).await {
+                    let error = ApiError::new(
+                        ErrorType::ApiError,
+                        "Failed to write the response to the client.",
+                        Some("response_write_failed".to_string()),
+                        None,
+                        Some(502),
+                    );
+                    fail_and_log(
+                        &state,
+                        &mut request_state,
+                        &mut responder,
+                        &error,
+                        surface,
+                        &request_id,
+                        model_id.clone(),
+                        Some(entry.provider.clone()),
+                        0,
+                        None,
+                        Vec::new(),
+                        false,
+                        Some(0),
+                        entry.usage,
+                        None,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                state.metrics.record_cache_hit();
+                finalize_proxy_log(
+                    &state,
+                    &mut request_state,
+                    &request_id,
+                    started_at,
+                    &key,
+                    Some(entry.provider.clone()),
+                    model_id.clone(),
+                    surface,
+                    false,
+                    entry.status,
+                    true,
+                    None,
+                    None,
+                    Some(0),
+                    entry.usage,
+                    0,
+                    &client_ip,
+                    &user_agent,
+                    None,
+                );
+                let _ = responder.chunk(entry.body).await;
+                return Ok(());
+            }
+        }
 
         let synced_owner_provider_id = model
             .as_ref()
@@ -1865,7 +2205,11 @@ pub async fn run_proxy_task(
                 _ => None,
             },
         };
-        let sticky_key = sticky_raw.map(|raw| format!("{trimmed_model}:{raw}"));
+        let sticky_key = if route.raw_multipart {
+            None
+        } else {
+            sticky_raw.map(|raw| format!("{trimmed_model}:{raw}"))
+        };
         let sticky_provider_id = match &sticky_key {
             None => None,
             Some(key) => {
@@ -1911,7 +2255,7 @@ pub async fn run_proxy_task(
             if attempts >= max_retries {
                 break;
             }
-            if abort.aborted() {
+            if client_abort.aborted() {
                 aborted = true;
                 break;
             }
@@ -1942,10 +2286,10 @@ pub async fn run_proxy_task(
                 fail_and_log(&state, &mut request_state, &mut responder, &error, surface, &request_id, model_id.clone(), provider_now, attempts, terminal_upstream_headers.clone(), Vec::new(), stream, ttfb_ms, usage, upstream_request_id.clone()).await;
                 return Ok(());
             }
-            attempts += 1;
             last_attempt_provider = Some(fresh.clone());
-            let Some(release) = state.provider_slots.acquire(&fresh.id, fresh.max_concurrency) else {
+            let Some(_release) = state.provider_slots.acquire(&fresh.id, fresh.max_concurrency) else {
                 every_failure_rate_limited = false;
+                every_failure_timeout = false;
                 last_status = Some(503);
                 last_error = Some(ApiError::new(
                     ErrorType::OverloadedError,
@@ -1958,6 +2302,8 @@ pub async fn run_proxy_task(
                 index += 1;
                 continue;
             };
+            attempts += 1;
+            let attempt_abort = AttemptAbort::new(&client_abort);
             let attempt_timeout = timeout_ms.min(remaining_request_ms().max(1));
             let model_alias = fresh.model_aliases.get(&trimmed_model).cloned();
             let options = AttemptOptions {
@@ -1968,14 +2314,14 @@ pub async fn run_proxy_task(
                 cooldown_ms,
                 user_agent: &upstream_user_agent,
                 headers: &request_headers,
-                raw_body: if use_raw { raw_body_bytes.clone() } else { None },
-                body: &normalized_body,
+                raw_body: if use_raw { Some(raw.as_slice()) } else { None },
+                body: normalized_body,
                 stream,
                 error_body_max_bytes: upstream_error_body_max_bytes,
                 model_alias: model_alias.clone(),
             };
-            let mut attempt = run_attempt(&state, &fresh, route, &options, abort.clone()).await;
-            drop(release);
+            let mut attempt =
+                run_attempt(&state, &fresh, route, &options, attempt_abort.handle.clone()).await;
 
             let reject_param = match &attempt {
                 AttemptResult::Fatal { unsupported_param, .. } => unsupported_param.clone(),
@@ -2009,21 +2355,6 @@ pub async fn run_proxy_task(
                             "upstream rejected a droppable parameter; retrying once without it"
                         );
                         attempts += 1;
-                        let Some(compat_release) =
-                            state.provider_slots.acquire(&fresh.id, fresh.max_concurrency)
-                        else {
-                            every_failure_rate_limited = false;
-                            last_status = Some(503);
-                            last_error = Some(ApiError::new(
-                                ErrorType::OverloadedError,
-                                format!("Provider \"{}\" is at its concurrency limit.", fresh.name),
-                                Some("provider_busy".to_string()),
-                                None,
-                                Some(503),
-                            ));
-                            note_failure_code(Some("provider_busy"), &mut common_failure_code, &mut common_failure_code_stable);
-                            break;
-                        };
                         let compat_options = AttemptOptions {
                             request_id: &request_id,
                             attempt: attempts,
@@ -2038,8 +2369,14 @@ pub async fn run_proxy_task(
                             error_body_max_bytes: upstream_error_body_max_bytes,
                             model_alias: model_alias.clone(),
                         };
-                        attempt = run_attempt(&state, &fresh, route, &compat_options, abort.clone()).await;
-                        drop(compat_release);
+                        attempt = run_attempt(
+                            &state,
+                            &fresh,
+                            route,
+                            &compat_options,
+                            attempt_abort.handle.clone(),
+                        )
+                        .await;
                     }
                 }
             }
@@ -2077,7 +2414,7 @@ pub async fn run_proxy_task(
                                 response,
                                 attempts,
                                 started_at,
-                                &abort,
+                                &attempt_abort.handle,
                                 stream_idle_ms,
                             )
                             .await,
@@ -2104,6 +2441,36 @@ pub async fn run_proxy_task(
                     log_error_message = outcome.error_message.clone();
 
                     if outcome.ok {
+                        if let Some(pending) = &pending_response {
+                            if !responder.head(pending.status, pending.headers.clone()).await {
+                                let error = ApiError::new(
+                                    ErrorType::ApiError,
+                                    "Failed to write the response to the client.",
+                                    Some("response_write_failed".to_string()),
+                                    None,
+                                    Some(502),
+                                );
+                                fail_and_log(
+                                    &state,
+                                    &mut request_state,
+                                    &mut responder,
+                                    &error,
+                                    surface,
+                                    &request_id,
+                                    model_id.clone(),
+                                    Some(fresh.clone()),
+                                    attempts,
+                                    None,
+                                    Vec::new(),
+                                    stream,
+                                    ttfb_ms,
+                                    usage,
+                                    upstream_request_id.clone(),
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                        }
                         if attempts > 1 {
                             let row = new_attempt(NewAttempt {
                                 request_id: request_id.clone(),
@@ -2137,6 +2504,24 @@ pub async fn run_proxy_task(
                             remember_sticky_provider(&mut affinity, sticky, &fresh.id, now_ms());
                         }
                         provider = Some(fresh.clone());
+                        if let Some(key) = &cache_key {
+                            if let Some(pending) = &pending_response {
+                                let now = now_ms();
+                                let entry = CachedResponse {
+                                    status: pending.status,
+                                    headers: pending.headers.clone(),
+                                    body: Bytes::from(pending.body.clone()),
+                                    usage: outcome.usage,
+                                    provider: fresh.clone(),
+                                    expires_at: now + cache_ttl_ms,
+                                };
+                                let mut cache = state
+                                    .response_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                cache.insert(key.clone(), entry, cache_max_entries, now);
+                            }
+                        }
                         finalize_proxy_log(
                             &state,
                             &mut request_state,
@@ -2159,17 +2544,39 @@ pub async fn run_proxy_task(
                             upstream_request_id.clone(),
                         );
                         if let Some(pending) = pending_response {
-                            if responder.head(pending.status, pending.headers).await {
-                                let _ = responder.chunk(Bytes::from(pending.body)).await;
-                            }
+                            let _ = responder.chunk(Bytes::from(pending.body)).await;
                         }
                         return Ok(());
                     }
 
                     if outcome.aborted {
                         provider = Some(fresh.clone());
-                        aborted = true;
-                        break;
+                        let error = ApiError::new(
+                            ErrorType::ConnectionError,
+                            "Client aborted the request.",
+                            Some("client_aborted".to_string()),
+                            None,
+                            Some(499),
+                        );
+                        fail_and_log(
+                            &state,
+                            &mut request_state,
+                            &mut responder,
+                            &error,
+                            surface,
+                            &request_id,
+                            model_id.clone(),
+                            provider.clone(),
+                            attempts,
+                            terminal_upstream_headers.clone(),
+                            Vec::new(),
+                            stream,
+                            ttfb_ms,
+                            usage,
+                            upstream_request_id.clone(),
+                        )
+                        .await;
+                        return Ok(());
                     }
 
                     let row = new_attempt(NewAttempt {
@@ -2333,40 +2740,31 @@ pub async fn run_proxy_task(
 
         if provider.is_none() {
             if aborted {
-                let row = new_attempt(NewAttempt {
-                    request_id: request_id.clone(),
-                    provider_id: String::new(),
-                    provider_name: None,
-                    attempt: attempts,
-                    status: Some(499),
-                    ok: false,
-                    error_code: Some("client_aborted".to_string()),
-                    error_message: Some("Client aborted the request.".to_string()),
-                    latency_ms: None,
-                    upstream_request_id: None,
-                });
-                let _ = row;
-                finalize_proxy_log(
+                let error = ApiError::new(
+                    ErrorType::ConnectionError,
+                    "Client aborted the request.",
+                    Some("client_aborted".to_string()),
+                    None,
+                    Some(499),
+                );
+                fail_and_log(
                     &state,
                     &mut request_state,
-                    &request_id,
-                    started_at,
-                    &key,
-                    None,
-                    model_id.clone(),
+                    &mut responder,
+                    &error,
                     surface,
+                    &request_id,
+                    model_id.clone(),
+                    None,
+                    attempts,
+                    terminal_upstream_headers.clone(),
+                    Vec::new(),
                     stream,
-                    499,
-                    false,
-                    Some("client_aborted".to_string()),
-                    Some("Client aborted the request.".to_string()),
                     ttfb_ms,
                     usage,
-                    attempts,
-                    &client_ip,
-                    &user_agent,
                     upstream_request_id.clone(),
-                );
+                )
+                .await;
                 return Ok(());
             }
             if let Some(fatal) = fatal_error.clone() {
@@ -2421,6 +2819,22 @@ pub async fn run_proxy_task(
                     None,
                     Some(504),
                 );
+                fail_and_log(&state, &mut request_state, &mut responder, &error, surface, &request_id, model_id.clone(), last_attempt_provider.clone(), attempts, terminal_upstream_headers.clone(), Vec::new(), stream, ttfb_ms, usage, upstream_request_id.clone()).await;
+                return Ok(());
+            }
+            if attempts == 0
+                && common_failure_code_stable
+                && common_failure_code.as_deref() == Some("provider_busy")
+            {
+                let error = last_error.clone().unwrap_or_else(|| {
+                    ApiError::new(
+                        ErrorType::OverloadedError,
+                        "Every provider is at its concurrency limit.",
+                        Some("provider_busy".to_string()),
+                        None,
+                        Some(503),
+                    )
+                });
                 fail_and_log(&state, &mut request_state, &mut responder, &error, surface, &request_id, model_id.clone(), last_attempt_provider.clone(), attempts, terminal_upstream_headers.clone(), Vec::new(), stream, ttfb_ms, usage, upstream_request_id.clone()).await;
                 return Ok(());
             }

@@ -64,6 +64,40 @@ impl GatewayAlerts for AdminAlertsBridge {
     fn all_providers_failed(&self, status: u16, message: &str) {
         okr_admin::alerts::notify_all_providers_failed(&self.admin, status as i64, message);
     }
+
+    fn key_quota_exhausted(
+        &self,
+        key_id: &str,
+        key_name: &str,
+        period: &str,
+        retry_after_seconds: i64,
+    ) {
+        okr_admin::alerts::notify_key_quota_exhausted(
+            &self.admin,
+            key_id,
+            key_name,
+            period,
+            retry_after_seconds,
+        );
+    }
+
+    fn key_rate_limited(&self, key_id: &str, key_name: &str, retry_after_seconds: i64) {
+        okr_admin::alerts::notify_key_rate_limited(
+            &self.admin,
+            key_id,
+            key_name,
+            retry_after_seconds,
+        );
+    }
+
+    fn provider_rate_limited(&self, provider_id: &str, provider_name: &str, status: i64) {
+        okr_admin::alerts::notify_provider_rate_limited(
+            &self.admin,
+            provider_id,
+            provider_name,
+            status,
+        );
+    }
 }
 
 /// Feeds process-lifetime Prometheus request/token counters.
@@ -75,6 +109,11 @@ pub struct AdminMetricsBridge {
 impl GatewayMetrics for AdminMetricsBridge {
     fn record_request(&self, log: &RequestLogRow) {
         okr_admin::metrics::record_request_metrics(&self.admin, log);
+        okr_admin::alerts::observe_request(&self.admin, log);
+    }
+
+    fn record_cache_hit(&self) {
+        okr_admin::metrics::record_cache_hit_metric(&self.admin);
     }
 }
 

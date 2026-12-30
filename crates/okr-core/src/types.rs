@@ -191,6 +191,10 @@ pub struct ApiKeyLimitsInput {
     pub daily_token_limit: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monthly_token_limit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_cidrs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_surfaces: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +216,10 @@ pub struct ApiKeyRow {
     pub daily_request_limit: i64,
     pub daily_token_limit: i64,
     pub monthly_token_limit: i64,
+    #[serde(default)]
+    pub allowed_cidrs: Vec<String>,
+    #[serde(default)]
+    pub allowed_surfaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

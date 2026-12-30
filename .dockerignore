@@ -5,16 +5,10 @@
 # must not be baked in either: operators pass configuration through `docker run -e` or
 # compose (`docker compose config` renders it), so a stale local copy can never leak keys.
 
-# Local dependency trees and package-manager state (never needed by the Rust build)
-node_modules
-.pnpm-store
-.pnpm-debug.log*
-
 # Build output (the builder stage regenerates both)
 dist
 web/dist
 target
-*.tsbuildinfo
 
 # Runtime state: SQLite database, WAL files and the generated signing secret.
 # These live in the /data volume, never in the context.
@@ -36,10 +30,7 @@ data
 *.log
 logs
 coverage
-.vitest
-.nyc_output
 test-results
-playwright-report
 tmp
 .tmp
 *.local
@@ -76,5 +67,3 @@ SECURITY.md
 # Test suites and local harness scripts are build-unneeded (the builder only compiles
 # src/ and web/); excluding them keeps the context and builder layer small.
 tests
-scripts
-vitest.config.ts

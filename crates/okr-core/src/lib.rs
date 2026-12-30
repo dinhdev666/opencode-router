@@ -2,6 +2,8 @@ pub mod config;
 pub mod crypto;
 pub mod errors;
 pub mod models;
+pub mod security_headers;
 pub mod settings;
+pub mod ssrf;
 pub mod types;
 pub mod validation;

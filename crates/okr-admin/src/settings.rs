@@ -149,6 +149,7 @@ pub async fn get_settings(
         },
         "syncedAt": setting_timestamp(&state, SETTING_MODELS_SYNCED_AT),
         "syncProviderId": sync_provider,
+        "scheduler": crate::scheduler::get_scheduler_status(&state),
     })))
 }
 
@@ -194,6 +195,19 @@ pub async fn patch_settings(
         }
     }
     if !updates.is_empty() {
+        for (key, value) in &updates {
+            if key == "alert_webhook_url" && !value.is_empty() {
+                assert_public_provider_url_resolved(value, false)
+                    .await
+                    .map_err(|_| {
+                        HttpError::new(
+                            400,
+                            "invalid_request",
+                            "alert_webhook_url must be a public http(s) URL without credentials",
+                        )
+                    })?;
+            }
+        }
         state
             .repo
             .transaction(|repo| {
@@ -280,13 +294,16 @@ pub async fn change_password(
             "newPassword must differ from the current password",
         );
     }
-    let keep_id = session_id.clone();
+    // scrypt is CPU-bound: hash off the async workers and outside the DB transaction lock.
     let password = new_password.clone();
+    let new_hash = tokio::task::spawn_blocking(move || okr_core::crypto::hash_password(&password))
+        .await
+        .map_err(|_| internal_error())?;
+    let keep_id = session_id.clone();
     let revoked = state
         .repo
         .transaction(|repo| {
-            let hash = okr_core::crypto::hash_password(&password);
-            repo.set_setting("dashboard_password_hash", &hash)?;
+            repo.set_setting("dashboard_password_hash", &new_hash)?;
             repo.delete_other_sessions(keep_id.as_deref())
         })
         .or500()?;
@@ -443,7 +460,17 @@ pub async fn test_alert(
             "Alert webhook URL is not configured",
         );
     }
-    send_test_alert(&state).await?;
+    if let Err(error) = send_test_alert(&state).await {
+        audit(
+            &state,
+            "alerts.test.failed",
+            None,
+            Some(&format!("delivery failed: {}", error.message)),
+            Some(&info),
+            None,
+        );
+        return Err(error);
+    }
     audit(
         &state,
         "alerts.test",
