@@ -17,6 +17,7 @@ WORKDIR /app
 ARG TARGETARCH
 ARG TAILWIND_VERSION=v4.1.14
 ARG TRUNK_VERSION=v0.22.3
+ARG WASM_BINDGEN_VERSION=0.2.131
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -51,6 +52,22 @@ RUN case "$TARGETARCH" in \
  && tar -xzf /tmp/trunk.tar.gz -C /usr/local/bin trunk \
  && chmod +x /usr/local/bin/trunk \
  && rm /tmp/trunk.tar.gz
+
+# Trunk 0.22.3 downloads the glibc aarch64 wasm-bindgen build, which needs GLIBC_2.38 and
+# cannot run on bookworm (2.36). Install the pinned musl build on PATH so Trunk uses it
+# on every architecture; the version must match the wasm-bindgen entry in Cargo.lock.
+RUN case "$TARGETARCH" in \
+      amd64) WB_ARCH=x86_64; WB_SHA256=98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862 ;; \
+      arm64) WB_ARCH=aarch64; WB_SHA256=7fee020e871fe4dc66dbda572e7a12f3d7d8178e026f7f287802d0c44daf5b42 ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_ARCH}-unknown-linux-musl.tar.gz" -o /tmp/wasm-bindgen.tar.gz \
+ && echo "${WB_SHA256}  /tmp/wasm-bindgen.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/wasm-bindgen.tar.gz -C /usr/local/bin --strip-components=1 \
+      "wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_ARCH}-unknown-linux-musl/wasm-bindgen" \
+ && chmod +x /usr/local/bin/wasm-bindgen \
+ && rm /tmp/wasm-bindgen.tar.gz \
+ && wasm-bindgen --version
 
 # Matches `cargo xtask build`: release binaries, Tailwind stylesheet, then Trunk dashboard.
 RUN cargo build --release --bin okr --bin okr-tools \

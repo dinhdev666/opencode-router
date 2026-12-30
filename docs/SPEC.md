@@ -1423,7 +1423,8 @@ the SSE `/admin/api/events` route writes its own transport headers and is unaffe
   copies `rust-toolchain.toml`, `Cargo.toml`, `Cargo.lock` and `crates/`, installs the pinned toolchain and
   the `wasm32-unknown-unknown` target from `rust-toolchain.toml`, downloads the pinned standalone Tailwind CLI
   (`TAILWIND_VERSION=v4.1.14`, arch asset `x64`/`arm64` selected from `TARGETARCH`) and a prebuilt static
-  musl Trunk release (`TRUNK_VERSION=v0.22.3`, arch asset `x86_64`/`aarch64`; release downloads are SHA-256
+  musl Trunk release (`TRUNK_VERSION=v0.22.3`, arch asset `x86_64`/`aarch64`) and the static musl
+  wasm-bindgen CLI matching `Cargo.lock` (`WASM_BINDGEN_VERSION=0.2.131`; release downloads are SHA-256
   verified, and base images are pinned by digest), then runs the same release build as
   `cargo xtask build`: `cargo build --release --bin okr --bin okr-tools`, the Tailwind build
   (`crates/okr-web/styles.css` → `crates/okr-web/public/styles.css`, `--minify`), and
