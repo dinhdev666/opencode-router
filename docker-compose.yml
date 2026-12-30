@@ -3,10 +3,11 @@
 #   docker compose up -d --build        # build + start on http://127.0.0.1:20125
 #   docker compose ps                   # health status comes from the image HEALTHCHECK
 #   docker compose logs -f router       # first boot prints the default-password warning
+#   docker compose exec router okr-tools backup   # verified online SQLite backup
 #   docker compose down                 # keeps the data volume
 #   docker compose down -v              # also drops SQLite + the signing secret
 #
-# `docker compose config` renders this file and is exercised by tests/repo/docker.test.ts.
+# `docker compose config` renders this file and is exercised by CI.
 services:
   router:
     build:
@@ -15,8 +16,8 @@ services:
     image: opencode-router:compose
     container_name: opencode-router
     restart: unless-stopped
-    # Server drains for 10 s before force-closing connections; leave headroom so Docker
-    # does not SIGKILL before the DB/WAL close and clean exit can finish.
+    # Server drains before force-closing connections; leave headroom so Docker does not
+    # SIGKILL before the DB/WAL close and clean exit can finish.
     stop_grace_period: 20s
     ports:
       # Loopback only: the dashboard/gateway is not authenticated for public exposure, so the
@@ -53,13 +54,7 @@ services:
     # Snapshot of the image HEALTHCHECK, so an orchestrator sees the same rule without
     # inspecting the image. `docker compose config` validates it.
     healthcheck:
-      test:
-        [
-          "CMD",
-          "node",
-          "-e",
-          "fetch('http://127.0.0.1:' + (process.env.PORT || 20125) + '/health').then(async (res) => { const body = await res.json(); if (!res.ok || body.status !== 'ok') { console.error('healthcheck failed: ' + res.status); process.exit(1); } }).catch((error) => { console.error('healthcheck failed: ' + error.message); process.exit(1); })",
-        ]
+      test: ["CMD", "/usr/local/bin/okr", "healthcheck"]
       interval: 30s
       timeout: 5s
       start_period: 20s

@@ -1,12 +1,16 @@
 # Dependency automation (T12).
 #
-# The manifest uses caret ranges and the lockfile is the only pin, so without scheduled
-# updates a security fix is never proposed. `commit-message.prefix` is not cosmetic: every
-# dependabot PR title is linted by the required `Commit messages` check, and the prefix is
-# what makes it a valid Conventional Commit subject (`chore(deps): bump …`).
+# The manifests use semver ranges and the lockfile/build tags are the pins, so without
+# scheduled updates a security fix is never proposed. `commit-message.prefix` is not
+# cosmetic: every dependabot PR title is linted by the required `Commit messages` check,
+# and the prefix is what makes it a valid Conventional Commit subject (`chore(deps): bump …`).
+#
+# The project is Rust-only after the full rewrite: Cargo (workspace Cargo.toml + Cargo.lock),
+# GitHub Actions workflows and the Dockerfile image tags are tracked. npm/pnpm ecosystems are
+# intentionally absent — there is no package.json or Node toolchain in this repository.
 version: 2
 updates:
-  - package-ecosystem: npm
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
@@ -15,9 +19,9 @@ updates:
     commit-message:
       prefix: 'chore(deps)'
     groups:
-      # One PR per week for routine bumps keeps the review surface small; major/breaking
-      # updates still arrive as individual PRs.
-      npm-minor-patch:
+      # One PR per week for routine Cargo bumps keeps the review surface small;
+      # major/breaking updates still arrive as individual PRs.
+      cargo-minor-patch:
         patterns: ['*']
         update-types: ['minor', 'patch']
 

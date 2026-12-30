@@ -5,7 +5,7 @@
 # must not be baked in either: operators pass configuration through `docker run -e` or
 # compose (`docker compose config` renders it), so a stale local copy can never leak keys.
 
-# Dependencies and lockfile state (regenerated inside the image from pnpm-lock.yaml)
+# Local dependency trees and package-manager state (never needed by the Rust build)
 node_modules
 .pnpm-store
 .pnpm-debug.log*
@@ -13,6 +13,7 @@ node_modules
 # Build output (the builder stage regenerates both)
 dist
 web/dist
+target
 *.tsbuildinfo
 
 # Runtime state: SQLite database, WAL files and the generated signing secret.

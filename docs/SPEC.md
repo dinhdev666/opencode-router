@@ -1,89 +1,88 @@
 # OpenCode Router — Build Spec (frozen contract)
 
-Multi-provider LLM gateway. Node.js + Fastify + TypeScript + pnpm. Default port **20125**.
+Multi-provider LLM gateway. Rust (Axum 0.8 + Tokio, bundled SQLite via `rusqlite`, Leptos 0.8 CSR/WASM dashboard with Trunk and standalone Tailwind CSS v4). No Node.js or pnpm in the build, run or release path. Default port **20125**.
 Serves OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`), Anthropic-compatible
 (`/v1/messages`) and a premium glassmorphism dashboard with mandatory login (default password `123456`).
 
 ## 0. Frozen contracts
 
-`src/types.ts`, `src/db/schema.ts`, `src/db/repos.ts`, `src/core/*`, `src/util/*`, `src/server.ts`
-and `src/index.ts` are the shared contract between the DB layer, the gateway and the admin API.
+`crates/okr-core/src/{types,settings,config,crypto,errors,models,validation}.rs`,
+`crates/okr-db/src/{schema,repos,migrations}.rs`, `crates/okr-gateway/src/*`,
+`crates/okr-admin/src/*`, `crates/okr-server/src/*` and `crates/okr-web/src/*` are the shared
+contract between the DB layer, the gateway, the admin API and the dashboard.
 Changing them requires updating this file in the same PR, re-running the full verification suite
-(`pnpm verify`) and calling the change out in the PR description. See `AGENTS.md` for the golden
+(`cargo xtask verify`) and calling the change out in the PR description. See `AGENTS.md` for the golden
 rules (pass-through fidelity, one log row per client request, secrets never leave the server,
 mandatory auth) and `CONTRIBUTING.md` for the workflow.
 
 ## 1. Core contract you build on
 
-```ts
-// src/core/context.ts
-interface AppContext {
-  config: AppConfig;      // host, port, dataDir, dbPath, logLevel, bodyLimit, sessionTtlMs, webDistDir,
-                          // publicUrl, trustProxy, providerAllowPrivateHosts, defaultDashboardPassword, secret
-  db: { db: DatabaseSync; secret: string };
-  repo: Repo;             // src/db/repos.ts
-  events: EventBus;       // src/core/events.ts
-  logger: FastifyBaseLogger;
-  startedAt: number;
+```rust
+// crates/okr-core/src/config.rs, crates/okr-db/src/repos.rs, crates/okr-admin/src/lib.rs
+pub struct AppConfig {
+    // host, port, data_dir, db_path, log_level, body_limit, session_ttl_ms, web_dist_dir,
+    // public_url, trust_proxy, provider_allow_private_hosts, default_dashboard_password, secret,
+    // gateway_cors_origins, metrics_token
 }
-incActiveRequests(); decActiveRequests(); getActiveRequests();
+pub struct Repo { /* crates/okr-db/src/repos.rs */ }
+// AdminState wraps config + repo + EventBus + started_at + active_requests (Arc<AtomicI64>)
+// shared with the gateway; the gateway increments/decrements that counter once per client request.
 ```
 
-`Repo` methods (all already implemented): `getSetting/setSetting/getBool/getInt/allSettings/deleteUnknownSettings/getSchemaMeta/setSchemaMeta`,
-`listProviders/getProvider/createProvider/updateProvider/deleteProvider/deleteProviderWithModels/recordProviderSuccess/recordProviderFailure`,
-`listModels/getModel/upsertModel/updateModel/deleteModel/deleteAllModels/enabledModelIds/hasEnabledModel/countEnabledModels/setModelsEnabled/deleteModels/deleteModelsByProvider`,
-`listApiKeys/hasActiveApiKey/countActiveApiKeys/createApiKey/getApiKey/findApiKeyByPlaintext/updateApiKey/rotateApiKey/deleteApiKey/touchApiKey`,
-`insertLog/insertAttempt/listAttempts/getLog/listLogs/deleteLogsBefore/clearLogs/statsOverview`,
-`createSession/getSession/touchSession/deleteSession/deleteAllSessions/deleteOtherSessions/purgeExpiredSessions/listSessions/countActiveSessions`,
-`audit/listAudit/listAuditPage/deleteAuditBefore/tableCounts/transaction`. `countActiveSessions()` counts every unexpired
-session row (the `listSessions` page is capped at 50), and `tableCounts()` includes `audit_logs`.
-`KNOWN_SETTING_KEYS` (in `src/db/repos.ts`) is the set of settings keys this build understands; the two model-sync
-bookkeeping keys are declared there and re-exported by `src/admin/sync.ts`. `deleteUnknownSettings()` deletes
+`Repo` methods (all already implemented, snake_case in `crates/okr-db/src/repos.rs`): `get_setting/set_setting/get_bool/get_int/all_settings/delete_unknown_settings/get_schema_meta/set_schema_meta`,
+`list_providers/get_provider/create_provider/update_provider/delete_provider/delete_provider_with_models/record_provider_success/record_provider_failure`,
+`list_models/get_model/upsert_model/update_model/delete_model/delete_all_models/enabled_model_ids/has_enabled_model/count_enabled_models/set_models_enabled/delete_models/delete_models_by_provider`,
+`list_api_keys/has_active_api_key/count_active_api_keys/create_api_key/get_api_key/find_api_key_by_plaintext/update_api_key/rotate_api_key/delete_api_key/touch_api_key`,
+`insert_log/insert_attempt/list_attempts/get_log/list_logs/delete_logs_before/clear_logs/stats_overview`,
+`create_session/get_session/touch_session/delete_session/delete_all_sessions/delete_other_sessions/purge_expired_sessions/list_sessions/count_active_sessions`,
+`audit/list_audit/list_audit_page/delete_audit_before/table_counts/transaction`. `count_active_sessions()` counts every unexpired
+session row (the `list_sessions` page is capped at 50), and `table_counts()` includes `audit_logs`.
+`known_setting_keys()` (in `crates/okr-core/src/settings.rs`) is the set of settings keys this build understands; the two model-sync
+bookkeeping keys are declared there and consumed by `crates/okr-admin/src/sync.rs`. `delete_unknown_settings()` deletes
 stored rows outside that set (a database upgraded from the first release can still hold `log_store_bodies`) and
-returns the count, which `seedDefaults()` audits once as `settings.unknown.removed`.
-Every api-key read maps `rateLimitRpm`, `allowedModels` and `expiresAt`; `createApiKey(name, limits?)` defaults
-the limits to `0`/`[]`/`null`, `updateApiKey` keeps an omitted field and clears the allowlist on `[]` or the
-expiry on `null`, `rotateApiKey` keeps all three, a malformed `allowed_models` JSON value reads as `[]` instead
-of throwing, and `restoreSnapshot` backfills a snapshot key that omits them (`0`/`[]`/never-expiring).
-`upsertModel(input, known?)` accepts the already-loaded row (provider sync is not N+1);
-`countEnabledModels()` answers the dashboard's count questions with one `COUNT(*)` (the gateway hot path uses
-`hasEnabledModel()` instead of materializing ids). `getInt(key, fallback)` accepts only a strict integer
-(`/^-?\d+$/` after trimming) and returns the fallback for anything else, so a legacy/corrupt row such as
+returns the count, which `seed_defaults()` audits once as `settings.unknown.removed`.
+Every api-key read maps `rateLimitRpm`, `allowedModels` and `expiresAt`; `create_api_key(name, limits?)` defaults
+the limits to `0`/`[]`/`null`, `update_api_key` keeps an omitted field and clears the allowlist on `[]` or the
+expiry on `null`, `rotate_api_key` keeps all three, a malformed `allowed_models` JSON value reads as `[]` instead
+of throwing, and `restore_snapshot` backfills a snapshot key that omits them (`0`/`[]`/never-expiring).
+`upsert_model(input, known?)` accepts the already-loaded row (provider sync is not N+1);
+`count_enabled_models()` answers the dashboard's count questions with one `COUNT(*)` (the gateway hot path uses
+`has_enabled_model()` instead of materializing ids). `get_int(key, fallback)` accepts only a strict integer
+(after trimming, digits with an optional leading minus) and returns the fallback for anything else, so a legacy/corrupt row such as
 `'5abc'` can never silently control a timeout.
-`transaction(fn)` runs `fn` inside one SQLite transaction and is re-entrant (nested calls join it). The body
-**must be synchronous**: an `async`/thenable callback throws
-`Repo.transaction() requires a synchronous body…`, because a yielded transaction would let a concurrent
-operation join an open transaction. `touchApiKey(id)` is best-effort and never throws, so a write-lock
+`transaction(fn)` runs `fn` inside one SQLite transaction and is re-entrant (nested calls join it). The callback
+takes `FnOnce(&Repo)` and is **synchronous** by type, so a transaction can never be yielded or left open across
+an `await`; a concurrent operation cannot join an open transaction. `touch_api_key(id)` is best-effort and never throws, so a write-lock
 timeout cannot turn an authenticated gateway request into a `500` (its `last_used_at`/`request_count` may lag).
-`hasActiveApiKey(now?)` uses `SELECT EXISTS` (stop at the first matching row on the per-request gateway hot
-path) and excludes keys whose `expires_at <= now`; `countActiveApiKeys(now?)` applies the same predicate. Both
-therefore report readiness from usable keys only. `purgeExpiredSessions()` deletes `expires_at <= now`,
-matching `resolveSession`'s rejection rule exactly.
-Additional helpers: `recentCounts(windowMs)` → `{requests, errors}` in one statement over the trailing window
-(SSE heartbeat), `listAuditByActionPrefix(prefix, limit)` (pushes the `/activity` `provider.` filter into SQL),
-`listAuditPage(query, maxLimit?)` (parameterized `action` prefix/`actor` exact/time filters plus bounded
-`limit`/`offset`, returns `{rows,total}`), `countModels()` and `countApiKeys()` (bootstrap counts without
-materializing the catalog). `deleteLogsBefore(ts)` and `clearLogs()` delete `request_logs` inside one
+`has_active_api_key(now?)` uses `SELECT EXISTS` (stop at the first matching row on the per-request gateway hot
+path) and excludes keys whose `expires_at <= now`; `count_active_api_keys(now?)` applies the same predicate. Both
+therefore report readiness from usable keys only. `purge_expired_sessions()` deletes `expires_at <= now`,
+matching `resolve_session`'s rejection rule exactly.
+Additional helpers: `recent_counts(windowMs)` → `{requests, errors}` in one statement over the trailing window
+(SSE heartbeat), `list_audit_by_action_prefix(prefix, limit)` (pushes the `/activity` `provider.` filter into SQL),
+`list_audit_page(query, maxLimit?)` (parameterized `action` prefix/`actor` exact/time filters plus bounded
+`limit`/`offset`, returns `{rows,total}`), `count_models()` and `count_api_keys()` (bootstrap counts without
+materializing the catalog). `delete_logs_before(ts)` and `clear_logs()` delete `request_logs` inside one
 transaction, then delete every `request_attempts` row whose `request_id` no longer has a parent log (attempt
 timestamps are completion times, so a timestamp predicate would orphan or over-delete attempts), and return the
-`request_logs` row count. `statsOverview` computes p50/p95 from one ordered pass over the window's non-null
+`request_logs` row count. `stats_overview` computes p50/p95 from one ordered pass over the window's non-null
 latencies (one windowed statement per call).
-`recordProviderSuccess(id, latencyMs)` returns `true` only when the provider is healthy afterwards: it always
+`record_provider_success(id, latencyMs)` returns `true` only when the provider is healthy afterwards: it always
 increments success metadata, but clears `status`/`cooldown_until`/`last_error` only when no active cooldown
-remains, so an in-flight success cannot erase a newer failure. `recordProviderFailure` is monotonic: a later
+remains, so an in-flight success cannot erase a newer failure. `record_provider_failure` is monotonic: a later
 failure never lowers or shortens an active cooldown, and a non-cooling failure leaves an active cooldown intact
-(when none is active it leaves `cooldown_until` null). `getSchemaMeta`/`setSchemaMeta` expose the one-time
+(when none is active it leaves `cooldown_until` null). `get_schema_meta`/`set_schema_meta` expose the one-time
 `schema_meta` marker table used by boot migrations.
 
-`src/db/schema.ts` is applied idempotently on every boot (via `openDatabase`) and sets
+`crates/okr-db/src/schema.rs` is applied idempotently on every boot (via `Repo::open`) and sets
 `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON` and `PRAGMA busy_timeout = 5000`, so a second connection
 (dashboard, script or a second server on one data dir) waits for the write lock instead of surfacing
-`SQLITE_BUSY` as `500 internal_error`. `openDatabase` additionally stamps `PRAGMA user_version` with
+`SQLITE_BUSY` as `500 internal_error`. `Repo::open` additionally stamps `PRAGMA user_version` with
 `SCHEMA_VERSION` (currently `5`, exported from the schema module and bumped on every migration) only when
 the file's version is lower (or absent), so the boot script stays lock-free for an already-initialized file
 and an older binary never downgrades the stamp of a file written by a newer build;
 `/admin/api/diagnostics` can therefore report a data file written by a different build, including that
-newer-than-build case. On a newer-schema file, `seedDefaults()` is skipped entirely: this older build does not
+newer-than-build case. On a newer-schema file, `seed_defaults()` is skipped entirely: this older build does not
 run legacy-default rewrites, default inserts or `deleteUnknownSettings()`, so settings written by the newer
 release are preserved. The schema itself is still opened read/write and the column-level migrations are
 idempotent; normal startup is not refused.
@@ -119,8 +118,8 @@ matches the legacy default), its audit row and the marker are written in one tra
 exists is never rewritten again, so an operator who explicitly chooses `30`/`true`/`300000` later keeps that
 value across reboots. Any other stored value is an explicit operator choice and is left untouched.
 
-Unknown settings rows are cleaned once at boot: a key outside `KNOWN_SETTING_KEYS` (for example the
-`log_store_bodies` row the first release seeded) is deleted by `deleteUnknownSettings()` and audited
+Unknown settings rows are cleaned once at boot: a key outside `known_setting_keys()` (for example the
+`log_store_bodies` row the first release seeded) is deleted by `delete_unknown_settings()` and audited
 `settings.unknown.removed`, and `/admin/api/settings/export` writes only known keys. A database upgraded from
 an older release can therefore always re-import the snapshot it just exported. This cleanup, legacy-default
 migration and default seeding are all skipped on a newer-schema database (see above).
@@ -131,19 +130,19 @@ migration and default seeding are all skipped on a newer-schema database (see ab
 `content-length` is refused before the first byte, and a chunked body is cancelled as soon as the running
 byte count crosses the cap instead of being buffered whole first. Upstream **error** bodies are read through
 `min(upstream_response_max_bytes, 256 KiB)` (`256 KiB` when the cap is `0`), because only the leading
-characters are ever mapped into an error message. That error-body path uses `readTruncatedText` in prefix
-mode: it ignores an oversized declared `content-length` and reads only up to the cap (then cancels upstream),
-so leading provider detail survives even when the header lies about the size. `readCappedBody` keeps the
-strict early-rejection behaviour. Streaming responses are never buffered and are unaffected.
+characters are ever mapped into an error message. That error-body path reads in prefix mode: it ignores an
+oversized declared `content-length` and reads only up to the cap (then cancels upstream), so leading provider
+detail survives even when the header lies about the size. The buffered-response reader keeps the strict early-rejection
+behaviour. Streaming responses are never buffered and are unaffected.
 
-Environment variables (`src/config.ts` unless noted):
+Environment variables (`crates/okr-core/src/config.rs` unless noted):
 
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `HOST` | `0.0.0.0` | Bind address |
 | `PORT` | `20125` | HTTP port |
 | `DATA_DIR` | `./data` | SQLite database + persisted signing secret |
-| `LOG_LEVEL` | `info` | Pino log level |
+| `LOG_LEVEL` | `info` | Log level (`tracing` filter) |
 | `BODY_LIMIT` | `134217728` | Max request body in bytes |
 | `DASHBOARD_PASSWORD` | `123456` | Only used when the password hash is first created; trimmed, and empty/whitespace falls back to the shipped `123456` |
 | `ROUTER_SECRET` | `<DATA_DIR>/.secret` | HMAC secret for dashboard sessions; trimmed, whitespace-only counts as unset. When set, rotation is refused with `409 secret_from_env`; an existing `.secret` file is best-effort `chmod 0600` when opened at boot |
@@ -154,17 +153,17 @@ Environment variables (`src/config.ts` unless noted):
 | `PROVIDER_ALLOW_PRIVATE_HOSTS` | `false` | Allow provider test/**sync** to reach loopback/link-local/private hosts (SSRF guard off) |
 | `GATEWAY_CORS_ORIGINS` | unset | Comma-separated **exact** browser origins allowed to call `/v1/*` (CORS); unset/empty disables CORS. Every entry must be a bare `http(s)` origin — no `*`, path, query, fragment, trailing slash or userinfo; a malformed entry aborts the boot. See §2.8 |
 | `METRICS_TOKEN` | unset | Bearer token that unlocks `GET /metrics` (Prometheus text format); unset/empty means the endpoint answers `404` and the router exposes no metrics |
-| `NODE_ENV` | `development` | Read by `src/server.ts`: `production` disables the pretty logger and keeps JSON logs |
+| `NODE_ENV` | `development` | Read by `crates/okr-server/src/logging.rs`: `production` disables the pretty logger and keeps JSON logs |
 
 `PORT`, `BODY_LIMIT` and `SESSION_TTL_MS` accept only a plain integer (`/^-?\d+$/` after trimming). A partial or
 unit-suffixed value such as `BODY_LIMIT=128MB`, `SESSION_TTL_MS=7d` or `PORT=20125abc` aborts the boot with an
 error naming the variable instead of being silently truncated to `128`/`7`, because the truncation would shrink
 the body limit to 128 bytes (resp. the cookie lifetime to 7 ms). `TRUST_PROXY` rejects numeric hop counts
 explicitly; a list entry must be an IP address or CIDR whose prefix is in range for its family.
-`DASHBOARD_PASSWORD` and `ROUTER_SECRET` are trimmed once in `loadConfig()` (and `openDatabase` trims again),
+`DASHBOARD_PASSWORD` and `ROUTER_SECRET` are trimmed once in `load_config()` (and `Repo::open` trims again),
 so surrounding whitespace cannot lock out a bootstrapped password or defeat `secret_from_env` rotation.
-`PUBLIC_URL` must parse as an absolute `http:`/`https:` URL. `Secure` cookies are decided from Fastify's
-`request.protocol` (which honours `TRUST_PROXY` only for trusted peers) or an `https://` `PUBLIC_URL`, never a
+`PUBLIC_URL` must parse as an absolute `http:`/`https:` URL. `Secure` cookies are decided from the server's
+resolved request protocol (which honours `TRUST_PROXY` only for trusted peers) or an `https://` `PUBLIC_URL`, never a
 raw `X-Forwarded-Proto` header read by the admin helper.
 
 Booting with the shipped default dashboard password (`123456`) logs a one-line warning, and the
@@ -172,35 +171,36 @@ Booting with the shipped default dashboard password (`123456`) logs a one-line w
 `DASHBOARD_PASSWORD` bootstrap override. The warning never blocks startup. Set `DASHBOARD_PASSWORD` before the
 first run, or change it in Settings → Security.
 
-`.env` bootstrap: `src/index.ts` calls `loadDotEnv()` (`src/config.ts`) before `loadConfig()`, which loads
-`<cwd>/.env` with Node's built-in loader. Variables already present in the environment take precedence, so
-an explicit `PROVIDER_ALLOW_PRIVATE_HOSTS=true pnpm start` (or a CI-runner variable) is never overridden by
-the file; an existing but unparsable `.env` is reported on stderr and ignored instead of blocking boot.
+`.env` bootstrap: `crates/okr-server/src/lib.rs` calls `load_dot_env()` (`crates/okr-core/src/config.rs`) before `load_config()`, which loads
+`<cwd>/.env` without overriding variables already present in the environment. An explicit
+`PROVIDER_ALLOW_PRIVATE_HOSTS=true target/release/okr` (or a CI-runner variable) is therefore never overridden by
+the file; an unreadable `.env` is reported on stderr and ignored instead of blocking boot.
 Because these values are read once at startup, a change requires restarting the server.
 
-Helpers: `src/util/crypto.ts` (`hashPassword`, `verifyPassword`, `verifyPasswordAsync`, `isValidScryptHash`, `hmacSign`, `generateApiKey`, `uuid`, `randomHex`, `sha256Hex`, `safeEqual`),
-`src/util/errors.ts` (`ApiError`, `errorTypeForStatus`, `isRetryableStatus`, `upstreamErrorFrom`, `sanitizeErrorMessage`, `sanitizeErrorCode`),
-`src/util/upstream.ts` (`upstreamFetch`, `joinUrl`, `readJsonBody`),
-`src/util/sse.ts` (`SseParser`, `formatSseFrame`, `formatSseJson`),
-`src/util/models.ts` (`normalizeProviderModel`, `extractModels`, `resolveEffort`, `EFFORT_LEVELS`,
-`parseModelCapabilitiesStrict`, `parseModelReasoningStrict`), and `src/version.ts` (`APP_VERSION` read from
-`package.json`, used by `/health`, admin bootstrap/session/settings and snapshot `app.version`).
+Helpers: `crates/okr-core/src/crypto.rs` (`hash_password`, `verify_password`, `is_valid_scrypt_hash`, `hmac_sign`, `generate_api_key`, `hash_api_key`, `uuid`, `random_hex`, `safe_equal`),
+`crates/okr-core/src/errors.rs` (`ApiError`, `error_type_for_status`, `is_retryable_status`, `upstream_error_from`, `sanitize_error_message`, `sanitize_error_code`),
+`crates/okr-gateway/src/upstream.rs` (`upstream_fetch`, `join_url`, capped body readers),
+`crates/okr-gateway/src/sse.rs` (`SseParser`, `format_sse_frame`, `format_sse_json`),
+`crates/okr-core/src/models.rs` (`normalize_provider_model`, `extract_models`, `resolve_effort`, `EFFORT_LEVELS`,
+`parse_model_capabilities_strict`, `parse_model_reasoning_strict`), and `crates/okr-server/src/health.rs` (`APP_VERSION` from
+`CARGO_PKG_VERSION` / workspace `Cargo.toml`, used by `/health`, admin bootstrap/session/settings and snapshot `app.version`).
 
-`src/index.ts` calls `registerGatewayRoutes(app, ctx)`, `registerAdminRoutes(app, ctx)` and
-`startScheduler(ctx)` — these MUST be exported exactly as named:
+`crates/okr-server/src/lib.rs` mounts `gateway_router(state)`, `admin_router(state)` and `metrics_router(state)` and
+starts `start_scheduler(&admin)` — these entry points MUST keep their names and signatures:
 
-- `src/gateway/index.ts` → `export async function registerGatewayRoutes(app: FastifyInstance, ctx: AppContext): Promise<void>`
-- `src/admin/index.ts` → `export async function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): Promise<void>`
-- `src/admin/scheduler.ts` → `export function startScheduler(ctx: AppContext): () => void`
+- `crates/okr-gateway/src/router.rs` → `pub fn gateway_router(state: GatewayState) -> Router`
+- `crates/okr-admin/src/router.rs` → `pub fn admin_router(state: AdminState) -> Router`
+- `crates/okr-admin/src/router.rs` → `pub fn metrics_router(state: AdminState) -> Router`
+- `crates/okr-admin/src/scheduler.rs` → `pub fn start_scheduler(state: &AdminState) -> SchedulerHandle`
 
-## 2. Gateway (`src/gateway/**`)
+## 2. Gateway (`crates/okr-gateway/**`)
 
 ### Auth (mandatory)
 Gateway API key required for every `/v1/*` request except `GET /v1/models`? **No** — every `/v1/*`
 request requires a key. Accepted headers: `Authorization: Bearer <token>` or `x-api-key: <token>`.
 Any other `Authorization` scheme (for example `Basic …`) counts as no credential → `401 missing_api_key`.
 
-Authentication runs in a gateway `onRequest` hook **before** the body is parsed: unauthenticated requests
+Authentication runs in the gateway's pre-auth layer **before** the body is parsed: unauthenticated requests
 are rejected without reading or buffering the body and still produce exactly one `request_logs` row plus a
 paired `request:start`/`request:end` event pair. There are exactly two documented exceptions:
 the authentication-failure throttle (§ "Auth failure throttle" below), where a flood from one IP is answered
@@ -229,7 +229,7 @@ the authoritative per-request trail is `request_logs.key_id`. The active-key che
 at the first matching row.
 
 **Auth failure throttle.** Rejected credentials are counted per `request.ip` in a token bucket in
-`src/gateway/ip-throttle.ts` (capacity 20 failures, refill 1 failure/s). While an IP is over budget the
+`crates/okr-gateway/src/throttle.rs` (capacity 20 failures, refill 1 failure/s). While an IP is over budget the
 gateway answers `429` code `too_many_requests` with a whole-second `Retry-After` header, and that rejection
 deliberately writes **no** `request_logs` row and emits **no** request events — the single documented
 exception to the one-row/one-event-pair rule. A successful authenticated request is unaffected, and the
@@ -240,7 +240,7 @@ spoofed `X-Forwarded-For` values behind `TRUST_PROXY`) cannot grow the map witho
 rejection scan it.
 
 **Per-key request budget and model allowlist (schema generation 3).** `api_keys.rate_limit_rpm` (`0` =
-unlimited) is enforced with an in-memory token bucket per key id in `src/gateway/key-limits.ts`, checked in the
+unlimited) is enforced with an in-memory token bucket per key id in `crates/okr-gateway/src/throttle.rs`, checked in the
 pre-body authentication hook: over budget the gateway answers `429` code `rate_limit_exceeded` with a
 whole-second `Retry-After` header, and — unlike the auth-failure throttle — that refusal is a real client
 request, so it keeps exactly one `request_logs` row and its paired `request:start`/`request:end` events (no
@@ -276,7 +276,7 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
 | `ALL /v1`, `ALL /v1/*` | authenticated catch-all for unknown endpoints (see § Auth) |
 
 ### 2.1 Request pipeline (all four surfaces)
-1. `onRequest` hook: authenticate the key (§ Auth) and emit `request:start`; a rejection here writes one
+1. Pre-auth: authenticate the key (§ Auth) and emit `request:start`; a rejection here writes one
    `request_logs` row and never reads the body.
 2. Parse JSON body (invalid JSON → `400 invalid_request_error`).
 3. `model` required → else `400` code `model_required`. A present `stream` field must be a boolean → else
@@ -298,7 +298,7 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    with the provider's API key in both `Authorization: Bearer` and `x-api-key`. The client's raw query
    string is forwarded unchanged (`POST /v1/messages?beta=true` reaches the upstream with `?beta=true`),
    and a provider `baseUrl` that already carries a query string keeps it. The body is forwarded
-   byte-for-byte (raw bytes captured with `parseAs: 'buffer'`, so invalid UTF-8 survives) whenever step 5
+   byte-for-byte (the raw request bytes are kept as bytes, so invalid UTF-8 survives) whenever step 5
    changed nothing, else as the normalized JSON. Client headers pass through an allowlist
    (`anthropic-beta`, `anthropic-version`, `anthropic-dangerous-direct-browser-access`, `openai-beta`,
    `openai-organization`, `openai-project`, `http-referer`, `x-title`, `x-stainless-*`, `accept`,
@@ -318,9 +318,8 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    generation usage on the log row (token fields stay `0`) even though the row still exists; the count is
    passed through in the caller's surface shape (`{"input_tokens":…}` and
    `{"object":"response.input_tokens","input_tokens":…}` respectively).
-7. Never follow upstream redirects: `upstreamFetch` always uses `redirect: 'manual'` and exposes no
-   follow mode (even a legacy caller passing `redirect: 'follow'` cannot replay `x-api-key` or authorization
-   across origins). Any `3xx` is a fatal upstream error (`502 upstream_redirect`, single attempt, provider
+7. Never follow upstream redirects: `upstream_fetch` never enables automatic redirect following and exposes no
+   follow mode (so `x-api-key` or authorization is never replayed across origins). Any `3xx` is a fatal upstream error (`502 upstream_redirect`, single attempt, provider
    cooled down, the provider key is never replayed).
 8. Retry with the next provider when the attempt fails with a retryable status (`isRetryableStatus`: `408`,
    `409`, `425`, `429`, every `5xx` including `529`) or a network/timeout `ApiError`, up to `max_retries`
@@ -371,9 +370,9 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
     `upstream_response_max_bytes` while being read (a declared oversized `content-length` is refused before the
     first byte).
     A failure that happens before any upstream header/body byte is written to the client (including a failed
-    `reply.raw.writeHead`) is answered `502 response_write_failed`, never with the upstream `2xx` status.
-11. A request that exceeds `BODY_LIMIT` is rejected with `413`, code `payload_too_large` (the Fastify
-    internal `FST_ERR_*` code is never exposed).
+    write of the response head) is answered `502 response_write_failed`, never with the upstream `2xx` status.
+11. A request that exceeds `BODY_LIMIT` is rejected with `413`, code `payload_too_large` (framework-internal
+    error text is never exposed).
 12. A known `/v1/*` path called with an unsupported method answers `405` with an `Allow` header listing the
     supported methods; unknown paths keep `404 unknown_endpoint`. Both write exactly one `request_logs` row.
 
@@ -399,7 +398,7 @@ never forwarded. `429 all_providers_rate_limited` carries `Retry-After` (whole s
 `x-opencode-router-cooldown-until` (epoch ms).
 
 #### 2.1a Embeddings (`POST /v1/embeddings`)
-`'embeddings'` is a first-class `Surface` value (it joins `chat`/`responses`/`messages` in `src/types.ts`):
+`'embeddings'` is a first-class `Surface` value (it joins `chat`/`responses`/`messages` in `crates/okr-core/src/types.rs`):
 authentication, rotation, retry/failover, timeout handling, pass-through fidelity, `x_opencode` stripping,
 the single `request_logs` row and the OpenAI-shaped error envelope all work exactly as for the other
 surfaces, and the row is written with `surface = 'embeddings'`. The upstream call is
@@ -580,7 +579,7 @@ setting no longer exists), `user_agent` is truncated to 120 characters (`MAX_LOG
 request that succeeds on its first attempt stores **no** `request_attempts` row — the log row already
 carries provider, status, latency and `attempts`, and `GET /admin/api/logs/:id` reconstructs that
 one-entry timeline on read. Only failed attempts and failover attempts own a timeline row.
-`log_retention_days` defaults to `3`, and `src/core/retention.ts` sweeps retention once at boot and then
+`log_retention_days` defaults to `3`, and `crates/okr-admin/src/retention.rs` sweeps retention once at boot and then
 every local midnight, so a long-running server never keeps history past the configured window (a database
 still holding the legacy `30` default is migrated once at boot, see §2 "Legacy defaults").
 
@@ -607,7 +606,7 @@ all token columns at `0` and still counts as exactly one request.
 ### 2.8 Gateway CORS (`GATEWAY_CORS_ORIGINS`, opt-in)
 
 `GATEWAY_CORS_ORIGINS` is a comma-separated allowlist of **exact** browser origins
-(`src/config.ts` → `parseCorsOrigins`). Unset, empty or comma-only means CORS is disabled and the gateway
+(`crates/okr-core/src/config.rs` → `parse_cors_origins`). Unset, empty or comma-only means CORS is disabled and the gateway
 behaves exactly as it did before the feature: no `access-control-*` header is ever emitted and an `OPTIONS`
 keeps its normal `401`/`405` answer. Every entry must be a bare `http(s)` origin as a browser serializes it
 (`https://app.example.com`, `http://localhost:5173`), i.e. no `*`, path, query, fragment, trailing slash,
@@ -635,11 +634,11 @@ rejection and proxied reply — carries `access-control-allow-origin: <origin>`,
 any existing `Vary` value) and
 `access-control-expose-headers: x-opencode-router-request-id, x-opencode-router-provider,
 x-opencode-router-name, x-opencode-router-attempts, x-opencode-router-cooldown-until, retry-after`, so a
-browser SDK can read the attribution/backoff headers. This includes hijacked buffered/streamed proxied
-replies, whose router-owned `writeHead` bypasses the `onSend` hook and therefore writes the same three
+browser SDK can read the attribution/backoff headers. This includes router-owned buffered/streamed proxied
+replies, whose response head bypasses the normal response middleware and therefore writes the same three
 headers itself. Disabled CORS or a disallowed/absent origin adds nothing.
 
-## 3. Admin API (`src/admin/**`, prefix `/admin/api`)
+## 3. Admin API (`crates/okr-admin/**`, prefix `/admin/api`)
 
 ### Auth
 - Session cookie `okr_session` = `"<sid>.<expiresAt>.<hmac>"` where
@@ -647,8 +646,8 @@ headers itself. Disabled CORS or a disallowed/absent origin adds nothing.
   verify the signature, the in-cookie `expiresAt` (an already-expired cookie is rejected before any DB
   lookup) and the DB row + expiry.
   Cookie flags: `httpOnly`, `sameSite: 'lax'`, `path: '/'`, `maxAge` = `sessionTtlMs/1000`,
-  `secure` when `request.protocol === 'https'` (Fastify resolves this from the socket and applies
-  `TRUST_PROXY` only for trusted peers) or `PUBLIC_URL` starts with `https://`. `isSecureRequest` never
+  `secure` when the server-resolved request protocol is HTTPS (resolved from the socket, applying
+  `TRUST_PROXY` only for trusted peers) or `PUBLIC_URL` starts with `https://`. `is_secure_request` never
   re-reads a raw `X-Forwarded-Proto` header itself, so a direct untrusted peer cannot force `Secure`.
 - Public endpoints: `POST /admin/api/login`, `POST /admin/api/logout`, `GET /admin/api/session`.
   `/login` and `/settings/password` accept at most 4096 bytes (`413` above it) and reject passwords longer
@@ -662,23 +661,23 @@ headers itself. Disabled CORS or a disallowed/absent origin adds nothing.
   configured), or `Sec-Fetch-Site: cross-site`, is rejected with `403 cross_site_request` before any state
   change. Requests without those headers (CLI, the e2e suite, same-origin navigation) are unaffected, and the
   public `POST /admin/api/login` is never gated by this check.
-- `POST /admin/api/login {password}`: verify with `verifyDashboardPassword` (src/core/seed.ts);
+- `POST /admin/api/login {password}`: verify with `verify_dashboard_password` (`crates/okr-admin/src/seed.rs`);
   brute-force guard: max 10 failed attempts per IP and 500 failed attempts per process per 5 minutes →
   `429` with `Retry-After` (seconds) and `{error:{code:'too_many_attempts',retryAfter}}`; on success create
   session, `repo.audit(...)`, return `{ok:true, expiresAt}`. The per-IP limit is the primary defence; the
   higher process-wide limit only bounds a distributed attack, so a single attacker cannot lock the operator
   out of the dashboard cheaply. Password verification on request paths uses the asynchronous scrypt verifier
-  (`verifyPasswordAsync`/`verifyDashboardPasswordAsync`) so it runs off the event loop.
+  (`verify_dashboard_password_async`, which runs scrypt on the blocking thread pool) so it stays off the async workers.
 - `POST /admin/api/logout` clears the cookie + deletes the session row. When a session resolves, the audit row
   is attributed explicitly to `session:<id>` (the revoked session), not to the generic `dashboard` fallback
   of a public route.
 - `GET /admin/api/session` → `{authenticated, expiresAt?, version:APP_VERSION, uptimeMs, startedAt}` (never
-  401); `APP_VERSION` is read from `package.json` (`src/version.ts`), not a hard-coded literal.
+  401); `APP_VERSION` is compiled from the workspace `Cargo.toml` (`CARGO_PKG_VERSION`, `crates/okr-server/src/health.rs`), not a hard-coded literal.
 - `HttpError` messages are returned to the client as-is, including `5xx`; only unexpected errors are masked
-  as `500 internal_error` (with driver/stack detail kept server-side). A Fastify validation error is answered
+  as `500 internal_error` (with driver/stack detail kept server-side). A framework validation error is answered
   as `400 {error:{message:'Invalid request',code:'invalid_request'}}` so route/schema text is never echoed,
-  and every other non-`HttpError` 4xx is masked the same way: an internal `FST_ERR_*` code is rewritten to
-  `invalid_request`, so framework/driver text never reaches the dashboard. An authored non-`FST_ERR_` code set
+  and every other non-`HttpError` 4xx is masked the same way: an internal framework error code is rewritten to
+  `invalid_request`, so framework/driver text never reaches the dashboard. An authored code set
   by one of our own helpers is preserved.
 
 **Root routes and error masking.** The root error handler is registered **before** `/health`, `/metrics`,
@@ -892,7 +891,7 @@ errors are masked as `invalid_request` where the admin scope owns them.
   `content-type: application/json`, `content-disposition: attachment; filename="opencode-router-settings-<stamp>.json"`,
   `cache-control: no-store`). The snapshot is
   `{kind:'opencode-router.settings', version:1, exportedAt, app:{name,version}, settings, providers, models, apiKeys}`:
-  all **known** settings (`DEFAULT_SETTINGS` + the two internal model-sync keys) **including
+  all **known** settings (`DEFAULT_SETTINGS_ENTRIES` + the two internal model-sync keys) **including
   `dashboard_password_hash`**, every provider (with its plaintext `apiKey`), every
   model and every gateway key row (with `keyHash`, since the plaintext exists only at creation, plus
   `rateLimitRpm`, `allowedModels` and `expiresAt`). Request
@@ -922,14 +921,14 @@ errors are masked as `invalid_request` where the admin scope owns them.
   is a `400` and nothing is applied; booleans are normalized, and only `dashboard_password_hash` plus the two
   internal bookkeeping keys stay on the raw path. The hash itself is still validated:
   `^scrypt\$\d+\$\d+\$\d+\$[A-Za-z0-9_-]+\$[A-Za-z0-9_-]+$` with `N` a power of two inside the verifiable
-  2^14…2^20 band (and under Node's 32 MiB scrypt `maxmem`), `r`/`p` in 1…32, canonical base64url for both
+  2^14…2^20 band (and under the 32 MiB scrypt memory ceiling), `r`/`p` in 1…32, canonical base64url for both
   fragments, and a decoded salt of at least 16 bytes and derived key of at least 32 bytes — otherwise
   `400 invalid_request` and the stored password is unchanged. A syntactically valid fragment that decodes
   empty/short is rejected, so import cannot install a hash that would lock out the dashboard.
-  `verifyPassword`/`verifyPasswordAsync` apply the same decoded validation, so a legacy/out-of-band hash
+  `verify_password` and the async verifier apply the same decoded validation, so a legacy/out-of-band hash
   answers `invalid_password` instead of accepting every password or throwing a masked 500. Imported providers,
   models and keys go through the **same
-  field validators as their create/PATCH routes** (`src/admin/util.ts`): `apiKey` printable ASCII ≤ 4096 chars,
+  field validators as their create/PATCH routes** (`crates/okr-admin/src/util.rs`): `apiKey` printable ASCII ≤ 4096 chars,
   `baseUrl` http(s) without userinfo and ≤ 2000 chars, provider `id` ≤ 64 / `name` ≤ 120,
   `priority` an integer `0`…`10000`, model `id`/`name` ≤ 200, key `name` ≤ 120 and the key request
   budget/allowlist (`rateLimitRpm` `0`…`100000`, `allowedModels` ≤ 200 exact ids — so an exported snapshot always
@@ -964,7 +963,7 @@ errors are masked as `invalid_request` where the admin scope owns them.
   recorded, so entries for sessions deleted by logout/rotate/import do not accumulate.
 
 ### Metrics (`GET /metrics`, root route)
-Opt-in Prometheus scrape endpoint, unlocked by `METRICS_TOKEN` (`src/admin/metrics.ts`). Without a token
+Opt-in Prometheus scrape endpoint, unlocked by `METRICS_TOKEN` (`crates/okr-admin/src/metrics.rs`). Without a token
 the route answers `404 not_found` (it does not advertise itself); with one configured, a request must carry
 `Authorization: Bearer <token>` or `X-Metrics-Token: <token>` (constant-time comparison) or it gets
 `401 unauthorized` with `WWW-Authenticate`. A successful scrape returns `text/plain; version=0.0.4` with
@@ -984,8 +983,8 @@ provider row), `opencode_router_provider_requests{provider,name}` / `_latency_ms
 non-finite numbers are reported as `0`, so the payload always parses. `statsOverview` sorts the window's
 latencies, so the scrape interval should be ≥ 15 s.
 
-### Scheduler (`src/admin/scheduler.ts`)
-`startScheduler(ctx)` returns a stop function. It:
+### Scheduler (`crates/okr-admin/src/scheduler.rs`)
+`start_scheduler(&AdminState)` returns a `SchedulerHandle` whose `stop()`/`Drop` aborts its tasks. It:
 - every `model_sync_interval_ms` (default 3h, min 30s) syncs models when `auto_sync_models=true` — automatic
   sync is **off by default**, so the scheduler only probes cooldowns until the operator enables it — and an
   enabled provider exists (all enabled providers, see §3 Models). `runtime.lastSyncError` is derived from
@@ -1006,14 +1005,14 @@ latencies, so the scrape interval should be ≥ 15 s.
   query-string tokens never reach the log or audit trail;
 - purges expired sessions every 10 minutes;
 - never throws out of the interval callback (log warnings instead);
-- does not start timers that keep the process alive (`unref()`).
+- is owned by the returned handle (keep it alive until shutdown; the tasks stop on `stop()`/drop).
 
-### Retention sweeper (`src/core/retention.ts`)
-`src/index.ts` runs `sweepRetention(ctx)` once at boot and then `startRetentionSweeper(ctx)` (returned stop
-function wired into graceful shutdown). The sweeper deletes request logs older than `log_retention_days` and
+### Retention sweeper (`crates/okr-admin/src/retention.rs`)
+`crates/okr-server/src/lib.rs` runs `sweep_retention(&admin)` once at boot and then `start_retention_sweeper(...)` (returned handle
+wired into graceful shutdown). The sweeper deletes request logs older than `log_retention_days` and
 audit rows older than `audit_retention_days`, then re-arms itself for the next **local midnight** (00:00),
-recomputing the delay each run so a DST change cannot drift the schedule; the timer is `unref()`ed. A failed
-sweep is logged and never thrown. `msUntilNextLocalMidnight(now)` is the pure helper behind the schedule.
+recomputing the delay each run so a DST change cannot drift the schedule; the task is aborted when its handle is stopped. A failed
+sweep is logged and never thrown. `ms_until_next_local_midnight(now)` is the pure helper behind the schedule.
 The sweep deletes request logs older than the window and then removes `request_attempts` by parent identity
 (attempts whose `request_id` no longer exists), never by an independent attempt timestamp, so no orphan
 timeline rows remain and a retained log keeps its attempts.
@@ -1022,20 +1021,25 @@ After a successful sweep the sweeper also runs `PRAGMA wal_checkpoint(TRUNCATE)`
 restarts; the outcome (`truncated`/`busy`/`skipped`/`failed`) and the frame counts are recorded in the
 `retention sweep complete` log line. The sweep line keeps reporting `{ removed, walCheckpoint, walFrames }`.
 
-## 4. Dashboard (`web/**`)
+## 4. Dashboard (`crates/okr-web/**`)
 
-Vite + React 19 + TypeScript + Tailwind CSS v4 (`@tailwindcss/vite`), `lucide-react` icons,
-`@fontsource-variable/inter` font, `react-router-dom` for routes. Build output MUST be `web/dist`
-(so use `build.outDir = 'dist'`, `root = web`, `base = '/'`). Dev server proxies `/admin` and `/v1`
-to `http://127.0.0.1:20125`.
+Leptos 0.8 CSR compiled to `wasm32-unknown-unknown`, packaged by Trunk v0.22.3, styled with Tailwind CSS v4
+via the standalone CLI (`crates/okr-web/styles.css` -> `crates/okr-web/public/styles.css`). Icons are inline
+Lucide SVG components (`crates/okr-web/src/icons.rs`), the font is self-hosted Inter Variable WOFF2
+(`crates/okr-web/public/fonts/`), and routing uses `leptos_router` history routes. Build output MUST be
+`web/dist` (`crates/okr-web/Trunk.toml`: `dist = "../../web/dist"`, `public_url = "/"`, `filehash = false`,
+`inject_scripts = false`). There is no Node/Vite dev server: the server serves the built `web/dist`; rebuild
+assets with the standalone Tailwind CLI and `trunk build --release --config crates/okr-web/Trunk.toml` (or
+`cargo xtask build`).
 
-Files to create: `web/index.html`, `web/vite.config.ts`, `web/tsconfig.json`, `web/src/main.tsx`,
-`web/src/App.tsx`, `web/src/styles.css`, `web/src/lib/api.ts`, `web/src/lib/format.ts`,
-`web/src/lib/theme.ts`, `web/src/components/**`, `web/src/pages/**`.
-The built JS/CSS/font bundles are served from `GET /assets/*` (path-contained inside `web/dist`), and the
-shell assets from `web/public` are copied to `web/dist` root: `favicon-v3.ico` (also aliased as
+Files: `crates/okr-web/index.html`, `crates/okr-web/Trunk.toml`, `crates/okr-web/styles.css`,
+`crates/okr-web/src/main.rs`, `crates/okr-web/src/app.rs`,
+`crates/okr-web/src/{api,format,theme,icons,components,layout,logic,realtime,readiness,state,toast,types,charts,auth}.rs`,
+`crates/okr-web/src/pages/**` and `crates/okr-web/public/**` (favicons, fonts, licenses, compiled CSS).
+The built WASM/JS/CSS/font bundles are served from `GET /assets/*` (path-contained inside `web/dist`), and the
+shell assets from `crates/okr-web/public` are copied to `web/dist` root: `favicon-v3.ico` (also aliased as
 `favicon.ico`) is the shortcut icon, `apple-touch-icon-v3.png` the apple-touch icon and the brand mark used
-by the sidebar and the login card. `web/index.html` links both explicitly and must not fall back to an
+by the sidebar and the login card. `crates/okr-web/index.html` links both explicitly and must not fall back to an
 inline data-URI icon.
 
 Routes: `/` → always `302` to `/dashboard`, which redirects to `/login` when there is no valid session;
@@ -1067,7 +1071,7 @@ server-side session gate first.
 - Login page: centered glass card, animated background, password field with show/hide, error shake.
 
 ### Behavior
-- `lib/api.ts`: `fetch` wrapper with `credentials:'include'`, JSON helpers, typed responses, error
+- `crates/okr-web/src/api.rs`: `fetch` wrapper with `credentials:'include'`, JSON helpers, typed responses, error
   extraction `{error:{message,code}}`. Only a session-expiry `401` redirects to `/login`; a `401
   invalid_password` from backup/restore confirmation stays inline on the form and keeps the session.
 - Overview: KPI cards (requests, success rate, tokens, avg latency), live area chart of requests/min from
@@ -1135,21 +1139,24 @@ server-side session gate first.
   every busy mutation carries a same-tick
   in-flight guard, and an SSE reconnect closes the previous `EventSource`.
 - A resource payload is never rendered under a different key: switching the Overview window or a Logs filter
-  shows the loading/empty state while the new payload is in flight (`useResource().stale`).
+  shows the loading/empty state while the new payload is in flight (the resource's `stale(key)` check hides the
+  previous payload until the matching response lands).
 - Settings exposes every server-side numeric setting, including `upstream_response_max_bytes`
   (`0` = unlimited, otherwise `1024`…`1073741824`).
 
 ### Response security headers
-`buildServer` installs one `onSend` hook (dashboard shell, static assets and `/admin/api/*` responses):
-`x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: same-origin` and a
-`content-security-policy` of `default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self';
-object-src 'none'` with `script-src 'self'` plus the sha256 hash of the shell's inline theme bootstrap,
-`style-src 'self' 'unsafe-inline'`, `img-src 'self' data:` and `font-src 'self'`. The same static set is written
-by the router-owned `raw.writeHead` of every hijacked `/v1/*` proxied reply (buffered and streamed) through the
-shared `src/gateway/security-headers.ts` helper, so a proxied response cannot carry a weaker header policy
-than the shell. `/admin/api/*` responses also
-carry `cache-control: no-store`; the SSE `/admin/api/events` route writes its own headers through `raw.writeHead`
-and is unaffected.
+`crates/okr-server/src/security.rs` applies the static header set to dashboard shell, static assets and
+`/admin/api/*` responses; `crates/okr-gateway/src/security_headers.rs` writes the same set on every `/v1/*`
+response, including buffered and streamed proxied replies, so a proxied response cannot carry a weaker header
+policy than the shell. The set is `x-content-type-options: nosniff`, `x-frame-options: DENY`,
+`referrer-policy: same-origin`, `permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()`,
+`cross-origin-opener-policy: same-origin`, `strict-transport-security: max-age=31536000; includeSubDomains` and a
+`content-security-policy` of `default-src 'self'; script-src 'self' 'wasm-unsafe-eval' <sha256 hashes of the shell's inline scripts>; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'`.
+The `'wasm-unsafe-eval'` token in `script-src` (alongside `'self'` and the inline-script sha256 hashes) is the
+one deliberate security-header delta of the Rust rewrite, required to instantiate the Leptos WebAssembly
+bundle; there is no `'unsafe-eval'` and no remote origin. The server refreshes the remembered inline-script
+hashes when the dashboard shell is read/changed. `/admin/api/*` responses also carry `cache-control: no-store`;
+the SSE `/admin/api/events` route writes its own transport headers and is unaffected.
 
 ### Operational extensions (schema generation 5)
 
@@ -1175,66 +1182,69 @@ and is unaffected.
   `alert_webhook_secret`, `alert_min_severity`); `POST /admin/api/alerts/test` sends a test payload.
 - **Backup/restore**: `POST /admin/api/settings/export {password, encrypt:true}` emits an AES-256-GCM
   envelope whose scrypt-derived key comes from the dashboard password; import decrypts it. Export refuses
-  snapshots over the import count/16 MiB caps with `413 payload_too_large`. `pnpm backup` runs
-  `VACUUM INTO` + `PRAGMA integrity_check`, prints size/SHA-256 and keeps the newest 14 copies.
+  snapshots over the import count/16 MiB caps with `413 payload_too_large`. `cargo xtask backup` (or
+  `okr-tools backup` in the container) runs `VACUUM INTO` + `PRAGMA integrity_check`, prints size/SHA-256
+  and keeps the newest 14 copies.
 - **CI supply chain**: external GitHub Actions are pinned to full commit SHAs (enforced by
-  `pnpm check:workflows`), the Node base image is digest-pinned, `pnpm audit --prod --audit-level=high` runs
-  in CI, and the optional `Browser UI smoke` job runs the screenshot harness only on manual dispatch.
+  `cargo xtask check-workflows`), `Cargo.lock` is committed, the publish workflow runs the full
+  `cargo xtask verify` gate on the tagged commit before pushing, and the optional `Browser UI smoke` job runs
+  the screenshot harness only on manual dispatch.
 
 ## 5. Verification requirements
-- `pnpm typecheck` clean (server, dashboard, `tests/**` + `scripts/**` via `tsconfig.test.json`),
-  `pnpm build` produces `dist/` and `web/dist/`.
-- `pnpm dev` (or `node dist/src/index.js`) starts on 20125; `GET /health` → `{status:'ok'}` with a real
+- `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` clean; `cargo test` green
+  (workspace unit/integration suite; `cargo test -p okr-web` covers the dashboard crate).
+  `cargo xtask build` produces `target/release/okr`, `target/release/okr-tools` and `web/dist/`.
+- `cargo run -p okr-server` (or `target/release/okr`) starts on 20125; `GET /health` → `{status:'ok'}` with a real
   `uptimeMs`; `GET /` always `302`-redirects to `/dashboard`; `/dashboard` without a session `302`s to
   `/login`.
-- `pnpm test` (vitest unit suite) green.
-- `pnpm test:e2e` is self-contained: its `pretest:e2e` hook runs `pnpm run build:web` first, so a clean
-  checkout has `web/dist`. The harness boots the real server (`src/index.ts`) plus two deterministic mock
-  upstreams on
-  `E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT` (defaults 20197/20196/20195). It fails fast when a fixed
-  `E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT`/`E2E_ALT_PORT` overrides are validated (`portFromEnv`), so a
-  non-numeric value fails with `E2E_PORT must be a port number, got "…"` instead of booting a server on
-  `NaN`; the same validated parser covers `LIVE_PORT`, `MOCK_PORT` and the screenshot `--port`/`--mockPort`/
-  `--cdpPort` flags (digits only, naming the bad knob). Every spawned server runs from its throw-away
-  `DATA_DIR` (never the repository, so `loadDotEnv()` cannot see `.env`), with absolute entry/loader paths and
-  an explicit `WEB_DIST_DIR`; `harnessChildEnv` strips every documented server env key from the inherited
-  environment before applying the harness's pinned values and deliberate overrides. It fails fast when a fixed
-  port is occupied or a child exits before `/health`, and covers: the pass-through surfaces (stream + non-stream),
-  tool calling, vision, reasoning, `include_usage` both directions, `x_opencode` stripping (including an
-  injected SSE frame), byte-for-byte fidelity, client abort, round-robin (counters reset), 429/503/dead
-  failover, non-retryable 400 single-attempt, timeout 504, retry-after, a `3xx → 502 upstream_redirect`
-  refusal (single attempt, provider cooled down, the provider key is never replayed), the per-session revoke
-  route (`404 session_not_found`, `400 cannot_revoke_current`, success), single-log-row assertions with a
-  settle window, revoked/disabled keys, cookie attributes, brute-force 429, admin endpoints and the built
-  dashboard shell. The Anthropic `GET /v1/models*` shapes (`anthropic-version` selecting the Anthropic list and
-  single-model objects), the `anthropic-version` header forwarded upstream, a `204`-with-event-stream failover,
-  oversized chunked bodies (both the buffered cap and the error-body cap), a `content-encoding: gzip` upstream
-  body served without a forwarded `content-encoding`, and the security headers on buffered **and** streamed
-  proxied replies are covered too. Every HTTP call goes through a helper that applies `E2E_REQUEST_TIMEOUT_MS`
-  (default `30000`) so a wedged server fails with the phase and URL instead of stalling until the CI
-  timeout; the two long-lived SSE feeds opt out of the deadline. The harness installs its own idempotent
-  `SIGINT`/`SIGTERM` teardown, so a killed run never leaves the server or the two mock upstreams holding the
-  fixed ports.
-- Tooling checks: `pnpm check:docs` diffs every env var read anywhere under `src/**`, the registered routes
-  (method included: a documented `GET` never matches a registered `POST`, and only registration receivers
-  such as `app`/`scope` count as route registrations) and the `DEFAULT_SETTINGS` keys *and literal values*
-  against this file and `docs/API.md`, compares `.env.example` with every env var read under `src/**` in both directions and
-  checks the documented env defaults against the code defaults — including that every var with a comparable
-  code default still has a documented default row (exits 1 on drift).
-  `pnpm check:docs --self-test`, `pnpm exec tsx scripts/checks/check-env-example.ts --self-test` and
-  `node scripts/checks/check-commit-messages.mjs --self-test`
-  prove the gates still reject deliberately broken fixtures, and **negative results are a failure**: if a
-  checker stops reporting a real problem, the self-test fails rather than passing. Each self-test also
-  enforces a floor on its fixture list (docs 20, env 7, commits 13 cases) and that every expected case name
-  actually registered and ran, so an emptied or truncated list fails loudly instead of reporting "passed
-  (0 fixture(s))". `--self-test-invert <case>`
-  flips one case's expectation and must therefore exit non-zero with `[inverted expectation]`; an unknown case
-  name fails and prints the valid names instead of silently passing. `check-docs` reads the documented
-  `TRUST_PROXY` default from the exported `TRUST_PROXY_DEFAULT` in `src/config.ts` instead of guessing it from
-  the source text, and unwraps a default wrapped in a call (`resolve(process.env.DATA_DIR ?? './data')`) so the
-  `DATA_DIR` row is compared too — the trailing `)` used to make the literal unparsable and left that documented
-  default silently unchecked.
-  `node scripts/checks/check-commit-messages.mjs <base> <head> [<pr-title>]` lints Conventional Commits, supports
+- `cargo run -p okr-e2e` is the self-contained acceptance suite: the harness boots the real `okr` binary plus
+  two deterministic in-process mock upstreams (A/B) and a recording upstream on
+  `E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT` (defaults 20197/20196/20195). It needs a built `okr` binary
+  (`cargo xtask build` or `cargo build -p okr-server`); a missing binary exits 1 with a build hint unless
+  `--skip-if-missing` or `E2E_SKIP_MISSING_BINARY=1` makes it print SKIP and exit 0. The harness checks 148
+  named checks with a completeness floor (`MIN_E2E_CHECKS`); `--filter <substr>` is a debugging aid that
+  disables the floor. Every fixed-port override (`E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT`/`E2E_ALT_PORT`)
+  is validated as a digits-only port, so a non-numeric value fails with a message naming the knob instead of
+  booting a server on `NaN`; the same validated parser covers `LIVE_PORT`, `MOCK_PORT` and the screenshot
+  `--port`/`--mockPort`/`--cdpPort` flags (digits only, naming the bad knob). Every spawned server runs from its
+  throw-away `DATA_DIR` (never the repository, so a repository `.env` cannot leak in), with an explicit
+  `WEB_DIST_DIR`; the harness strips every documented server env key from the inherited environment before
+  applying its own pinned values (`DASHBOARD_PASSWORD=123456`, `TRUST_PROXY=false`, empty
+  `ROUTER_SECRET`, plus per-server overrides). It fails fast when a fixed port is occupied or a child exits
+  before `/health`, and covers: the pass-through surfaces (stream + non-stream), tool calling, vision, reasoning,
+  `include_usage` both directions, `x_opencode` stripping (including an injected SSE frame), byte-for-byte
+  fidelity, client abort, round-robin (counters reset), 429/503/dead failover, non-retryable 400 single-attempt,
+  timeout 504, retry-after, a `3xx → 502 upstream_redirect` refusal (single attempt, provider cooled down, the
+  provider key is never replayed), the per-session revoke route (`404 session_not_found`,
+  `400 cannot_revoke_current`, success), single-log-row assertions with a settle window, revoked/disabled keys,
+  cookie attributes, brute-force 429, admin endpoints and the built dashboard shell. The Anthropic
+  `GET /v1/models*` shapes (`anthropic-version` selecting the Anthropic list and single-model objects), the
+  `anthropic-version` header forwarded upstream, a `204`-with-event-stream failover, oversized chunked bodies
+  (both the buffered cap and the error-body cap), a `content-encoding: gzip` upstream body served without a
+  forwarded `content-encoding`, and the security headers on buffered **and** streamed proxied replies are
+  covered too. Every HTTP call goes through a helper that applies `E2E_REQUEST_TIMEOUT_MS` (default `30000`) so
+  a wedged server fails with the phase and URL instead of stalling until the CI timeout; the long-lived SSE
+  feeds opt out of the deadline. The harness installs its own idempotent `SIGINT`/`SIGTERM` teardown, so a
+  killed run never leaves the server or the mock upstreams holding the fixed ports.
+- Tooling checks: `cargo xtask check-docs` diffs every server env var read in `crates/okr-core/src/config.rs`,
+  the registered routes (method included: a documented `GET` never matches a registered `POST`) and the
+  default settings keys *and literal values* (`crates/okr-core/src/settings.rs`) against this file and
+  `docs/API.md`, compares `.env.example` with every server env var read in both directions and checks the
+  documented env defaults against the code defaults — including that every var with a comparable code default
+  still has a documented default row (exits 1 on drift). Tool/harness knobs (`E2E_*`, `MOCK_*`, `LIVE_*`,
+  `OKR_BIN`, `OKR_E2E_BIN`, `CHROME_PATH`, `TRUNK_BIN`, `TAILWIND_BIN`, `PR_TITLE`/`PR_BODY`) are documented
+  in the README and crate READMEs and are not part of the server env table or `.env.example`.
+  `cargo xtask check-docs --self-test`, `cargo xtask check-env-example --self-test` and
+  `cargo xtask check-commits --self-test` prove the gates still reject deliberately broken fixtures, and
+  **negative results are a failure**: if a checker stops reporting a real problem, the self-test fails rather
+  than passing. Each self-test also enforces a floor on its fixture list (docs 20, env 7, commits 13 cases) and
+  that every expected case name actually registered and ran, so an emptied or truncated list fails loudly
+  instead of reporting "passed (0 fixture(s))". `--self-test-invert <case>` flips one case's expectation and must
+  therefore exit non-zero with `[inverted expectation]`; an unknown case name fails and prints the valid names
+  instead of silently passing. `check-docs` compares the documented `TRUST_PROXY` default against
+  `TRUST_PROXY_DEFAULT` (`false`, `crates/okr-core/src/settings.rs`) and compares the `DATA_DIR` row against the
+  `./data` default.
+  `cargo xtask check-commits <base> <head> [<pr-title>]` lints Conventional Commits, supports
   `--single <sha>` for a one-commit range and fails on an explicitly supplied but empty range; the ignore-list
   for tooling-generated subjects (`fixup!`, `squash!`, `amend!`, `Revert "…"`, `Initial commit`) applies to
   **commit records only** — a PR title is user-authored and is always linted. A lone positional revision and a
@@ -1243,93 +1253,101 @@ and is unaffected.
   supplied) and `PR_BODY` are read from the environment by CI; a breaking `!` title must carry a
   `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer in `PR_BODY`, and a missing/empty body is treated as no footer
   (matching the squash-commit body linted on `main`).
-  `pnpm exec tsx scripts/screenshots.ts --strict` runs the headless-Chrome UI check and fails instead of
-  skipping when Chrome is missing (`CHROME_PATH` overrides the binary).
-- `pnpm verify` runs `typecheck`, `test`, `check:docs`, `check:env-example`, `self-test:docs`,
-  `self-test:commits`, `lint:commits`, `build`, `smoke` and `test:e2e` in order, stopping at the first failure
-  (`--fast` skips `build` and `test:e2e`; `smoke` stays in the fast gate and prints SKIP when `dist/` is absent,
-  and `--fast` explicitly skips it when `dist/src/index.js` is older than any `src/**` file or
-  `tsconfig.json`/`tsconfig.build.json`/`package.json`; a fresh `dist/` still boots and fails if it cannot).
-  It is the single local gate that mirrors CI, including the checkers' negative self-tests. Each stage is
-  spawned as its own process-group leader and `SIGINT`/`SIGTERM` is forwarded to the whole group, escalating to
-  `SIGKILL` after a five-second grace period; that escalation stays armed after the leader exits until every
-  member of the group is gone, and only then does the gate resolve, so Ctrl-C cannot leave an e2e server or a
-  mock upstream on the fixed ports. `pnpm build` cleans `dist/` and compiles only `src/**` through
-  `tsconfig.build.json` (tests/scripts stay typechecked by `tsconfig.test.json`), then builds `web/dist`.
-  `pnpm smoke` (`scripts/smoke-dist.ts`) boots the compiled `dist/src/index.js` on a free port from a
-  throw-away `DATA_DIR` with sanitized server env and asserts `GET /health` → `200` with `"status":"ok"`,
-  `/dashboard` → `302` → `/login` and a clean `SIGTERM` shutdown.
-- CI runs the same gate instead of repeating the stage list: the required `Lint & test` job (Node 22.13, the
-  documented floor) and an informational `Node 24 checks` job both run `pnpm verify --fast`, the `Build & e2e`
-  job runs the full `pnpm verify` on Node 22, and a `windows-latest` leg (`Windows checks`) runs the fast gate
-  through `scripts/verify.ts` (the cmd.exe spawn path) plus `pnpm build` and `pnpm smoke`, because the
-  pnpm-shim and line-ending failure class is invisible on Linux. The e2e output is uploaded as a `verify.log`
-  artifact on every run.
-- `pnpm test:live` applies `LIVE_REQUEST_TIMEOUT_MS` (default `60000`) to every request, so a wedged real
-  provider cannot hang the smoke check.
-- CI also runs a non-required `Docker image` job: it builds the shipped `Dockerfile` and boots a container
-  against a throw-away volume, asserting `/health` returns `"status":"ok"` and `/dashboard` answers `302` to
-  `/login`, then removes the container, volume and image.
+  `cargo xtask screenshots --strict` runs the headless-Chrome UI check and fails instead of skipping when Chrome
+  is missing (`CHROME_PATH` overrides the binary); without `--strict` it prints SKIP and exits 0.
+- `cargo xtask verify` runs `fmt`, `clippy`, `test`, `check-docs`, `check-env-example`, `self-test-docs`,
+  `self-test-commits`, `lint-commits`, `build`, `smoke` and `e2e` in order, stopping at the first failure
+  (`--fast` skips `build` and `e2e`; `smoke` stays in the fast gate and prints SKIP when the `okr` binary is
+  absent, and `--fast` skips it with a logged reason when the binary is older than `Cargo.toml`, `Cargo.lock`,
+  `rust-toolchain.toml` or any `crates/**/*.rs` or `Cargo.toml`; a missing binary still prints SKIP). It is the
+  single local gate that mirrors CI, including the checkers' negative self-tests. Each stage is spawned as its
+  own process group on Unix; on timeout the whole group receives `SIGTERM`, then `SIGKILL` after a five-second
+  grace period (Windows uses `taskkill /T /F`), so a timed-out stage cannot leave an e2e server or a mock
+  upstream on the fixed ports. The `lint-commits` stage prints SKIP (exit 0) when there is no `origin/main` ref.
+  `cargo xtask build` runs `cargo build --release` (workspace binaries `okr` and `okr-tools`), then the
+  standalone Tailwind CLI on `crates/okr-web/styles.css` → `crates/okr-web/public/styles.css` (`--minify`);
+  then `trunk build --release --config crates/okr-web/Trunk.toml` → `web/dist`.
+  `cargo xtask smoke` boots the built `okr` binary (`OKR_BIN`, else target/release/okr or target/debug/okr) on a
+  free loopback port from a throw-away `DATA_DIR` with sanitized server env and asserts `GET /health` → `200`
+  with `"status":"ok"`, `/dashboard` → `302` → `/login` and a clean `SIGTERM` shutdown; it SKIPs (exit 0) when
+  no binary exists.
+- CI runs the same gate instead of repeating the stage list: the required `Lint & test` job runs
+  `cargo xtask verify --fast` on ubuntu-latest, the `Commit messages` job runs `okr-tools check-commits` on
+  pushes to `main` and pull requests (using `--single` for a brand-new branch with an all-zero base SHA), and
+  the `Build & e2e` job runs the full `cargo xtask verify` and uploads `target/release/okr`,
+  `target/release/okr-tools`, `web/dist/` and the verify log as artifacts. A `windows-latest` leg
+  (`Windows checks`) runs `cargo xtask verify --fast`, installs Trunk + Tailwind, then runs `cargo xtask build`
+  and `cargo xtask smoke` to catch process-spawning, CRLF and signal-handling failures a Linux-only CI cannot
+  see. No Node.js or pnpm is installed in CI.
+- `cargo xtask live-check` applies `LIVE_REQUEST_TIMEOUT_MS` (default `60000`) to every request, so a wedged
+  real provider cannot hang the smoke check; an upstream `429` reports SKIP instead of failing.
+- CI also runs a non-required `Docker image` job: it validates `docker-compose.yml` with
+  `docker compose config -q`, builds the shipped `Dockerfile` and boots a container against a throw-away
+  volume, asserting `/health` returns `"status":"ok"`, `/dashboard` answers `302` to `/login`, and the image
+  `HEALTHCHECK` turns healthy, then removes the container, volume and image.
 - Publishes on a version tag: `.github/workflows/publish.yml` runs on `v*.*.*` tag pushes (plus a manual
   `workflow_dispatch` that takes an existing tag and an `allow_unmerged` override). The
   resolver fails a tag without the `v` prefix, one that is not strict `v<major>.<minor>.<patch>[-prerelease]`
-  (build metadata is rejected too: `+` is not a legal Docker tag character) and one whose commit is not an
-  ancestor of `origin/main`. It also fails when the tag's version differs from `package.json` `version`, since
-  `/health`, admin responses and snapshots read `APP_VERSION` from that manifest. A separate `verify` job
-  checks out the resolved tag commit, asserts its `HEAD` equals the resolver SHA, and runs the full
-  `pnpm verify` on Node 22.13; `publish` needs both `version` and `verify`, so a tagged commit whose gate is
-  pending/failing is never pushed. The target platforms are fixed at workflow
-  level to `linux/amd64,linux/arm64` — there is no dispatch override, which would let a re-publish replace an
-  already-published multi-arch tag with a single-arch index — and the resolver still rejects a list without
-  `linux/amd64`, the smoke runner's architecture, before anything is pushed. It derives the Docker tag from
-  the git tag and decides `latest` from the highest stable tag merged into `origin/main` using the shared
-  `scripts/checks/highest-stable-tag.mjs` selector (numeric major/minor/patch comparison, strict stable
-  `v<major>.<minor>.<patch>` only), so a
-  pre-release, a re-run of an older release, a tag kept on an unmerged branch or an `allow_unmerged` publish
-  never claims `latest`. The push logs in with the `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` secrets (namespace
-  overridable through the `DOCKERHUB_NAMESPACE` repository variable) and builds both architectures with
-  buildx/QEMU and no attestation manifests. Because GitHub drops a job output whose value contains a secret
-  and the namespace is one of them, the resolver exports only the repository name and each job rebuilds
-  `<namespace>/<repo>` from the same secret/variable. The build checks out `refs/tags/<tag>` and asserts its
-  `HEAD`
-  equals the commit the resolver read from that tag — a dispatch would otherwise build the dispatch branch —
-  and the smoke job pulls the published tag back to assert the image's
-  `org.opencontainers.image.revision` label equals that same commit, `/health` → `"status":"ok"` and
-  `/dashboard` → `302` `/login`; only then does a final job retag that manifest list as `latest`
-  (`docker buildx imagetools`), so the default pull tag never points at an untested build. That final job
-  shares a dedicated `publish-latest-<repo>` concurrency group (`cancel-in-progress: false`), checks out the
-  tag with full history, re-fetches tags and `origin/main`, and re-runs `highest-stable-tag.mjs` immediately
-  before retagging: if the version is no longer the highest stable tag on `main` (for example a slow older
-  release overtaken by a newer one), it skips the retag and leaves `latest` untouched. `latest` therefore only
-  moves forward to the current highest stable tag; deleting a published tag upstream does not by itself retag
-  `latest`. `tests/repo/docker.test.ts` asserts this wiring;
-  the Docker Hub secrets are operator-supplied.
+  (validated by `okr-tools strict-semver`; build metadata is rejected too: `+` is not a legal Docker tag
+  character) and one whose commit is not an ancestor of `origin/main`. It also fails when the tag's version
+  differs from the `[workspace.package] version` in `Cargo.toml`, since `/health`, admin responses and
+  snapshots read `APP_VERSION` from `CARGO_PKG_VERSION` at compile time. A separate `verify` job checks out
+  the resolved tag commit, asserts its `HEAD` equals the resolver SHA, and runs the full `cargo xtask verify`
+  gate; `publish` needs both `version` and `verify`, so a tagged commit whose gate is pending/failing is never
+  pushed. The target platforms are fixed at workflow level to `linux/amd64,linux/arm64` — there is no dispatch
+  override, which would let a re-publish replace an already-published multi-arch tag with a single-arch index —
+  and the resolver still rejects a list without `linux/amd64`, the smoke runner's architecture, before
+  anything is pushed. It derives the Docker tag from the git tag and decides `latest` from the highest stable
+  tag merged into `origin/main` using the shared `okr-tools highest-stable-tag` selector (numeric
+  major/minor/patch comparison, strict stable `v<major>.<minor>.<patch>` only), so a pre-release, a re-run of an
+  older release, a tag kept on an unmerged branch or an `allow_unmerged` publish never claims `latest`. The
+  push logs in with the `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` secrets (namespace overridable through the
+  `DOCKERHUB_NAMESPACE` repository variable) and builds both architectures with buildx/QEMU and no attestation
+  manifests. Because GitHub drops a job output whose value contains a secret and the namespace is one of them,
+  the resolver exports only the repository name and each job rebuilds `<namespace>/<repo>` from the same
+  secret/variable. The build checks out `refs/tags/<tag>` and asserts its `HEAD` equals the commit the resolver
+  read from that tag — a dispatch would otherwise build the dispatch branch — and the smoke job pulls the
+  published tag back to assert the image's `org.opencontainers.image.revision` label equals that same commit,
+  `/health` → `"status":"ok"` and `/dashboard` → `302` `/login`; only then does a final job retag that manifest
+  list as `latest` (`docker buildx imagetools`), so the default pull tag never points at an untested build.
+  That final job shares a dedicated `publish-latest-<repo>` concurrency group (`cancel-in-progress: false`),
+  checks out the tag with full history, re-fetches tags and `origin/main`, and re-runs `okr-tools
+  highest-stable-tag` immediately before retagging: if the version is no longer the highest stable tag on
+  `main` (for example a slow older release overtaken by a newer one), it skips the retag and leaves `latest`
+  untouched. `latest` therefore only moves forward to the current highest stable tag; deleting a published tag
+  upstream does not by itself retag `latest`. The CI `Docker image` job and the publish smoke job exercise this
+  Dockerfile/compose wiring; the Docker Hub secrets are operator-supplied.
 
 ## 6. Container image (`Dockerfile`, `docker-compose.yml`)
 
-- Multi-stage build on `node:22-bookworm-slim` (the tag follows the Node 22 line and is not pinned to the
-  exact 22.13 patch; `engines.node >=22.13.0` is the documented floor). `builder` installs with
-  `pnpm install --frozen-lockfile` using the pinned `packageManager` version through corepack and runs
-  `pnpm build` with `tsconfig.build.json` copied in, so it emits the same server-only `src/**` tree as local
-  builds; `prod-deps` installs only
-  production dependencies with `--ignore-scripts`; `runtime` copies `dist/`, `web/dist/`, `package.json` and the
-  production `node_modules`).
+- Multi-stage Rust build. The `builder` stage uses `rust:1-bookworm`, installs `ca-certificates` and `curl`,
+  copies `rust-toolchain.toml`, `Cargo.toml`, `Cargo.lock` and `crates/`, installs the pinned toolchain and
+  the `wasm32-unknown-unknown` target from `rust-toolchain.toml`, downloads the pinned standalone Tailwind CLI
+  (`TAILWIND_VERSION=v4.1.14`, arch asset `x64`/`arm64` selected from `TARGETARCH`) and a prebuilt Trunk
+  release (`TRUNK_VERSION=v0.22.3`, arch asset `x86_64`/`aarch64`), then runs the same release build as
+  `cargo xtask build`: `cargo build --release --bin okr --bin okr-tools`, the Tailwind build
+  (`crates/okr-web/styles.css` → `crates/okr-web/public/styles.css`, `--minify`), and
+  `trunk build --release --config crates/okr-web/Trunk.toml` → `web/dist`. The `runtime` stage uses
+  `debian:bookworm-slim` with CA certificates only and copies the `okr` and `okr-tools` binaries plus
+  `web/dist`. No Node.js, pnpm, build tools, dev dependencies or `.env` file end up in the final image.
 - Runtime defaults: `NODE_ENV=production`, `HOST=0.0.0.0`, `PORT=20125`, `DATA_DIR=/data`,
-  `WEB_DIST_DIR=/app/web/dist`; `EXPOSE 20125`; `VOLUME /data`; `CMD ["node","dist/src/index.js"]`.
-- The container runs as uid/gid `1000` (the base image's `node` user) and `/data` is chowned to that user
-  **before** the `VOLUME` declaration, so a fresh named volume is writable without a manual `chown`; the SQLite
-  database and the persisted signing secret live under `DATA_DIR`.
-- `HEALTHCHECK` runs `node -e fetch('http://127.0.0.1:' + PORT + '/health')` every 30 s (5 s timeout, 20 s
-  start period, 3 retries) and requires HTTP 200 with `"status":"ok"`.
+  `WEB_DIST_DIR=/app/web/dist`; `EXPOSE 20125`; `VOLUME /data`; `USER 1000:1000`;
+  `CMD ["/usr/local/bin/okr"]`.
+- The container runs as uid/gid `1000` (the unprivileged `okr` user) and the data mountpoint is chowned to that
+  user **before** the `VOLUME` declaration, so a fresh named volume is writable without a manual `chown`; the
+  SQLite database and the persisted signing secret live under `DATA_DIR`.
+- `HEALTHCHECK` runs `/usr/local/bin/okr healthcheck` every 30 s (5 s timeout, 20 s start period, 3 retries);
+  the subcommand GETs `http://127.0.0.1:$PORT/health` and requires HTTP 200 with `"status":"ok"` (the image
+  ships no curl/wget).
 - `docker-compose.yml` defines one service (`router`) with host mapping `127.0.0.1:20125:20125` (loopback
   only, matching the README "Exposure" guidance and every documented `docker run` example), the named volume
-  `router-data` mounted at `/data`, `restart: unless-stopped`, the same healthcheck, and documented optional
-  environment variables (`DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY`, `PUBLIC_URL`,
-  `PROVIDER_ALLOW_PRIVATE_HOSTS`, `GATEWAY_CORS_ORIGINS`, `METRICS_TOKEN`); `NODE_ENV` is pinned to
-  `production`.
-- `.dockerignore` keeps the build context minimal and secret-free: `node_modules`, `dist`, `web/dist`, `data`,
-  `tmp`, `.git`, `.env*` (except `.env.example`), database files, logs, coverage and docs are never sent to the
-  daemon.
+  `router-data` mounted at `/data`, `restart: unless-stopped`, `stop_grace_period: 20s`, the same healthcheck
+  (`["CMD", "/usr/local/bin/okr", "healthcheck"]`), and documented optional environment variables
+  (`DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY`, `PUBLIC_URL`, `PROVIDER_ALLOW_PRIVATE_HOSTS`,
+  `GATEWAY_CORS_ORIGINS`, `METRICS_TOKEN`); `NODE_ENV` is pinned to `production`.
+- `.dockerignore` keeps the build context minimal and secret-free: `node_modules`, `dist`, `web/dist`,
+  `target`, `data`, `tmp`, `.git`, `.env*` (except `.env.example`), database files, logs, coverage and docs
+  are never sent to the daemon.
 - Published images reuse the same `Dockerfile` and carry the OCI source/revision/version/license labels; the
   released tags are `<namespace>/opencode-router:<version>` and, for the highest stable release,
   `<namespace>/opencode-router:latest`.

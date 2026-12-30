@@ -1,0 +1,29 @@
+{
+  "password": "backup-password",
+  "snapshot": {
+    "kind": "opencode-router.settings",
+    "version": 1,
+    "exportedAt": 1700000000000,
+    "data": {
+      "settings": {},
+      "providers": [],
+      "models": [],
+      "apiKeys": []
+    }
+  },
+  "envelope": {
+    "kind": "opencode-router.settings.encrypted",
+    "version": 1,
+    "kdf": {
+      "name": "scrypt",
+      "N": 16384,
+      "r": 8,
+      "p": 1,
+      "salt": "AAECAwQFBgcICQoLDA0ODw"
+    },
+    "cipher": "aes-256-gcm",
+    "iv": "EBESExQVFhcYGRob",
+    "tag": "_xhbGgXbvxFSRTIhz_NVpQ",
+    "data": "dej_CAR4JzOZB_0z21fmDZoQoTlGtBOOWWLq7rrPuiebExaHDRfDMeUZyNz3MsRDo4w3fyW1TdoH8qkcNraPxYFugPFnYwE3G7COXORb8ImwxbS3d9pZeH3nem18VntaZ8EaYN3Xle38CqTh5jo70a8Z_FRk2xfycEf4eKTRCuApAJMk3jlS-qE"
+  }
+}

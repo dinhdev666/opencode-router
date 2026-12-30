@@ -1,0 +1,35 @@
+[package]
+name = "okr-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "okr-web"
+path = "src/main.rs"
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+leptos_router = "0.8"
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+regex.workspace = true
+send_wrapper = "0.6"
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+  "Window", "Document", "Element", "HtmlElement", "HtmlDivElement", "HtmlInputElement", "HtmlTextAreaElement",
+  "HtmlSelectElement", "HtmlAnchorElement", "HtmlMetaElement", "Event", "EventTarget",
+  "KeyboardEvent", "MouseEvent", "FocusEvent", "InputEvent", "SubmitEvent", "Storage",
+  "Location", "History", "MediaQueryList", "StorageEvent", "Blob", "Url", "UrlSearchParams", "EventSource",
+  "EventSourceInit", "MessageEvent", "Response", "Request", "RequestInit", "RequestCredentials",
+  "Headers", "DomRect", "AbortController", "AbortSignal", "Node", "NodeList", "DomTokenList",
+  "CssStyleDeclaration", "console", "Navigator", "Clipboard", "File", "FileList", "FileReader",
+  "HtmlCollection", "ResizeObserver", "ResizeObserverEntry", "AddEventListenerOptions",
+  "EventInit", "CustomEvent", "CustomEventInit", "KeyboardEventInit", "MouseEventInit"
+] }

@@ -1,0 +1,31 @@
+[package]
+name = "okr-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+okr-core = { path = "../okr-core" }
+okr-db = { path = "../okr-db" }
+aes-gcm.workspace = true
+async-stream.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+scrypt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true

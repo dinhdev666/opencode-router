@@ -1,6 +1,6 @@
 # Security Policy
 
-OpenCode Router is a self-hosted gateway that terminates gateway API keys, dashboard
+OpenCode Router is a self-hosted Rust gateway that terminates gateway API keys, dashboard
 sessions and provider credentials, so security reports are taken seriously and handled
 privately first.
 
@@ -14,6 +14,14 @@ privately first.
 
 Only the current `main` branch and the newest release receive security fixes. Fixes are
 usually published as a new release plus a note in the GitHub Security Advisory.
+
+## Supported platforms and toolchain
+
+Security fixes cover the supported build matrix: Linux (`x86_64` and `aarch64`, including the
+`linux/amd64` and `linux/arm64` container images), macOS for local development, and the
+`windows-latest` CI leg. The Rust toolchain and `wasm32-unknown-unknown` target are pinned in
+`rust-toolchain.toml`; the server binary `okr` and static `web/dist` are built with Trunk
+`v0.22.3` and standalone Tailwind CSS `v4.1.14` (no Node.js or pnpm).
 
 ## Reporting a vulnerability
 
@@ -31,7 +39,7 @@ issue.
 
 Please include:
 
-- affected version or commit, and the Node.js version,
+- affected version or commit, and the Rust toolchain version (`rustc --version`),
 - whether the gateway was exposed directly or behind a proxy (`TRUST_PROXY`,
   `PROVIDER_ALLOW_PRIVATE_HOSTS`, `PUBLIC_URL`),
 - a minimal reproduction (request shape, configuration, relevant log rows **with keys
