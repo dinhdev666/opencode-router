@@ -42,11 +42,11 @@ RUN case "$TARGETARCH" in \
 
 # Prebuilt Trunk (per target arch) keeps the arm64 build from compiling Trunk under QEMU.
 RUN case "$TARGETARCH" in \
-      amd64) TRUNK_ARCH=x86_64; TRUNK_SHA256=755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797 ;; \
-      arm64) TRUNK_ARCH=aarch64; TRUNK_SHA256=daa2bc863f4efd682f0b7497f7e2f798072e36d76a127993b5a8c37eba6fb67f ;; \
+      amd64) TRUNK_ARCH=x86_64; TRUNK_SHA256=8c2ace46d7aac385096fee7e6905047a6b449b7917031f2b91e9a1caf437b827 ;; \
+      arm64) TRUNK_ARCH=aarch64; TRUNK_SHA256=019e6cf750622bdf6c3e56da1d0913ac63cf0a303a532aa46ad9d61c1b9252a0 ;; \
       *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
- && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${TRUNK_ARCH}-unknown-linux-gnu.tar.gz" -o /tmp/trunk.tar.gz \
+ && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${TRUNK_ARCH}-unknown-linux-musl.tar.gz" -o /tmp/trunk.tar.gz \
  && echo "${TRUNK_SHA256}  /tmp/trunk.tar.gz" | sha256sum -c - \
  && tar -xzf /tmp/trunk.tar.gz -C /usr/local/bin trunk \
  && chmod +x /usr/local/bin/trunk \
