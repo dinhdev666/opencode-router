@@ -306,9 +306,10 @@ request (successes and rejections alike).
  "startedAt":1765000000000,"providers":1,"models":12,"apiKeys":true}
 ```
 
-`uptimeMs` is the real process uptime (`now - startedAt`), not a placeholder. `version` is read at runtime
-from the repository's `package.json` (`APP_VERSION`), shared with admin bootstrap/session/settings and
-snapshot metadata; the release workflow requires the published tag to match that manifest version.
+`uptimeMs` is the real process uptime (`now - startedAt`), not a placeholder. `version` is the crate
+version compiled from the workspace `Cargo.toml` (`CARGO_PKG_VERSION`, exported as `APP_VERSION` in
+`crates/okr-server/src/health.rs`), shared with admin bootstrap/session/settings and snapshot metadata; the
+release workflow requires the published tag to match the workspace manifest version.
 
 ## `GET /ready`
 

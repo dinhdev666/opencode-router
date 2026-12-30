@@ -8,73 +8,82 @@ Read this together with `CONTRIBUTING.md` and `docs/SPEC.md` before editing code
 **OpenCode Router** — a self-hosted multi-provider LLM gateway. Clients speak OpenAI
 (`/v1/chat/completions`, `/v1/responses`) or Anthropic (`/v1/messages`) and the gateway
 forwards each request to one of several interchangeable providers using round-robin
-rotation with failover, so a rate-limited provider never stops traffic. A React
-dashboard manages providers, models, API keys, logs and settings.
+rotation with failover, so a rate-limited provider never stops traffic. A Leptos CSR
+dashboard (compiled to WebAssembly) manages providers, models, API keys, logs and settings.
 
-Stack: Node.js ≥ 22.13 (flag-free `node:sqlite`), Fastify 5, TypeScript ESM, pnpm 10, Vite +
-React 19 + Tailwind CSS 4. Default port **20125**.
+Stack: Rust (toolchain pinned in `rust-toolchain.toml`), Axum 0.8 + Tokio, rusqlite
+(bundled SQLite), Leptos 0.8 CSR + Trunk v0.22.3 + standalone Tailwind CSS v4.1.14.
+No Node.js or pnpm anywhere. Default port **20125**. Single native binary `okr` plus static
+`web/dist`.
 
 ## Golden rules
 
-1. **Frozen contracts.** `src/types.ts`, `src/db/schema.ts`, `src/db/repos.ts`,
-   `src/core/*`, `src/util/*`, `src/server.ts` and `src/index.ts` are the shared
-   contract. Changing them requires updating `docs/SPEC.md` in the same PR and
-   re-running the full verification suite.
+1. **Frozen contracts.** `crates/okr-core/src/{types,settings,config,crypto,errors,models,validation}.rs`,
+   `crates/okr-db/src/*`, `crates/okr-gateway/src/*`,
+   `crates/okr-admin/src/*`, `crates/okr-server/src/*` and `crates/okr-web/src/*` are the shared
+   contract. Changing observable behavior requires updating `docs/SPEC.md` in the same PR and
+   re-running the full verification suite (`cargo xtask verify`).
 2. **Pass-through fidelity.** The gateway must forward request/response bodies
-   byte-for-byte (streaming frames included) except for the documented
-   `x_opencode` stripping and reasoning-effort normalization. Do not "clean up",
-   re-serialize or drop fields in chat/responses/messages payloads.
+   byte-for-byte (streaming frames included) except for the documented `x_opencode` stripping
+   and reasoning-effort normalization. Do not "clean up", re-serialize or drop fields in
+   chat/responses/messages payloads.
 3. **One log row per client request.** Any new gateway path must log through the
-   existing helpers and must not duplicate `request_logs` rows.
+   existing helpers and must not duplicate `request_logs` rows (the documented CORS-preflight
+   and auth-failure-throttle exceptions stay exceptions).
 4. **Secrets never leave the server.** Provider API keys are masked in every admin
    response; gateway keys are stored as SHA-256 hashes and returned in plaintext
    exactly once at creation. Never log raw keys.
-5. **No new dependencies without justification.** Prefer Node built-ins and what is
-   already installed. If a dependency is unavoidable, pin it and explain why in the PR.
-6. **Never weaken auth.** Gateway API-key auth, dashboard HMAC sessions, the
-   brute-force guard and the server-side `/dashboard` gate are mandatory.
+5. **No new dependencies without justification.** Prefer the Rust standard library and
+   workspace dependencies already in `Cargo.toml`. If a dependency is unavoidable, pin it
+   and explain why in the PR.
+6. **Never weaken auth.** Gateway API-key auth, dashboard HMAC sessions, CSRF checks, the
+   brute-force guard, the SSRF guard and the server-side `/dashboard` gate are mandatory.
+7. **CSP delta is deliberate.** WASM requires `'wasm-unsafe-eval'` in `script-src` alongside the
+   inline-script hashes. That is the only intentional contract delta of the Rust rewrite and the
+   only allowed security-header change; never add `'unsafe-eval'` or remote origins.
 
 ## Commands
 
 ```bash
-pnpm install               # install dependencies (Node 22+, pnpm 10+; see .nvmrc)
-pnpm dev                   # API with watch (port 20125, serves web/dist)
-pnpm dev:web               # dashboard dev server (proxies /admin, /v1 and /health)
-pnpm verify                # one local gate mirroring CI (typecheck → test → check:docs → check:env-example → self-tests → lint:commits → build → smoke → test:e2e)
-pnpm verify --fast         # same gate without build + test:e2e (pre-commit loop; `smoke` prints SKIP without dist/ and is skipped when dist/ is older than src/)
-pnpm typecheck             # server + web + tests/scripts type checks (tsconfig.test.json)
-pnpm test                  # vitest unit suite
-pnpm check:docs            # doc-drift check: env vars, routes, settings vs docs/SPEC.md + docs/API.md + .env.example
-pnpm check:env-example     # .env.example ↔ every env var read under src/** parity + documented-default comparison
-pnpm test:e2e              # full acceptance: real server + deterministic mock upstreams (pretest:e2e builds the dashboard first)
-pnpm test:live             # smoke test against a real provider (skips on upstream 429)
-pnpm build                 # clean dist/, tsc -p tsconfig.build.json (src/** only) -> dist/, vite -> web/dist/
-pnpm start                 # run the compiled server (node dist/src/index.js)
-pnpm smoke                 # boot dist/src/index.js on a free port: /health, /dashboard → /login, clean SIGTERM
-pnpm backup                # verified online SQLite backup into <DATA_DIR>/backups (keeps newest 14)
-pnpm check:workflows       # enforce full commit-SHA pins on external GitHub Actions
-pnpm exec tsx scripts/screenshots.ts --strict   # headless Chrome UI check; fails (not SKIP) without Chrome
+cargo xtask build          # release build of workspace binaries, standalone Tailwind, Trunk -> web/dist
+cargo run -p okr-server    # run the debug server (port 20125, serves web/dist); binary target/debug/okr
+target/release/okr         # run the release server
+cargo test                 # default workspace members' unit/integration tests (okr-web: cargo test -p okr-web)
+cargo xtask verify         # one local gate mirroring CI (fmt -> clippy -> test -> check-docs -> check-env-example -> self-tests -> commit lint -> build -> smoke -> e2e)
+cargo xtask verify --fast  # same gate without build + e2e (pre-commit loop; smoke prints SKIP without a binary and is skipped when the okr binary is older than its sources)
+cargo xtask verify --list  # print ordered stages and their commands
+cargo fmt --all -- --check # rustfmt
+cargo clippy --all-targets -- -D warnings
+cargo xtask check-docs     # doc-drift check: env vars, routes, settings vs docs/SPEC.md + docs/API.md + .env.example
+cargo xtask check-env-example  # .env.example <-> server config env parity + documented-default comparison
+cargo xtask check-workflows    # enforce full commit-SHA pins on external GitHub Actions
+cargo xtask check-commits      # Conventional Commits linter (origin/main..HEAD; SKIPs without that ref)
+cargo xtask smoke          # boot the built okr binary on a free port: /health, /dashboard -> /login, clean SIGTERM
+cargo xtask backup         # verified online SQLite backup into <DATA_DIR>/backups (keeps newest 14)
+cargo xtask live-check     # smoke test a real provider (skips on upstream 429)
+cargo xtask screenshots --strict   # headless Chrome UI check; fails (not SKIP) without Chrome
+cargo run -p okr-e2e       # full acceptance: real okr binary + deterministic in-process mock upstreams
+cargo run -p okr-e2e -- mock-upstream   # standalone mock upstream
 ```
 
-`pnpm verify` spawns each stage as its own process-group leader and forwards `SIGINT`/`SIGTERM` to the whole
-group (escalating to `SIGKILL` after a grace period) and keeps that escalation armed after the leader exits
-until every process in the group is gone, so Ctrl-C cannot leave an e2e server or a mock upstream on the fixed
-ports. In `--fast`, `smoke` is skipped when `dist/src/index.js` is older than any `src/**` file or build config.
-The `lint:commits` stage prints an explicit SKIP (exit 0) when the checkout has no `origin/main` ref and fails
-on any real violation.
+`cargo xtask verify` stops at the first failing stage, prints a per-stage timing line and exits non-zero. Each
+stage runs in its own process group on Unix; on timeout the group receives `SIGTERM`, then `SIGKILL` after a
+5 s grace period (Windows uses `taskkill /T /F`). The `lint-commits` stage prints an explicit SKIP (exit 0)
+when the checkout has no `origin/main` ref and fails on any real violation. `--fast` skips `build` and
+`e2e`; `smoke` stays in the fast gate, prints SKIP when the `okr` binary is absent, and is skipped with a
+logged reason when the binary is older than `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` or any
+`crates/**/*.rs` / `Cargo.toml`.
 
-Negative self-tests (they build throw-away fixtures and must reject every bad case; CI runs
-them in the `Lint & test` job):
+Negative self-tests (they build throw-away fixtures and must reject every bad case; CI runs them
+in the `Lint & test` job):
 
 ```bash
-pnpm self-test:docs                          # check-docs + check-env-example fixtures
-pnpm self-test:commits                       # commit-linter fixtures
-pnpm exec tsx scripts/checks/check-docs.ts --self-test
-pnpm exec tsx scripts/checks/check-env-example.ts --self-test
-node scripts/checks/check-commit-messages.mjs --self-test
-pnpm exec tsx scripts/checks/check-docs.ts --self-test-invert "undocumented env var"          # must FAIL
-pnpm exec tsx scripts/checks/check-env-example.ts --self-test-invert "documented default contradicts the code"
-node scripts/checks/check-commit-messages.mjs --self-test-invert "bad type via --single"
+cargo xtask check-docs --self-test             # check-docs fixtures (20 cases)
+cargo xtask check-env-example --self-test      # check-env-example fixtures (7 cases)
+cargo xtask check-commits --self-test          # commit-linter fixtures (13 cases)
+cargo xtask check-docs --self-test-invert "undocumented env var"          # must FAIL
+cargo xtask check-env-example --self-test-invert "documented default contradicts the code"
+cargo xtask check-commits --self-test-invert "bad type via --single"
 ```
 
 `--self-test-invert <case>` deliberately flips one case's expectation, so it must exit
@@ -85,88 +94,97 @@ docs 20, env 7 and commits 13 cases; every expected case name must register and 
 Commit linting locally:
 
 ```bash
-pnpm lint:commits                            # origin/main..HEAD
-node scripts/checks/check-commit-messages.mjs <base-sha> <head-sha> "<pr title>"
-node scripts/checks/check-commit-messages.mjs --single <sha>   # lint exactly one commit
-node scripts/checks/check-commit-messages.mjs --self-test
+cargo xtask check-commits                              # origin/main..HEAD
+cargo xtask check-commits <base-sha> <head-sha> "<pr title>"
+cargo xtask check-commits --single <sha>               # lint exactly one commit
+cargo xtask check-commits --self-test
 ```
 
-### Script env knobs
+### Tooling env knobs
 
-Every knob read by a script (this list is complete; defaults in parentheses):
+Every knob read by a tool or harness (this list is complete; defaults in parentheses):
 
-| Script | Knob | Meaning |
+| Tool | Knob | Meaning |
 | --- | --- | --- |
-| `scripts/e2e.ts` | `E2E_PORT` (20197) | Gateway port of the main harness |
-| `scripts/e2e.ts` | `E2E_MOCK_A_PORT` (20196) | Mock upstream A port |
-| `scripts/e2e.ts` | `E2E_MOCK_B_PORT` (20195) | Mock upstream B port |
-| `scripts/e2e.ts` | `E2E_ALT_PORT` | Fixed port for the auxiliary SSRF/brute-force server (default: a free ephemeral port) |
-| `scripts/lib/e2e-http.ts` | `E2E_REQUEST_TIMEOUT_MS` (30000) | Per-request deadline applied to every e2e HTTP call (`scripts/e2e.ts`) |
-| `scripts/mock-upstream.ts` | `MOCK_PORT` (20196) | Mock upstream port (`pnpm mock`) |
-| `scripts/mock-upstream.ts` | `MOCK_NAME` (`mock`) | Provider/model name the mock advertises |
-| `scripts/mock-upstream.ts` | `MOCK_KEY` (`sk-dummy-123`) | API key the mock expects |
-| `scripts/live-check.ts` | `LIVE_PORT` (20194) | Router port for the live check |
-| `scripts/live-check.ts` | `LIVE_UPSTREAM` (fallback `E2E_UPSTREAM`, default `http://127.0.0.1:20123/v1`) | Real provider base URL |
-| `scripts/live-check.ts` | `LIVE_KEY` (fallback `E2E_UPSTREAM_KEY`, default `sk-dummy-123`) | Real provider API key |
-| `scripts/live-check.ts` | `LIVE_MODEL` (`opencode/flint-40b-free`) | Chat/responses model under test |
-| `scripts/live-check.ts` | `LIVE_VISION_MODEL` (`opencode/hy4-flash-free`) | Vision model under test |
-| `scripts/live-check.ts` | `LIVE_REQUEST_TIMEOUT_MS` (60000) | Per-request deadline for the live check |
-| `scripts/screenshots.ts` | `CHROME_PATH` | Chrome/Chromium binary (default: the macOS Chrome path) |
-| `scripts/checks/check-commit-messages.mjs` | `PR_TITLE` (unset) | PR title linted alongside the commits (set by CI from `github.event.pull_request.title`) |
-| `scripts/checks/check-commit-messages.mjs` | `PR_BODY` (unset) | PR body checked for a `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer when the PR title uses `!`; a missing body counts as no footer (set by CI from `github.event.pull_request.body`) |
-| `web/vite.config.ts` | `OKR_API_TARGET` (`http://127.0.0.1:20125`) | Dev proxy target for `/admin`, `/v1` and `/health`; preview proxies `/admin` and `/v1` (`pnpm dev:web`). Never read by `src/**`, so it is not a server env var and is absent from `.env.example` |
+| `okr-tools` | `OKR_BIN` | Path to the `okr` server binary (default: `target/release/okr`, else `target/debug/okr`) |
+| `okr-tools` | `OKR_E2E_BIN` | Path to `okr-e2e` for the mock upstream (default: target dir) |
+| `okr-tools` | `TRUNK_BIN` / `TAILWIND_BIN` | Override the standalone Trunk / Tailwind CLI executables |
+| `okr-tools` | `CHROME_PATH` | Chrome/Chromium binary for `screenshots` (default: the macOS Chrome path) |
+| `okr-e2e` | `E2E_PORT` (20197) | Gateway port of the main harness |
+| `okr-e2e` | `E2E_MOCK_A_PORT` (20196) | Mock upstream A port |
+| `okr-e2e` | `E2E_MOCK_B_PORT` (20195) | Mock upstream B port |
+| `okr-e2e` | `E2E_ALT_PORT` | Fixed port for auxiliary servers (SSRF, brute-force, boot failures, secondary server); default: free ephemeral port |
+| `okr-e2e` | `E2E_REQUEST_TIMEOUT_MS` (30000) | Per-request deadline applied to every harness HTTP call |
+| `okr-e2e` | `OKR_BIN` | Path to the built `okr` binary (default: `$CARGO_TARGET_DIR/{debug,release}/okr`, else `target/{debug,release}/okr`) |
+| `okr-e2e` | `E2E_SKIP_MISSING_BINARY` (unset) | `1`/`true` = exit 0 with `SKIP:` when the binary is missing |
+| `okr-e2e mock-upstream` | `MOCK_PORT` (20196) | Mock upstream port |
+| `okr-e2e mock-upstream` | `MOCK_NAME` (`mock`) | Provider/model name the mock advertises |
+| `okr-e2e mock-upstream` | `MOCK_KEY` (`sk-dummy-123`) | API key the mock expects |
+| `okr-tools live-check` | `LIVE_PORT` (20194) | Router port for the live check |
+| `okr-tools live-check` | `LIVE_UPSTREAM` (fallback `E2E_UPSTREAM`, default `http://127.0.0.1:20123/v1`) | Real provider base URL |
+| `okr-tools live-check` | `LIVE_KEY` (fallback `E2E_UPSTREAM_KEY`, default `sk-dummy-123`) | Real provider API key |
+| `okr-tools live-check` | `LIVE_MODEL` (`opencode/flint-40b-free`) | Chat/responses model under test |
+| `okr-tools live-check` | `LIVE_VISION_MODEL` (`opencode/hy4-flash-free`) | Vision model under test |
+| `okr-tools live-check` | `LIVE_REQUEST_TIMEOUT_MS` (60000) | Per-request deadline for the live check |
+| `okr-tools check-commits` | `PR_TITLE` (unset) | PR title linted alongside the commits (set by CI from `github.event.pull_request.title`) |
+| `okr-tools check-commits` | `PR_BODY` (unset) | PR body checked for a `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer when the PR title uses `!`; a missing body counts as no footer (set by CI from `github.event.pull_request.body`) |
 
-`scripts/screenshots.ts` flags: `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193),
-`--mockPort <n>` (20192), `--cdpPort <n>` (9333), `--strict` (fail instead of skipping when
-Chrome is unusable). The optional `Browser UI smoke` CI job runs it only on manual
-`workflow_dispatch`; it is not part of the required PR gate (see `README.md` → Verification).
+`screenshots` flags: `--out <dir>` (`./tmp/screenshots`), `--port <n>` (20193), `--mockPort <n>` (20192),
+`--cdpPort <n>` (9333), `--strict` (fail instead of skipping when Chrome is unusable). The optional
+`Browser UI smoke` CI job runs it only on manual `workflow_dispatch`; it is not part of the required PR gate
+(see `README.md` -> Verification).
 
-Before opening a PR run `pnpm verify` (or at least
-`pnpm typecheck && pnpm test && pnpm check:docs && pnpm build && pnpm test:e2e`).
+Before opening a PR run `cargo xtask verify` (or at least
+`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo xtask check-docs && cargo xtask build && cargo run -p okr-e2e`).
 
 ## Layout
 
 | Path | What lives there |
 | --- | --- |
-| `src/config.ts` | environment configuration (port, data dir, secrets) |
-| `src/types.ts` | shared domain types |
-| `src/db/` | SQLite schema, repositories (`repos.ts` is the only DB access layer) |
-| `src/core/` | app context, event bus, first-run seeding |
-| `src/util/` | crypto, errors, upstream fetch, SSE, model normalization |
-| `src/gateway/` | `/v1/*` auth, rotation, pass-through proxy (`proxy.ts`, `payload-rewrite.ts`, `model-affinity.ts`), `/v1/models` |
-| `src/admin/` | `/admin/api/*` (auth, providers, models, keys, logs, settings), scheduler |
-| `src/version.ts` | `APP_VERSION` read from `package.json` for `/health`, admin responses and snapshots |
-| `web/` | React 19 + Tailwind dashboard (Vite root, builds to `web/dist`) |
-| `scripts/` | harnesses (`e2e.ts`, `live-check.ts`, `mock-upstream.ts`, `screenshots.ts`, `smoke-dist.ts`, `backup.ts`), the `verify.ts` gate |
-| `scripts/lib/` | shared harness/checker helpers (`e2e-http.ts`, `harness.ts`, `self-test.ts`) |
-| `scripts/checks/` | the enforcement checkers: doc drift (`check-docs.ts`), `.env.example` parity (`check-env-example.ts`), commit messages (`check-commit-messages.mjs`), release tag selection (`highest-stable-tag.mjs`) |
-| `tsconfig.build.json` | server-only build project (`src/**`); used by `pnpm build` and the Dockerfile, while `tsconfig.test.json` still typechecks tests/scripts |
-| `tests/` | vitest unit tests grouped by area (`admin/`, `gateway/`, `web/`, `db/`, `util/`, `core/`, `repo/`); shared fixtures in `helpers.ts`, shared harnesses in `support/` |
+| `crates/okr-core/src/config.rs` | environment configuration (port, data dir, secrets, dotenv loading) |
+| `crates/okr-core/src/types.rs` | shared domain types |
+| `crates/okr-core/src/settings.rs` | default settings registry (`DEFAULT_SETTINGS_ENTRIES`) and legacy-default constants |
+| `crates/okr-core/src/crypto.rs` | scrypt password hashing, SHA-256 key hashes, HMAC signing, random helpers |
+| `crates/okr-db/src/` | SQLite schema (`schema.rs`), migrations, `Repo` repositories (`repos.rs` and domain modules are the only DB access layer) |
+| `crates/okr-gateway/src/` | `/v1/*` auth, rotation, pass-through proxy (`proxy.rs`, `payload.rs`, `affinity.rs`), `/v1/models`, CORS, throttles, SSRF, security headers |
+| `crates/okr-admin/src/` | `/admin/api/*` (auth, providers, models, keys, logs, settings, transfer, audit, metrics, diagnostics), scheduler, retention, SSE events |
+| `crates/okr-server/src/` | Axum app assembly, middleware, static/SPA serving, boot/shutdown, `/health`/`/ready`, `healthcheck` subcommand, binary `okr` |
+| `crates/okr-server/src/health.rs` | `APP_VERSION` from `CARGO_PKG_VERSION` (workspace `Cargo.toml`) for `/health`, admin responses and snapshots |
+| `crates/okr-core/tests`, `crates/okr-db/tests`, `crates/okr-gateway/tests`, `crates/okr-admin/tests`, `crates/okr-tools/tests`, `crates/okr-e2e/tests` | Rust unit/integration tests per crate (including oracle DB/hash/snapshot parity fixtures) |
+| `crates/okr-web/` | Leptos 0.8 CSR dashboard (Trunk root, builds to `web/dist`; `styles.css` Tailwind input; `public/` assets/fonts/licenses) |
+| `crates/okr-tools/` | `xtask` + `okr-tools` binaries: build, verify gate, docs/env/commit/workflow checkers, smoke, backup, live-check, screenshots, release-tag helpers |
+| `crates/okr-e2e/` | Rust acceptance harness: in-process mock upstreams, recording upstream, SSE/HTTP helpers, 148 named checks |
+| `tests/fixtures/` | Oracle SQLite database and encrypted snapshot fixture used by Rust parity tests |
+| `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | workspace, committed lockfile, pinned toolchain + `wasm32-unknown-unknown` |
 | `docs/` | `SPEC.md` (contract), `API.md` (gateway reference), screenshots |
-| `.github/workflows/` | CI |
+| `.github/workflows/` | CI and image publishing |
 
 ## Code conventions
 
-- TypeScript strict, ESM with explicit `.js` import extensions, no `any` unless unavoidable.
-- Keep Fastify handlers small; push reusable logic into `src/util/*` or the relevant module.
-- Errors returned to clients must use the surface-appropriate shape
-  (`ApiError.toJSON(surface)`); never leak stack traces.
-- UI: follow the existing glassmorphism design system (Tailwind tokens in
-  `web/src/styles.css`), Lucide icons, Inter font, system/light/dark parity. Keep UI copy and
-  code comments in English.
+- Rust 2021 edition, `cargo fmt` clean, `cargo clippy --all-targets -- -D warnings` clean.
+- Keep Axum handlers small; push reusable logic into `okr-core`, `okr-gateway` or `okr-admin`. DB access
+  goes through `okr_db::Repo` (or the gateway's `GatewayRepo` seam); no ad-hoc SQL in handlers.
+- DB transactions are synchronous and must never hold the connection lock across `.await`.
+- Errors returned to clients must use the surface-appropriate shape (`okr_core::errors::ApiError` and the
+  admin `HttpError`); never leak stack traces or raw SQLite/framework messages.
+- WebAssembly/browser constraints apply to `okr-web`: `wasm32-unknown-unknown`, no native-only dependencies,
+  no Node tooling. UI: follow the existing glassmorphism design system (Tailwind tokens in
+  `crates/okr-web/styles.css`), inline Lucide icons (`src/icons.rs`), self-hosted Inter font, system/light/dark
+  parity. Keep UI copy and code comments in English.
 - Comments explain *why*, not *what*.
+- `crates/okr-web/public/styles.css` is generated by the standalone Tailwind CLI; do not hand-edit it.
 
 ## Commit messages
 
 [Conventional Commits](https://www.conventionalcommits.org/) are enforced by CI
-(`scripts/checks/check-commit-messages.mjs`) and by branch protection:
+(`okr-tools check-commits`) and by branch protection:
 
 ```
 <type>(<scope>)!: <description>
 ```
 
 Allowed types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`.
-Scopes are optional (examples: `gateway`, `admin`, `web`, `db`, `ci`, `docs`, `repo`) and must match
+Scopes are optional (examples: `gateway`, `admin`, `web`, `db`, `core`, `server`, `tools`, `ci`, `docs`, `repo`) and must match
 `[a-z0-9][a-z0-9._/-]*`. The description must start with a lowercase letter (Unicode-aware: `Ä`, `修正` and
 emoji-leading descriptions are rejected), must not end with a period and the whole subject is ≤ 100 chars.
 Real merge commits are excluded via `git log --no-merges`; `fixup!`/`squash!`/`amend!` and the tooling's own
@@ -183,16 +201,21 @@ counts as empty.
 
 `main` is protected: direct pushes are rejected. Create a branch, open a PR, wait for
 the required checks (`Commit messages`, `Lint & test`, `Build & e2e`), then squash-merge.
-`Lint & test` stays a single job (the documented floor, Node 22.13) because branch
-protection matches the job name exactly; the extra `Node 24 checks` job runs the same fast
-gate on Node 24 without becoming a required context.
+`Lint & test` stays a single job named exactly that (branch protection matches the job name) and runs
+`cargo xtask verify --fast`. Non-required jobs: `Windows checks` (fast gate + Trunk/Tailwind install +
+build + smoke on `windows-latest`), `Docker image` (compose validation, image build, container smoke and
+HEALTHCHECK), and `Browser UI smoke` (manual `workflow_dispatch` only).
 
 ## What to avoid
 
-- Editing `dist/`, `web/dist/`, `data/` or `tmp/` (generated, git-ignored).
+- Editing `target/`, `web/dist/`, `data/`, `tmp/` or generated `crates/okr-web/public/styles.css`.
 - Committing `.env`, database files, provider keys or dashboard session secrets.
-- Bypassing the repository layer with ad-hoc SQL outside `src/admin`-level read helpers.
-- Weakening the enforcement scripts to make them pass: `pnpm check:docs`, the commit-message linter and the
-  e2e single-log-row assertions must report real problems. Fix the docs/code, not the checker.
+- Bypassing `okr_db::Repo` with ad-hoc SQL outside `crates/okr-db` (gateway hot path goes through
+  `GatewayRepo`).
+- Weakening the enforcement checks to make them pass: `cargo xtask check-docs`, `check-env-example`, the
+  commit-message linter and the e2e single-log-row assertions must report real problems. Fix the docs/code,
+  not the checker.
+- Adding Node/pnpm/Vite/React/Fastify/vitest/tsx tooling or instructions; the project is Rust-only.
+- Adding `'unsafe-eval'` or remote origins to the CSP; only `'wasm-unsafe-eval'` is allowed.
 - Adding Chinese/Japanese/Vietnamese comments or UI copy to code that is otherwise English.
 - Force-pushing `main` (blocked by protection) or disabling CI checks to merge.

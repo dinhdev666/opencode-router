@@ -2,8 +2,8 @@
 #
 #   git tag v1.0.0 && git push origin v1.0.0
 #
-# → the `verify` job first runs the full `pnpm verify` gate on the tagged commit itself
-#   (B-26), then <namespace>/opencode-router:1.0.0 is pushed, and only after that exact
+# → the `verify` job first runs the full `cargo xtask verify` gate on the tagged commit
+#   itself (B-26), then <namespace>/opencode-router:1.0.0 is pushed, and only after that exact
 #   image has passed a boot smoke test is <namespace>/opencode-router:latest moved onto it.
 #   `latest` updates are serialized in one shared concurrency group and re-check the highest
 #   stable tag merged into `origin/main` immediately before retagging (B-27), so `latest`
@@ -58,6 +58,8 @@ env:
   # narrower list would silently replace an already-published multi-arch tag with a
   # single-arch index when an existing release is re-published.
   PLATFORMS: linux/amd64,linux/arm64
+  TAILWIND_VERSION: v4.1.14
+  TRUNK_VERSION: v0.22.3
 
 jobs:
   version:
@@ -85,6 +87,12 @@ jobs:
           # check both read git refs that the shallow default would not provide.
           fetch-depth: 0
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Rust toolchain
+        # rust-toolchain.toml pins the channel; rustup installs it on first use.
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
 
       - name: Fetch the refs the guards read
         # `--prune` makes the tag list match upstream, so a tag deleted on the remote cannot
@@ -122,16 +130,16 @@ jobs:
           # `v1.0.0.1` and `v01.0.0` must fail instead of publishing a surprising tag.
           # Build metadata (`v1.0.0+build.1`) is rejected too: `+` is not a legal Docker
           # tag character, so it could only ever fail later at the registry.
-          if ! node scripts/checks/strict-semver.mjs "$VERSION"; then
+          if ! cargo run --quiet -p okr-tools --bin okr-tools -- strict-semver "$VERSION"; then
             echo "::error::tag '${TAG}' is not v<major>.<minor>.<patch>[-prerelease]"
             exit 1
           fi
 
-          # B-29: the app reads its runtime version from package.json; a tag whose
-          # version disagrees with that manifest would ship mismatched metadata.
-          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          # B-29: the app reads its runtime version from the workspace manifest; a tag
+          # whose version disagrees with it would ship mismatched metadata.
+          PACKAGE_VERSION="$(awk '/^\[workspace\.package\]/{flag=1;next} flag && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
           if [ "$PACKAGE_VERSION" != "$VERSION" ]; then
-            echo "::error::tag version '${VERSION}' does not match package.json version '${PACKAGE_VERSION}'"
+            echo "::error::tag version '${VERSION}' does not match Cargo.toml workspace version '${PACKAGE_VERSION}'"
             exit 1
           fi
 
@@ -185,7 +193,7 @@ jobs:
                 # unmerged branch must not freeze `latest` on an older release forever.
                 # B-27: the selection lives in a tested script shared with the `latest`
                 # job's re-check, so both jobs apply exactly the same rule.
-                NEWEST="$(node scripts/checks/highest-stable-tag.mjs)"
+                NEWEST="$(cargo run --quiet -p okr-tools --bin okr-tools -- highest-stable-tag)"
                 if [ "${NEWEST#v}" = "$VERSION" ]; then
                   UPDATE_LATEST=true
                 else
@@ -237,7 +245,7 @@ jobs:
     # B-26: publishing used to check only that the tag was an ancestor of origin/main, so
     # a tag on a commit whose required CI was pending or failed still pushed an image.
     # This job runs the full local gate (the same stages as `Build & e2e`) on the tagged
-    # checkout itself, with the same pinned Node/pnpm as CI, and `publish` depends on it.
+    # checkout itself, with the same pinned Rust toolchain as CI, and `publish` depends on it.
     name: Verify tagged commit
     needs: version
     runs-on: ubuntu-latest
@@ -255,30 +263,29 @@ jobs:
           EXPECTED_SHA: ${{ needs.version.outputs.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 
-      - name: Set up pnpm
-        # Version comes from package.json `packageManager` (single source of truth).
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - name: Set up Rust toolchain
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
 
-      - name: Set up Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          # The documented `engines.node` floor, same as the required `Lint & test` job.
-          node-version: '22.13'
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install Trunk and Tailwind
+        run: |
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xzf - -C "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/trunk"
+          curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64" -o "$RUNNER_TEMP/tailwindcss"
+          chmod +x "$RUNNER_TEMP/tailwindcss"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Full verification gate on the tagged commit
-        run: pnpm verify
+        run: cargo xtask verify
 
   publish:
     name: Build & push
     # B-26: the full gate on the tagged commit must pass before an image is pushed.
     needs: [version, verify]
     runs-on: ubuntu-latest
-    # The arm64 leg is emulated through QEMU (a full pnpm + Vite build under emulation),
-    # so this job is far slower than the amd64-only CI `Docker image` job.
+    # The arm64 leg is emulated through QEMU (a full Rust + Trunk dashboard build under
+    # emulation), so this job is far slower than the amd64-only CI `Docker image` job.
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -467,6 +474,9 @@ jobs:
         # behind the shared `publish-latest` concurrency group is taken into account.
         run: git fetch --quiet --prune origin '+refs/tags/*:refs/tags/*' '+refs/heads/main:refs/remotes/origin/main'
 
+      - name: Set up Rust toolchain
+        run: rustup show
+
       - name: Recompute the highest stable tag on main
         id: guard
         env:
@@ -477,7 +487,7 @@ jobs:
           # decision to retag is made here, under the shared concurrency group, from the
           # tags that exist right now. A slow older release that is no longer the highest
           # stable tag on main skips the retag instead of moving `latest` backwards.
-          NEWEST="$(node scripts/checks/highest-stable-tag.mjs)"
+          NEWEST="$(cargo run --quiet -p okr-tools --bin okr-tools -- highest-stable-tag)"
           if [ "${NEWEST#v}" = "$VERSION" ]; then
             echo "should_move=true" >> "$GITHUB_OUTPUT"
             echo "highest stable tag on main is still ${NEWEST}"

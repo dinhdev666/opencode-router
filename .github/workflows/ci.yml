@@ -16,7 +16,8 @@ permissions:
   contents: read
 
 env:
-  NODE_VERSION: '22'
+  TAILWIND_VERSION: v4.1.14
+  TRUNK_VERSION: v0.22.3
 
 jobs:
   commit-messages:
@@ -24,7 +25,7 @@ jobs:
     # Runs on PRs and on pushes to main: a required PR check that is skipped reports
     # success without linting anything, so main must be linted too.
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -32,10 +33,11 @@ jobs:
           # Full history so the whole commit range is available.
           fetch-depth: 0
 
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
+      - name: Set up Rust toolchain
+        # rust-toolchain.toml pins the channel; rustup installs it on first use.
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
 
       - name: Lint commit messages and PR title
         env:
@@ -52,11 +54,11 @@ jobs:
           # lints the pushed commit explicitly (and fails if it cannot be read).
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             echo "no usable base sha; linting the pushed commit ${HEAD_SHA} via --single"
-            node scripts/checks/check-commit-messages.mjs --single "$HEAD_SHA"
+            cargo run --quiet -p okr-tools --bin okr-tools -- check-commits --single "$HEAD_SHA"
           else
             # PR_TITLE is read from the environment; never pass user-authored text as argv,
             # where a title such as `--self-test` could disable option parsing.
-            node scripts/checks/check-commit-messages.mjs "$BASE_SHA" "$HEAD_SHA"
+            cargo run --quiet -p okr-tools --bin okr-tools -- check-commits "$BASE_SHA" "$HEAD_SHA"
           fi
 
   quality:
@@ -65,139 +67,96 @@ jobs:
     # leave the required "Lint & test" context unreported and block every merge.
     name: Lint & test
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Set up pnpm
-        # Version comes from package.json `packageManager` (single source of truth).
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          # 22.13 is the documented `engines.node` floor.
-          node-version: '22.13'
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Dependency audit (production)
-        run: pnpm audit --prod --audit-level=high
-
-      - name: Workflow action pin check
-        run: pnpm run check:workflows
-
-      # T13: the ordered gate lives in `scripts/verify.ts` only. CI runs it instead of
-      # repeating the command list in YAML, so the two can never drift apart again.
-      - name: Verify (fast CI mirror)
-        run: pnpm verify --fast
-
-  node-versions:
-    # T3: a second runtime is exercised without touching the required check above, so
-    # `@types/node` (24) can never drift away from the documented floor unnoticed.
-    name: Node 24 checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '24'
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Verify (fast CI mirror)
-        run: pnpm verify --fast
-
-  windows:
-    # The Windows-only failure class (pnpm shim resolution, CRLF checkouts) is
-    # structurally invisible on ubuntu-latest, so this leg runs the same gate on Windows.
-    name: Windows checks
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      # T6: run the real gate through `scripts/verify.ts` — that is the cmd.exe spawn
-      # path the helper exists for, and it is never exercised on Linux.
-      - name: Verify (fast) through scripts/verify.ts
-        run: pnpm exec tsx scripts/verify.ts --fast
-
-      # T6: the build step is Windows-sensitive too (tsc project refs + Vite output paths).
-      - name: Build server and dashboard
-        run: pnpm build
-
-      # T6: a successful build is not proof the compiled entry point boots on Windows
-      # (path separators, CRLF output, native modules). `pnpm smoke` boots
-      # dist/src/index.js and asserts /health, the /dashboard gate and a clean SIGTERM.
-      - name: Smoke-test the compiled server
-        run: pnpm smoke
-
-  build-and-e2e:
-    name: Build & e2e
-    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up pnpm
-        # Version comes from package.json `packageManager` (single source of truth).
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - name: Set up Rust toolchain
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
 
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
+      - name: Workflow action pin check
+        run: cargo run --quiet -p okr-tools --bin okr-tools -- check-workflows
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      # The ordered gate lives in `crates/okr-tools` only. CI runs it instead of repeating
+      # the command list in YAML, so the two can never drift apart again.
+      - name: Verify (fast CI mirror)
+        run: cargo xtask verify --fast
 
-      # T13/T1: the full gate is `scripts/verify.ts` — typecheck → tests → docs →
-      # self-tests → commit lint → build → `dist/` boot smoke → e2e. The log is kept so a
-      # failing e2e leaves evidence beyond the (truncated) job log (T14).
-      - name: Full verification (build, dist smoke, e2e)
+  windows:
+    # The Windows-only failure class (process spawning, CRLF checkouts, signal handling)
+    # is structurally invisible on ubuntu-latest, so this leg runs the same gate on Windows.
+    name: Windows checks
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Rust toolchain
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
+
+      - name: Verify (fast)
+        run: cargo xtask verify --fast
+
+      - name: Install Trunk and Tailwind
+        shell: pwsh
+        run: |
+          curl.exe -fsSL "https://github.com/trunk-rs/trunk/releases/download/${env:TRUNK_VERSION}/trunk-x86_64-pc-windows-msvc.zip" -o trunk.zip
+          Expand-Archive -Path trunk.zip -DestinationPath "$env:RUNNER_TEMP\trunk" -Force
+          curl.exe -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${env:TAILWIND_VERSION}/tailwindcss-windows-x64.exe" -o tailwindcss.exe
+          echo "$env:RUNNER_TEMP\trunk" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "$PWD" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build server and dashboard
+        run: cargo xtask build
+
+      - name: Smoke-test the built server
+        run: cargo xtask smoke
+
+  build-and-e2e:
+    name: Build & e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Rust toolchain
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
+
+      - name: Install Trunk and Tailwind
+        run: |
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xzf - -C "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/trunk"
+          curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64" -o "$RUNNER_TEMP/tailwindcss"
+          chmod +x "$RUNNER_TEMP/tailwindcss"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      # The full gate: fmt → clippy → tests → docs/env checks → self-tests → commit lint →
+      # build → boot smoke → e2e. The log is kept so a failing e2e leaves evidence beyond
+      # the (truncated) job log.
+      - name: Full verification (build, smoke, e2e)
         run: |
           set -o pipefail
-          pnpm verify 2>&1 | tee "$RUNNER_TEMP/verify.log"
+          cargo xtask verify 2>&1 | tee "$RUNNER_TEMP/verify.log"
 
       - name: Upload build artifacts
-        # Always upload so a failing run still leaves the built dist/ for debugging. A
-        # missing artifact is an error when the gate passed (the build must exist) and
-        # only a warning when it failed, so the real build error is never masked by an
-        # upload failure (T14). `failure()` is not available in `with`, hence two steps.
+        # Always upload so a failing run still leaves the built artifacts for debugging.
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: opencode-router-build
           if-no-files-found: error
           path: |
-            dist/
+            target/release/okr
+            target/release/okr-tools
             web/dist/
           retention-days: 7
 
@@ -208,13 +167,12 @@ jobs:
           name: opencode-router-build-failed
           if-no-files-found: warn
           path: |
-            dist/
+            target/release/okr
+            target/release/okr-tools
             web/dist/
           retention-days: 7
 
       - name: Upload verification log
-        # Covers e2e stdout/stderr; a missing log (failure before verify starts) is a
-        # warning, not a second failure.
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -229,7 +187,7 @@ jobs:
     # checkout and that the image actually boots, serves /health and gates /dashboard.
     name: Docker image
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       IMAGE: opencode-router:ci
       CONTAINER: opencode-router-ci
@@ -241,8 +199,7 @@ jobs:
 
       - name: Validate docker-compose.yml
         # A real compose parser runs here (a daemon is available on this runner), so a
-        # file Docker Compose rejects fails the job instead of only being checked by the
-        # text assertions in tests/repo/docker.test.ts.
+        # file Docker Compose rejects fails the job.
         run: docker compose config -q
 
       - name: Build image
@@ -307,7 +264,7 @@ jobs:
             esac
             sleep 2
           done
-          echo "::error::the image HEALTHCHECK never reported healthy (last status: $status)"
+          echo "::error::the image HEALTHCHECK never reported healthy (last status: ${status})"
           docker inspect --format '{{json .State.Health}}' "$CONTAINER" || true
           exit 1
 
@@ -316,8 +273,6 @@ jobs:
         run: docker logs "$CONTAINER" || true
 
       - name: Clean up
-        # Always: a leftover container or volume would break the next run on a reused
-        # self-hosted runner, and the image is rebuilt from scratch anyway.
         if: always()
         run: |
           docker rm -f "$CONTAINER" || true
@@ -330,30 +285,31 @@ jobs:
     # the Chrome harness is stable on hosted runners.
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - name: Set up Rust toolchain
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
 
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22.13'
-          cache: pnpm
+      - name: Install Trunk and Tailwind
+        run: |
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xzf - -C "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/trunk"
+          curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64" -o "$RUNNER_TEMP/tailwindcss"
+          chmod +x "$RUNNER_TEMP/tailwindcss"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build dashboard
-        run: pnpm build
+      - name: Build server and dashboard
+        run: cargo xtask build
 
       - name: Browser smoke
         env:
           CHROME_PATH: /usr/bin/google-chrome
-        run: pnpm exec tsx scripts/screenshots.ts --strict
+        run: cargo run --quiet -p okr-tools --bin okr-tools -- screenshots --strict
 
       - name: Upload UI screenshots
         if: always()

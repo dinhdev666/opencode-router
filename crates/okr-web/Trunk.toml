@@ -1,0 +1,9 @@
+[build]
+target = "index.html"
+dist = "../../web/dist"
+public_url = "/"
+filehash = false
+inject_scripts = false
+
+[watch]
+ignore = ["public/styles.css"]

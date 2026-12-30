@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#07070a" />
+    <meta name="description" content="OpenCode Router — multi-provider LLM gateway dashboard" />
+    <title>OpenCode Router</title>
+    <!-- Served from public so the shortcuts survive offline and a strict CSP. -->
+    <link rel="icon" href="/favicon-v3.ico" sizes="any" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon-v3.png" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link data-trunk rel="copy-dir" href="public" data-target-path="." />
+    <link data-trunk rel="rust" data-bin="okr-web" data-wasm-opt="0" />
+    <script>
+      // Applies the stored theme before paint; without a stored choice the OS
+      // preference wins, and the `theme-color` meta follows the applied theme.
+      (function () {
+        function apply(dark) {
+          var root = document.documentElement;
+          root.classList.toggle('dark', dark);
+          root.dataset.theme = dark ? 'dark' : 'light';
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', dark ? '#07070a' : '#f4f4f5');
+        }
+        try {
+          var stored = localStorage.getItem('okr-theme');
+          if (stored === 'light' || stored === 'dark') apply(stored === 'dark');
+          else apply(window.matchMedia('(prefers-color-scheme: dark)').matches);
+        } catch (e) {
+          apply(true);
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/boot.js"></script>
+  </body>
+</html>
