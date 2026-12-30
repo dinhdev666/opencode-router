@@ -208,12 +208,12 @@ inside the container as `docker compose exec router okr-tools backup`.
 A version tag publishes the image built from that commit — no manual `docker build`/`docker push`:
 
 ```bash
-git tag v1.0.0 && git push origin v1.0.0
-# → <namespace>/opencode-router:1.0.0  (+ :latest when this is the newest stable release on main)
+git tag v2.0.0 && git push origin v2.0.0
+# → <namespace>/opencode-router:2.0.0  (+ :latest when this is the newest stable release on main)
 ```
 
 `.github/workflows/publish.yml` first runs the full `cargo xtask verify` gate on the tagged commit itself (the
-`Verify tagged commit` job), then pushes `<namespace>/opencode-router:1.0.0`, builds `linux/amd64` and
+`Verify tagged commit` job), then pushes `<namespace>/opencode-router:2.0.0`, builds `linux/amd64` and
 `linux/arm64`, and **pulls the published tag back** to smoke-test it (`/health` → `"status":"ok"`,
 `/dashboard` → `302 /login`). Only after that smoke test passes does it move
 `<namespace>/opencode-router:latest` onto the same digest (`docker buildx imagetools`, no second build), so
@@ -224,8 +224,8 @@ Docker Hub actually boots.
   access token with **Read & Write** scope; never your account password) under *Settings → Secrets and
   variables → Actions*. The optional repository **variable** `DOCKERHUB_NAMESPACE` publishes into an
   organisation; without it the namespace is `DOCKERHUB_USERNAME` itself.
-- **`latest` follows the newest stable release.** It only moves for a stable tag (`v1.0.0`, not
-  `v1.0.0-rc.1`) that is the highest stable tag merged into `main`, compared numerically by
+- **`latest` follows the newest stable release.** It only moves for a stable tag (`v2.0.0`, not
+  `v2.0.0-rc.1`) that is the highest stable tag merged into `main`, compared numerically by
   `okr-tools highest-stable-tag` (`v1.10.0` > `v1.9.0`);
   tags kept on unmerged branches and `allow_unmerged` publishes never touch it. Re-running an older tag
   republishes that version alone, the build always comes from the tagged commit (checked out as

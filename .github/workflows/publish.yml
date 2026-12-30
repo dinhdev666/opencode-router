@@ -1,9 +1,9 @@
 # Publishes the production image to Docker Hub whenever a version tag is pushed.
 #
-#   git tag v1.0.0 && git push origin v1.0.0
+#   git tag v2.0.0 && git push origin v2.0.0
 #
 # → the `verify` job first runs the full `cargo xtask verify` gate on the tagged commit
-#   itself (B-26), then <namespace>/opencode-router:1.0.0 is pushed, and only after that exact
+#   itself (B-26), then <namespace>/opencode-router:2.0.0 is pushed, and only after that exact
 #   image has passed a boot smoke test is <namespace>/opencode-router:latest moved onto it.
 #   `latest` updates are serialized in one shared concurrency group and re-check the highest
 #   stable tag merged into `origin/main` immediately before retagging (B-27), so `latest`
@@ -22,14 +22,14 @@ name: Publish image
 
 on:
   push:
-    # Glob-level pre-filter only: tags that are not strict semver (`v1.0.0.1`, `v1.0.0-rc.1`)
+    # Glob-level pre-filter only: tags that are not strict semver (`v2.0.0.1`, `v2.0.0-rc.1`)
     # also arrive here and are sorted out by the resolver, so a malformed tag fails with an
     # explicit error instead of publishing a surprising Docker tag.
     tags: ['v*.*.*']
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to publish (for example v1.0.0)
+        description: Existing version tag to publish (for example v2.0.0)
         required: true
         type: string
       allow_unmerged:
@@ -41,8 +41,8 @@ on:
 # Never cancel a publish that is already pushing: a half-updated tag list is worse than a
 # queued run. The requested tag is part of the key because a dispatch's `github.ref` is the
 # dispatch branch, so two different tags dispatched from main must not cancel each other.
-# `github.ref_name` (not `github.ref`) keeps a tag push (`refs/tags/v1.0.0`) and a dispatch
-# (`v1.0.0`) on one normalized key, so the same version cannot run twice concurrently.
+# `github.ref_name` (not `github.ref`) keeps a tag push (`refs/tags/v2.0.0`) and a dispatch
+# (`v2.0.0`) on one normalized key, so the same version cannot run twice concurrently.
 concurrency:
   group: publish-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
@@ -114,7 +114,7 @@ jobs:
           set -euo pipefail
 
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          # `VERSION="${TAG#v}"` strips a `v` that may not be there, so a stray `1.0.0` tag
+          # `VERSION="${TAG#v}"` strips a `v` that may not be there, so a stray `2.0.0` tag
           # would otherwise pass every later check and only fail inside a pipeline.
           case "$TAG" in
             v*) ;;
@@ -130,8 +130,8 @@ jobs:
 
           VERSION="${TAG#v}"
           # Strict semver: the Docker tag is derived from this string, so `v1.0`,
-          # `v1.0.0.1` and `v01.0.0` must fail instead of publishing a surprising tag.
-          # Build metadata (`v1.0.0+build.1`) is rejected too: `+` is not a legal Docker
+          # `v2.0.0.1` and `v01.0.0` must fail instead of publishing a surprising tag.
+          # Build metadata (`v2.0.0+build.1`) is rejected too: `+` is not a legal Docker
           # tag character, so it could only ever fail later at the registry.
           if ! cargo run --quiet -p okr-tools --bin okr-tools -- strict-semver "$VERSION"; then
             echo "::error::tag '${TAG}' is not v<major>.<minor>.<patch>[-prerelease]"
