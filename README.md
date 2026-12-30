@@ -177,7 +177,7 @@ live in **Dashboard → Settings**.
 
 The image is a multi-stage Rust build: the `builder` stage uses a digest-pinned `rust:1-bookworm`, installs the pinned
 `wasm32-unknown-unknown` target from `rust-toolchain.toml`, the pinned standalone Tailwind CLI and a prebuilt
-Trunk binary for the target architecture (both release downloads are SHA-256 verified), then runs the same release build as `cargo xtask build`
+Trunk binary and static musl wasm-bindgen CLI for the target architecture (all release downloads are SHA-256 verified), then runs the same release build as `cargo xtask build`
 (`cargo build --release --bin okr --bin okr-tools`, Tailwind, Trunk → `web/dist`). The `runtime` stage is
 a digest-pinned `debian:bookworm-slim` with CA certificates only; it runs as the unprivileged `okr` user (**uid/gid 1000**)
 and ships `/usr/local/bin/okr`, `/usr/local/bin/okr-tools` and `/app/web/dist`. The same Dockerfile builds
