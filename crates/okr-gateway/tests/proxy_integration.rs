@@ -6,12 +6,15 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use okr_core::config::{AppConfig, TrustProxySetting};
 use okr_core::types::*;
 use okr_db::{ApiKeyLimitsInput, ModelUpsert, NewProvider, Repo};
+use okr_gateway::proxy::{proxy_route_for, run_proxy_task, IncomingProxyRequest};
 use okr_gateway::router::gateway_router;
 use okr_gateway::state::{
-    GatewayEvents, GatewayState, ProviderEvent, RequestEndEvent, RequestStartEvent,
+    ClientIp, GatewayAlerts, GatewayEvents, GatewayMetrics, GatewayRequestState, GatewayState,
+    ProviderEvent, RequestEndEvent, RequestStartEvent,
 };
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -192,6 +195,67 @@ fn seed_provider(repo: &Repo, id: &str, base_url: &str, priority: i64) {
     repo.create_provider(&provider).unwrap();
 }
 
+fn seed_provider_config(
+    repo: &Repo,
+    id: &str,
+    base_url: &str,
+    priority: i64,
+    weight: i64,
+    max_concurrency: i64,
+) {
+    let mut provider = NewProvider::new(id, base_url, "sk-provider-secret");
+    provider.id = Some(id.to_string());
+    provider.enabled = Some(true);
+    provider.priority = Some(priority);
+    provider.weight = Some(weight);
+    provider.max_concurrency = Some(max_concurrency);
+    repo.create_provider(&provider).unwrap();
+}
+
+#[derive(Default)]
+struct TestMetrics {
+    requests: AtomicUsize,
+    cache_hits: AtomicUsize,
+}
+
+impl GatewayMetrics for TestMetrics {
+    fn record_request(&self, _log: &RequestLogRow) {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+    }
+    fn record_cache_hit(&self) {
+        self.cache_hits.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct TestAlerts {
+    events: Mutex<Vec<String>>,
+}
+
+impl GatewayAlerts for TestAlerts {
+    fn key_quota_exhausted(
+        &self,
+        key_id: &str,
+        key_name: &str,
+        period: &str,
+        retry_after_seconds: i64,
+    ) {
+        self.events.lock().unwrap().push(format!(
+            "quota:{key_id}:{key_name}:{period}:{retry_after_seconds}"
+        ));
+    }
+    fn key_rate_limited(&self, key_id: &str, key_name: &str, retry_after_seconds: i64) {
+        self.events.lock().unwrap().push(format!(
+            "rate_limited:{key_id}:{key_name}:{retry_after_seconds}"
+        ));
+    }
+    fn provider_rate_limited(&self, provider_id: &str, provider_name: &str, status: i64) {
+        self.events.lock().unwrap().push(format!(
+            "provider_rate:{provider_id}:{provider_name}:{status}"
+        ));
+    }
+}
+
 fn seed_model_with_reasoning(
     repo: &Repo,
     id: &str,
@@ -233,6 +297,32 @@ async fn call(
     let request = builder
         .body(body.map(Body::from).unwrap_or_else(Body::empty))
         .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+async fn call_with_ip(
+    router: &Router,
+    ip: &str,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Vec<u8>>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder
+        .body(body.map(Body::from).unwrap_or_else(Body::empty))
+        .unwrap();
+    request.extensions_mut().insert(ClientIp(ip.to_string()));
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
@@ -1788,4 +1878,953 @@ async fn client_anthropic_version_is_forwarded() {
         Some("2023-06-01")
     );
     wait_for_logs(&repo, 2).await;
+}
+
+#[tokio::test]
+async fn per_attempt_timeouts_fail_over_without_poisoning() {
+    // Request timeout on the primary provider fails over to the secondary.
+    let mock_a = MockServer::start().await;
+    let mock_b = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider(&repo, "pa", &mock_a.base, 0);
+    seed_provider(&repo, "pb", &mock_b.base, 1);
+    seed_model(&repo, "test/model", Some("pa"));
+    let key = seed_key(&repo, &ApiKeyLimitsInput::default());
+    repo.set_setting("request_timeout_ms", "1000").unwrap();
+    repo.set_setting("provider_cooldown_ms", "1000").unwrap();
+    mock_a.enqueue(
+        MockResponse::json(serde_json::json!({"id": "late"})).chunks(vec![("{\"late\":1}", 1600)]),
+    );
+    mock_b.enqueue(MockResponse::json(
+        serde_json::json!({"id": "ok", "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}),
+    ));
+    let router = gateway_router(make_state(&repo, config_with(1024 * 1024)));
+    let (status, headers, body) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &[("authorization", &format!("Bearer {key}"))],
+        Some(br#"{"model":"test/model","messages":[]}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(headers.get("x-opencode-router-provider").unwrap(), "pb");
+    assert_eq!(headers.get("x-opencode-router-attempts").unwrap(), "2");
+    assert_eq!(mock_a.requests().len(), 1);
+    assert_eq!(mock_b.requests().len(), 1);
+    wait_for_logs(&repo, 1).await;
+    let rows = logs(&repo);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ok);
+    assert_eq!(rows[0].provider_id.as_deref(), Some("pb"));
+    assert_eq!(rows[0].attempts, 2);
+    let pa = repo.get_provider("pa").unwrap().unwrap();
+    assert!(pa.cooldown_until.is_some());
+
+    // Error-body timeout on the primary provider also fails over.
+    let mock_c = MockServer::start().await;
+    let mock_d = MockServer::start().await;
+    let repo2 = Repo::open_in_memory().unwrap();
+    seed_provider(&repo2, "pc", &mock_c.base, 0);
+    seed_provider(&repo2, "pd", &mock_d.base, 1);
+    seed_model(&repo2, "test/model", Some("pc"));
+    let key2 = seed_key(&repo2, &ApiKeyLimitsInput::default());
+    repo2.set_setting("request_timeout_ms", "5000").unwrap();
+    mock_c.enqueue(
+        MockResponse::json(serde_json::json!({"error": {"message": "slow error"}}))
+            .status(500)
+            .chunks(vec![("{\"error\":{\"message\":\"slow\"}}", 1600)]),
+    );
+    mock_d.enqueue(MockResponse::json(
+        serde_json::json!({"id": "ok", "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}),
+    ));
+    let router2 = gateway_router(make_state(&repo2, config_with(1024 * 1024)));
+    let (status, headers, body) = call(
+        &router2,
+        Method::POST,
+        "/v1/chat/completions",
+        &[("authorization", &format!("Bearer {key2}"))],
+        Some(br#"{"model":"test/model","messages":[]}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(headers.get("x-opencode-router-provider").unwrap(), "pd");
+    assert_eq!(headers.get("x-opencode-router-attempts").unwrap(), "2");
+    wait_for_logs(&repo2, 1).await;
+    let row = &logs(&repo2)[0];
+    assert!(row.ok);
+    assert_eq!(row.provider_id.as_deref(), Some("pd"));
+    assert_eq!(row.attempts, 2);
+    assert!(repo2
+        .get_provider("pc")
+        .unwrap()
+        .unwrap()
+        .cooldown_until
+        .is_some());
+
+    // Every provider timing out still returns a terminal 504 with exactly one log row.
+    let mock_e = MockServer::start().await;
+    let repo3 = Repo::open_in_memory().unwrap();
+    seed_provider(&repo3, "pe", &mock_e.base, 0);
+    seed_model(&repo3, "test/model", Some("pe"));
+    let key3 = seed_key(&repo3, &ApiKeyLimitsInput::default());
+    repo3.set_setting("request_timeout_ms", "1000").unwrap();
+    mock_e.enqueue(
+        MockResponse::json(serde_json::json!({"id": "late"})).chunks(vec![("{\"late\":1}", 1600)]),
+    );
+    let router3 = gateway_router(make_state(&repo3, config_with(1024 * 1024)));
+    let (status, headers, body) = call(
+        &router3,
+        Method::POST,
+        "/v1/chat/completions",
+        &[("authorization", &format!("Bearer {key3}"))],
+        Some(br#"{"model":"test/model","messages":[]}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::GATEWAY_TIMEOUT,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(json_body(&body)["error"]["code"], "upstream_timeout");
+    assert_eq!(headers.get("x-opencode-router-attempts").unwrap(), "1");
+    wait_for_logs(&repo3, 1).await;
+    let rows = logs(&repo3);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, 504);
+    assert_eq!(rows[0].error_code.as_deref(), Some("upstream_timeout"));
+}
+
+#[tokio::test]
+async fn busy_provider_skip_does_not_consume_retry_budget() {
+    let mock_a = MockServer::start().await;
+    let mock_b = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider_config(&repo, "pa", &mock_a.base, 0, 1, 1);
+    seed_provider_config(&repo, "pb", &mock_b.base, 1, 1, 1);
+    seed_model(&repo, "test/model", Some("pa"));
+    let key = seed_key(&repo, &ApiKeyLimitsInput::default());
+    repo.set_setting("max_retries", "1").unwrap();
+    let state = make_state(&repo, config_with(1024 * 1024));
+    let _guard_a = state.provider_slots.acquire("pa", 1).unwrap();
+    let router = gateway_router(state.clone());
+    let auth = format!("Bearer {key}");
+    mock_b.enqueue(MockResponse::json(
+        serde_json::json!({"id": "ok", "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}),
+    ));
+    let (status, headers, body) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &[("authorization", auth.as_str())],
+        Some(br#"{"model":"test/model","messages":[]}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(headers.get("x-opencode-router-provider").unwrap(), "pb");
+    assert_eq!(headers.get("x-opencode-router-attempts").unwrap(), "1");
+    assert_eq!(mock_a.requests().len(), 0);
+    assert_eq!(mock_b.requests().len(), 1);
+    wait_for_logs(&repo, 1).await;
+    let row = &logs(&repo)[0];
+    assert!(row.ok);
+    assert_eq!(row.attempts, 1);
+
+    // Every provider busy returns 503 provider_busy with zero upstream attempts.
+    let _guard_b = state.provider_slots.acquire("pb", 1).unwrap();
+    let (status, headers, body) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &[("authorization", auth.as_str())],
+        Some(br#"{"model":"test/model","messages":[]}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(json_body(&body)["error"]["code"], "provider_busy");
+    assert_eq!(headers.get("x-opencode-router-attempts").unwrap(), "0");
+    wait_for_logs(&repo, 2).await;
+    let row = logs(&repo).into_iter().find(|r| !r.ok).expect("failed row");
+    assert_eq!(row.status, 503);
+    assert_eq!(row.error_code.as_deref(), Some("provider_busy"));
+    assert_eq!(row.attempts, 0);
+    assert_eq!(mock_a.requests().len(), 0);
+    assert_eq!(mock_b.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn bulkhead_holds_slot_while_streaming() {
+    let mock = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider_config(&repo, "p1", &mock.base, 0, 1, 1);
+    seed_model(&repo, "test/model", Some("p1"));
+    let key = seed_key(&repo, &ApiKeyLimitsInput::default());
+    let state = make_state(&repo, config_with(1024 * 1024));
+    let router = gateway_router(state.clone());
+    let auth = format!("Bearer {key}");
+    mock.enqueue(
+        MockResponse::json(Value::Null)
+            .content_type("text/event-stream")
+            .chunks(vec![
+                ("data: {\"id\":\"1\",\"choices\":[]}\n\n", 0),
+                ("data: [DONE]\n\n", 400),
+            ]),
+    );
+    let router_first = router.clone();
+    let auth_first = auth.clone();
+    let first = tokio::spawn(async move {
+        call(
+            &router_first,
+            Method::POST,
+            "/v1/chat/completions",
+            &[("authorization", auth_first.as_str())],
+            Some(br#"{"model":"test/model","stream":true,"messages":[]}"#.to_vec()),
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if state.provider_slots.active(Some("p1")) == 1 && !mock.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(state.provider_slots.active(Some("p1")), 1);
+    let (status, headers, body) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &[("authorization", auth.as_str())],
+        Some(br#"{"model":"test/model","stream":true,"messages":[]}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(json_body(&body)["error"]["code"], "provider_busy");
+    assert_eq!(headers.get("x-opencode-router-attempts").unwrap(), "0");
+    assert_eq!(mock.requests().len(), 1);
+    let (status, _, body) = first.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(state.provider_slots.active(Some("p1")), 0);
+    mock.enqueue(
+        MockResponse::json(Value::Null)
+            .content_type("text/event-stream")
+            .body(b"data: [DONE]\n\n".to_vec()),
+    );
+    let (status, _, body) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &[("authorization", auth.as_str())],
+        Some(br#"{"model":"test/model","stream":true,"messages":[]}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn buffered_non_json_responses_are_retryable() {
+    let mock = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider(&repo, "p1", &mock.base, 0);
+    seed_model(&repo, "test/model", Some("p1"));
+    let key = seed_key(&repo, &ApiKeyLimitsInput::default());
+    mock.enqueue(
+        MockResponse::json(Value::Null)
+            .content_type("text/html")
+            .body(b"<html>not json</html>".to_vec()),
+    );
+    let router = gateway_router(make_state(&repo, config_with(1024 * 1024)));
+    let (status, headers, body) = call(
+        &router,
+        Method::POST,
+        "/v1/embeddings",
+        &[("authorization", &format!("Bearer {key}"))],
+        Some(br#"{"model":"test/model","input":"hello"}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        json_body(&body)["error"]["code"],
+        "upstream_unexpected_stream"
+    );
+    assert_eq!(headers.get("x-opencode-router-attempts").unwrap(), "1");
+    wait_for_logs(&repo, 1).await;
+    let row = &logs(&repo)[0];
+    assert!(!row.ok);
+    assert_eq!(row.status, 502);
+    assert_eq!(
+        row.error_code.as_deref(),
+        Some("upstream_unexpected_stream")
+    );
+    assert!(repo
+        .get_provider("p1")
+        .unwrap()
+        .unwrap()
+        .cooldown_until
+        .is_some());
+
+    // Malformed JSON embeddings fail over to the healthy provider.
+    let mock_a = MockServer::start().await;
+    let mock_b = MockServer::start().await;
+    let repo2 = Repo::open_in_memory().unwrap();
+    seed_provider(&repo2, "pa", &mock_a.base, 0);
+    seed_provider(&repo2, "pb", &mock_b.base, 1);
+    seed_model(&repo2, "test/model", Some("pa"));
+    let key2 = seed_key(&repo2, &ApiKeyLimitsInput::default());
+    mock_a.enqueue(
+        MockResponse::json(Value::Null)
+            .content_type("application/json")
+            .body(b"{\"data\":[".to_vec()),
+    );
+    mock_b.enqueue(MockResponse::json(
+        serde_json::json!({"object": "list", "data": [], "usage": {"prompt_tokens": 3, "total_tokens": 3}}),
+    ));
+    let router2 = gateway_router(make_state(&repo2, config_with(1024 * 1024)));
+    let (status, headers, body) = call(
+        &router2,
+        Method::POST,
+        "/v1/embeddings",
+        &[("authorization", &format!("Bearer {key2}"))],
+        Some(br#"{"model":"test/model","input":"hello"}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(headers.get("x-opencode-router-provider").unwrap(), "pb");
+    assert_eq!(headers.get("x-opencode-router-attempts").unwrap(), "2");
+    wait_for_logs(&repo2, 1).await;
+    let row = &logs(&repo2)[0];
+    assert!(row.ok);
+    assert_eq!(row.attempts, 2);
+    assert_eq!(row.input_tokens, 3);
+}
+
+#[tokio::test]
+async fn response_head_write_failure_is_logged_502() {
+    let mock = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider(&repo, "p1", &mock.base, 0);
+    seed_model(&repo, "test/model", Some("p1"));
+    let state = make_state(&repo, config_with(1024 * 1024));
+    mock.enqueue(MockResponse::json(serde_json::json!({"id": "ok"})));
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    drop(rx);
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let request_state = GatewayRequestState::new(
+        "req-head-fail".to_string(),
+        now_ms(),
+        Some("127.0.0.1".to_string()),
+        Some("test".to_string()),
+    );
+    let route = proxy_route_for(&Method::POST, "/v1/chat/completions").unwrap();
+    let incoming = IncomingProxyRequest {
+        body: Body::from(br#"{"model":"test/model","messages":[]}"#.to_vec()),
+        headers: HeaderMap::new(),
+        path: "/v1/chat/completions".to_string(),
+        query: None,
+    };
+    run_proxy_task(state, request_state, incoming, route, tx, cancel_rx).await;
+    wait_for_logs(&repo, 1).await;
+    let row = &logs(&repo)[0];
+    assert!(!row.ok);
+    assert_eq!(row.status, 502);
+    assert_eq!(row.error_code.as_deref(), Some("response_write_failed"));
+    assert_eq!(row.attempts, 1);
+    assert_eq!(mock.requests().len(), 1);
+
+    // Streaming head failure is also response_write_failed, not client_aborted.
+    let mock2 = MockServer::start().await;
+    let repo2 = Repo::open_in_memory().unwrap();
+    seed_provider(&repo2, "p1", &mock2.base, 0);
+    seed_model(&repo2, "test/model", Some("p1"));
+    let state2 = make_state(&repo2, config_with(1024 * 1024));
+    mock2.enqueue(
+        MockResponse::json(Value::Null)
+            .content_type("text/event-stream")
+            .body(b"data: {\"id\":\"1\"}\n\n".to_vec()),
+    );
+    let (tx2, rx2) = tokio::sync::mpsc::channel(2);
+    drop(rx2);
+    let (_cancel_tx2, cancel_rx2) = tokio::sync::watch::channel(false);
+    let request_state2 = GatewayRequestState::new(
+        "req-stream-head-fail".to_string(),
+        now_ms(),
+        Some("127.0.0.1".to_string()),
+        Some("test".to_string()),
+    );
+    let incoming2 = IncomingProxyRequest {
+        body: Body::from(br#"{"model":"test/model","stream":true,"messages":[]}"#.to_vec()),
+        headers: HeaderMap::new(),
+        path: "/v1/chat/completions".to_string(),
+        query: None,
+    };
+    run_proxy_task(state2, request_state2, incoming2, route, tx2, cancel_rx2).await;
+    wait_for_logs(&repo2, 1).await;
+    let row = &logs(&repo2)[0];
+    assert!(!row.ok);
+    assert_eq!(row.error_code.as_deref(), Some("response_write_failed"));
+    assert_eq!(row.status, 502);
+}
+
+#[tokio::test]
+async fn response_cache_hit_ttl_no_store_and_stream_bypass() {
+    let mock = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider(&repo, "p1", &mock.base, 0);
+    seed_model(&repo, "test/model", Some("p1"));
+    let key = seed_key(&repo, &ApiKeyLimitsInput::default());
+    repo.set_setting("response_cache_enabled", "true").unwrap();
+    let metrics = Arc::new(TestMetrics::default());
+    let state = make_state(&repo, config_with(1024 * 1024)).with_metrics(metrics.clone());
+    let router = gateway_router(state);
+    let auth = format!("Bearer {key}");
+    let headers = [("authorization", auth.as_str())];
+    let body = br#"{"model":"test/model","messages":[]}"#.to_vec();
+    mock.enqueue(MockResponse::json(
+        serde_json::json!({"id": "c1", "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}),
+    ));
+    mock.enqueue(MockResponse::json(serde_json::json!({"id": "c2"})));
+    let (status, response_headers, body1) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body1)["id"], "c1");
+    assert_ne!(
+        response_headers
+            .get("x-opencode-router-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("hit")
+    );
+    let (status, response_headers, body2) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response_headers.get("x-opencode-router-cache").unwrap(),
+        "hit"
+    );
+    assert_eq!(json_body(&body2)["id"], "c1");
+    assert_eq!(mock.requests().len(), 1);
+    assert_eq!(metrics.cache_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(metrics.requests.load(Ordering::SeqCst), 2);
+    wait_for_logs(&repo, 2).await;
+    let rows = logs(&repo);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.ok));
+    let hit_row = rows
+        .iter()
+        .find(|r| r.attempts == 0)
+        .expect("cache hit row");
+    assert_eq!(hit_row.provider_id.as_deref(), Some("p1"));
+    assert_eq!(hit_row.total_tokens, 3);
+
+    // Cache-Control: no-store bypasses the cache.
+    let no_store_headers = [
+        ("authorization", auth.as_str()),
+        ("cache-control", "no-cache, no-store"),
+    ];
+    let (status, response_headers, body3) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &no_store_headers,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body3)["id"], "c2");
+    assert!(response_headers.get("x-opencode-router-cache").is_none());
+    assert_eq!(mock.requests().len(), 2);
+
+    // Streaming requests bypass the cache.
+    for _ in 0..2 {
+        mock.enqueue(
+            MockResponse::json(Value::Null)
+                .content_type("text/event-stream")
+                .body(b"data: {\"id\":\"s\"}\n\ndata: [DONE]\n\n".to_vec()),
+        );
+    }
+    for _ in 0..2 {
+        let (status, response_headers, _) = call(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            &headers,
+            Some(br#"{"model":"test/model","stream":true,"messages":[]}"#.to_vec()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(response_headers.get("x-opencode-router-cache").is_none());
+    }
+    assert_eq!(mock.requests().len(), 4);
+
+    // Expiry: a short TTL set before caching forces a fresh upstream call after it lapses.
+    let mock_exp = MockServer::start().await;
+    let repo_exp = Repo::open_in_memory().unwrap();
+    seed_provider(&repo_exp, "p1", &mock_exp.base, 0);
+    seed_model(&repo_exp, "test/model", Some("p1"));
+    let key_exp = seed_key(&repo_exp, &ApiKeyLimitsInput::default());
+    repo_exp
+        .set_setting("response_cache_enabled", "true")
+        .unwrap();
+    repo_exp.set_setting("response_cache_ttl_ms", "50").unwrap();
+    let router_exp = gateway_router(make_state(&repo_exp, config_with(1024 * 1024)));
+    let auth_exp = format!("Bearer {key_exp}");
+    let headers_exp = [("authorization", auth_exp.as_str())];
+    mock_exp.enqueue(MockResponse::json(serde_json::json!({"id": "e1"})));
+    mock_exp.enqueue(MockResponse::json(serde_json::json!({"id": "e2"})));
+    let (status, _, first) = call(
+        &router_exp,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers_exp,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&first)["id"], "e1");
+    let (status, response_headers, second) = call(
+        &router_exp,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers_exp,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response_headers.get("x-opencode-router-cache").unwrap(),
+        "hit"
+    );
+    assert_eq!(json_body(&second)["id"], "e1");
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let (status, response_headers, third) = call(
+        &router_exp,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers_exp,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&third)["id"], "e2");
+    assert!(response_headers.get("x-opencode-router-cache").is_none());
+    assert_eq!(mock_exp.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn audio_speech_and_multipart_passthrough() {
+    let mock = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider(&repo, "p1", &mock.base, 0);
+    seed_model(&repo, "test/model", Some("p1"));
+    let key = seed_key(&repo, &ApiKeyLimitsInput::default());
+    let router = gateway_router(make_state(&repo, config_with(1024 * 1024)));
+    let auth = format!("Bearer {key}");
+    mock.enqueue(MockResponse::json(serde_json::json!({"audio": "abc"})));
+    let speech_body = br#"{ "model": "test/model", "input": "hi", "voice": "alloy" }"#.to_vec();
+    let (status, _, body) = call(
+        &router,
+        Method::POST,
+        "/v1/audio/speech",
+        &[
+            ("authorization", auth.as_str()),
+            ("content-type", "application/json"),
+        ],
+        Some(speech_body.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/audio/speech");
+    assert_eq!(
+        requests[0].body, speech_body,
+        "audio speech body is byte-faithful"
+    );
+
+    let boundary = "----okrboundary";
+    let multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n\x01\x02rawbytes\r\n--{boundary}--\r\n"
+    );
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    mock.clear();
+    for route in ["/v1/audio/transcriptions", "/v1/audio/translations"] {
+        mock.enqueue(MockResponse::json(serde_json::json!({"text": "hello"})));
+        let (status, _, body) = call(
+            &router,
+            Method::POST,
+            route,
+            &[
+                ("authorization", auth.as_str()),
+                ("content-type", content_type.as_str()),
+            ],
+            Some(multipart.clone().into_bytes()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "body={}",
+            String::from_utf8_lossy(&body)
+        );
+        let requests = mock.requests();
+        let upstream = requests.last().unwrap();
+        assert_eq!(upstream.path, route);
+        assert_eq!(
+            upstream.headers.get("content-type").map(String::as_str),
+            Some(content_type.as_str()),
+            "multipart boundary content-type must be forwarded"
+        );
+        assert_eq!(
+            upstream.body,
+            multipart.as_bytes(),
+            "multipart bytes preserved"
+        );
+    }
+    let (status, headers, _) = call(
+        &router,
+        Method::GET,
+        "/v1/audio/speech",
+        &[("authorization", auth.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(headers.get("allow").unwrap(), "POST");
+    wait_for_logs(&repo, 4).await;
+}
+
+#[tokio::test]
+async fn key_cidr_and_surface_enforcement() {
+    let mock = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider(&repo, "p1", &mock.base, 0);
+    seed_model(&repo, "test/model", Some("p1"));
+    let cidr_key = seed_key(
+        &repo,
+        &ApiKeyLimitsInput {
+            allowed_cidrs: Some(vec!["10.0.0.0/8".into(), "2001:db8::/32".into()]),
+            ..Default::default()
+        },
+    );
+    let router = gateway_router(make_state(&repo, config_with(1024 * 1024)));
+    let auth = format!("Bearer {cidr_key}");
+    let headers = [("authorization", auth.as_str())];
+    let payload = br#"{"model":"test/model","messages":[]}"#.to_vec();
+    let (status, _, body) = call_with_ip(
+        &router,
+        "10.1.2.3",
+        Method::POST,
+        "/v1/chat/completions",
+        &headers,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    let (status, response_headers, body) = call_with_ip(
+        &router,
+        "192.168.0.1",
+        Method::POST,
+        "/v1/chat/completions",
+        &headers,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(json_body(&body)["error"]["code"], "ip_not_allowed");
+    assert!(response_headers.contains_key("x-opencode-router-request-id"));
+    assert!(response_headers.contains_key("content-security-policy"));
+    let (status, _, body) = call_with_ip(
+        &router,
+        "2001:db8::5",
+        Method::POST,
+        "/v1/chat/completions",
+        &headers,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    wait_for_logs(&repo, 3).await;
+    let rows = logs(&repo);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.iter().filter(|r| r.status == 403).count(), 1);
+
+    let surface_key = seed_key(
+        &repo,
+        &ApiKeyLimitsInput {
+            allowed_surfaces: Some(vec!["models".into()]),
+            ..Default::default()
+        },
+    );
+    let surface_auth = format!("Bearer {surface_key}");
+    let surface_headers = [("authorization", surface_auth.as_str())];
+    let (status, _, _) = call_with_ip(
+        &router,
+        "10.1.2.3",
+        Method::GET,
+        "/v1/models",
+        &surface_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = call_with_ip(
+        &router,
+        "10.1.2.3",
+        Method::POST,
+        "/v1/chat/completions",
+        &surface_headers,
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(json_body(&body)["error"]["code"], "surface_not_allowed");
+    wait_for_logs(&repo, 5).await;
+    let rows = logs(&repo);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.error_code.as_deref() == Some("surface_not_allowed"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn xff_fallback_uses_rightmost_valid_hop() {
+    let mock = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider(&repo, "p1", &mock.base, 0);
+    seed_model(&repo, "test/model", Some("p1"));
+    let key = seed_key(&repo, &ApiKeyLimitsInput::default());
+    let mut config = config_with(1024 * 1024);
+    config.trust_proxy = TrustProxySetting::Bool(true);
+    let router = gateway_router(make_state(&repo, config));
+    let auth = format!("Bearer {key}");
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("x-forwarded-for", "1.2.3.4, 203.0.113.9"),
+    ];
+    let (status, _, _) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers,
+        Some(br#"{"model":"test/model","messages":[]}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_logs(&repo, 1).await;
+    assert_eq!(logs(&repo)[0].client_ip.as_deref(), Some("203.0.113.9"));
+
+    let mut config2 = config_with(1024 * 1024);
+    config2.trust_proxy = TrustProxySetting::List(vec!["10.0.0.0/8".into()]);
+    let router2 = gateway_router(make_state(&repo, config2));
+    let headers2 = [
+        ("authorization", auth.as_str()),
+        ("x-forwarded-for", "198.51.100.7, 10.0.0.5"),
+    ];
+    let (status, _, _) = call(
+        &router2,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers2,
+        Some(br#"{"model":"test/model","messages":[]}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_logs(&repo, 2).await;
+    let rows = logs(&repo);
+    assert!(rows
+        .iter()
+        .any(|r| r.client_ip.as_deref() == Some("198.51.100.7")));
+}
+
+#[tokio::test]
+async fn gateway_alerts_fire_for_limits_and_provider_429() {
+    let mock = MockServer::start().await;
+    let repo = Repo::open_in_memory().unwrap();
+    seed_provider(&repo, "p1", &mock.base, 0);
+    seed_model(&repo, "test/model", Some("p1"));
+    let alerts = Arc::new(TestAlerts::default());
+    let key = seed_key(
+        &repo,
+        &ApiKeyLimitsInput {
+            rate_limit_rpm: Some(1),
+            ..Default::default()
+        },
+    );
+    let state = make_state(&repo, config_with(1024 * 1024)).with_alerts(alerts.clone());
+    let router = gateway_router(state);
+    let auth = format!("Bearer {key}");
+    let headers = [("authorization", auth.as_str())];
+    let payload = br#"{"model":"test/model","messages":[]}"#.to_vec();
+    let (status, _, _) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &router,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    {
+        let events = alerts.events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.starts_with("rate_limited:") && e.contains(":test-key:")),
+            "events={events:?}"
+        );
+    }
+
+    let repo_q = Repo::open_in_memory().unwrap();
+    seed_provider(&repo_q, "p1", &mock.base, 0);
+    seed_model(&repo_q, "test/model", Some("p1"));
+    let key_q = seed_key(
+        &repo_q,
+        &ApiKeyLimitsInput {
+            daily_request_limit: Some(1),
+            ..Default::default()
+        },
+    );
+    let router_q =
+        gateway_router(make_state(&repo_q, config_with(1024 * 1024)).with_alerts(alerts.clone()));
+    let auth_q = format!("Bearer {key_q}");
+    let headers_q = [("authorization", auth_q.as_str())];
+    let (status, _, _) = call(
+        &router_q,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers_q,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_logs(&repo_q, 1).await;
+    let (status, _, _) = call(
+        &router_q,
+        Method::POST,
+        "/v1/chat/completions",
+        &headers_q,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    {
+        let events = alerts.events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.starts_with("quota:") && e.contains(":daily request:")),
+            "events={events:?}"
+        );
+    }
+
+    let mock_r = MockServer::start().await;
+    let repo_r = Repo::open_in_memory().unwrap();
+    seed_provider(&repo_r, "pr", &mock_r.base, 0);
+    seed_model(&repo_r, "test/model", Some("pr"));
+    let key_r = seed_key(&repo_r, &ApiKeyLimitsInput::default());
+    mock_r.enqueue(
+        MockResponse::json(
+            serde_json::json!({"error": {"message": "limited", "type": "rate_limit_error"}}),
+        )
+        .status(429),
+    );
+    let router_r =
+        gateway_router(make_state(&repo_r, config_with(1024 * 1024)).with_alerts(alerts.clone()));
+    let (status, _, _) = call(
+        &router_r,
+        Method::POST,
+        "/v1/chat/completions",
+        &[("authorization", &format!("Bearer {key_r}"))],
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let events = alerts.events.lock().unwrap();
+    assert!(
+        events.iter().any(|e| e == "provider_rate:pr:pr:429"),
+        "events={events:?}"
+    );
 }

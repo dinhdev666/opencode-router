@@ -41,10 +41,13 @@ session row (the `list_sessions` page is capped at 50), and `table_counts()` inc
 bookkeeping keys are declared there and consumed by `crates/okr-admin/src/sync.rs`. `delete_unknown_settings()` deletes
 stored rows outside that set (a database upgraded from the first release can still hold `log_store_bodies`) and
 returns the count, which `seed_defaults()` audits once as `settings.unknown.removed`.
-Every api-key read maps `rateLimitRpm`, `allowedModels` and `expiresAt`; `create_api_key(name, limits?)` defaults
-the limits to `0`/`[]`/`null`, `update_api_key` keeps an omitted field and clears the allowlist on `[]` or the
-expiry on `null`, `rotate_api_key` keeps all three, a malformed `allowed_models` JSON value reads as `[]` instead
-of throwing, and `restore_snapshot` backfills a snapshot key that omits them (`0`/`[]`/never-expiring).
+Every api-key read maps `rateLimitRpm`, `allowedModels`, `allowedCidrs`, `allowedSurfaces` and `expiresAt`;
+`create_api_key(name, limits?)` defaults the limits to `0`/`[]`/`[]`/`[]`/`null`, `update_api_key` keeps an
+omitted field and clears the allowlists on `[]` or the expiry on `null`, `rotate_api_key` keeps all of them, a
+malformed list JSON value reads as `[]` instead of throwing, and `restore_snapshot` backfills a snapshot key
+that omits them (`0`/`[]`/`[]`/`[]`/never-expiring). Read-modify-write updates (`update_api_key`,
+`update_provider`, `update_model`, `upsert_model`) run inside one transaction, and `insert_log` writes the log
+row plus both `api_key_usage` upserts atomically.
 `upsert_model(input, known?)` accepts the already-loaded row (provider sync is not N+1);
 `count_enabled_models()` answers the dashboard's count questions with one `COUNT(*)` (the gateway hot path uses
 `has_enabled_model()` instead of materializing ids). `get_int(key, fallback)` accepts only a strict integer
@@ -78,7 +81,7 @@ failure never lowers or shortens an active cooldown, and a non-cooling failure l
 `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON` and `PRAGMA busy_timeout = 5000`, so a second connection
 (dashboard, script or a second server on one data dir) waits for the write lock instead of surfacing
 `SQLITE_BUSY` as `500 internal_error`. `Repo::open` additionally stamps `PRAGMA user_version` with
-`SCHEMA_VERSION` (currently `5`, exported from the schema module and bumped on every migration) only when
+`SCHEMA_VERSION` (currently `6`, exported from the schema module and bumped on every migration) only when
 the file's version is lower (or absent), so the boot script stays lock-free for an already-initialized file
 and an older binary never downgrades the stamp of a file written by a newer build;
 `/admin/api/diagnostics` can therefore report a data file written by a different build, including that
@@ -98,6 +101,9 @@ ms; `NULL` means the key never expires) to `api_keys` through the same guarded m
 Schema generation 5 adds the long-window log archive/FTS tables, per-key daily/monthly quota columns and
 usage counters, provider routing-control columns (`headers`, `model_aliases`, `max_concurrency`, `weight`),
 upstream request correlation IDs, and the audit action/time index; all are additive and idempotent.
+Schema generation 6 adds `allowed_cidrs` and `allowed_surfaces` to `api_keys` (JSON string arrays, default
+`[]`), adds `upstream_request_id` to `request_logs_archive`, and recreates the `request_logs_all` view with
+the correlation id and `UNION` (not `UNION ALL`) so legacy rows present in both tables are never double-counted.
 
 Settings keys with defaults: `dashboard_password_hash`, `rotation_strategy` (`round-robin`),
 `max_retries` (`3`), `provider_cooldown_ms` (`60000`), `request_timeout_ms` (`600000`),
@@ -106,7 +112,10 @@ Settings keys with defaults: `dashboard_password_hash`, `rotation_strategy` (`ro
 `stream_idle_timeout_ms` (`120000`), `upstream_response_max_bytes` (`0`),
 `request_total_timeout_ms` (`900000`), `log_max_rows` (`0`), `rollup_retention_days` (`90`),
 `alert_min_severity` (`warn`),
-`alert_webhook_url`, `alert_webhook_secret`.
+`alert_webhook_url`, `alert_webhook_secret`, `alert_event_quota` (`true`), `alert_event_rate_limit` (`true`),
+`alert_error_rate_threshold_percent` (`0`), `response_cache_enabled` (`false`), `response_cache_ttl_ms` (`60000`),
+`response_cache_max_entries` (`256`), `auto_backup_enabled` (`false`), `backup_interval_ms` (`86400000`),
+`backup_keep` (`14`).
 `request_total_timeout_ms=0` disables the whole-request deadline.
 
 Legacy defaults: a stored setting row always wins over the default, so a database still holding a value
@@ -143,19 +152,19 @@ Environment variables (`crates/okr-core/src/config.rs` unless noted):
 | `PORT` | `20125` | HTTP port |
 | `DATA_DIR` | `./data` | SQLite database + persisted signing secret |
 | `LOG_LEVEL` | `info` | Log level (`tracing` filter) |
-| `BODY_LIMIT` | `134217728` | Max request body in bytes |
+| `BODY_LIMIT` | `134217728` | Max request body in bytes; must be a positive integer |
 | `DASHBOARD_PASSWORD` | `123456` | Only used when the password hash is first created; trimmed, and empty/whitespace falls back to the shipped `123456` |
 | `ROUTER_SECRET` | `<DATA_DIR>/.secret` | HMAC secret for dashboard sessions; trimmed, whitespace-only counts as unset. When set, rotation is refused with `409 secret_from_env`; an existing `.secret` file is best-effort `chmod 0600` when opened at boot |
 | `SESSION_TTL_MS` | `604800000` | Dashboard session lifetime |
 | `WEB_DIST_DIR` | `<repo>/web/dist` | Directory served as the dashboard build |
 | `PUBLIC_URL` | unset | Absolute public base URL; trimmed, empty counts as unset, a malformed/non-http(s) value aborts the boot. An `https://` value also forces `Secure` session cookies |
-| `TRUST_PROXY` | `false` | Trust `X-Forwarded-*` for `request.ip` and `client_ip` logging. Accepts `true`/`false` (also `yes`/`no`/`on`/`off`) or a comma-separated list of proxy IPs/CIDRs; numeric hop counts (`1`, `2`, …) and malformed entries abort the boot instead of being interpreted as a boolean or IP |
+| `TRUST_PROXY` | `false` | Trust `X-Forwarded-*` for `request.ip` and `client_ip` logging. Accepts `true`/`false` (also `yes`/`no`/`on`/`off`) or a comma-separated list of proxy IPs/CIDRs; numeric hop counts (`1`, `2`, …) and malformed entries abort the boot instead of being interpreted as a boolean or IP. `X-Forwarded-For` is resolved right-to-left: IP-literal validation, trusted proxy hops (IP/CIDR list) skipped, rightmost valid value used for `true`; `X-Forwarded-Proto` is honoured only from a trusted direct peer |
 | `PROVIDER_ALLOW_PRIVATE_HOSTS` | `false` | Allow provider test/**sync** to reach loopback/link-local/private hosts (SSRF guard off) |
 | `GATEWAY_CORS_ORIGINS` | unset | Comma-separated **exact** browser origins allowed to call `/v1/*` (CORS); unset/empty disables CORS. Every entry must be a bare `http(s)` origin — no `*`, path, query, fragment, trailing slash or userinfo; a malformed entry aborts the boot. See §2.8 |
-| `METRICS_TOKEN` | unset | Bearer token that unlocks `GET /metrics` (Prometheus text format); unset/empty means the endpoint answers `404` and the router exposes no metrics |
+| `METRICS_TOKEN` | unset | Bearer token that unlocks `GET /metrics` (Prometheus text format); unset/empty means the endpoint answers `404` and the router exposes no metrics; when set it must be at least 16 characters or boot aborts |
 | `NODE_ENV` | `development` | Read by `crates/okr-server/src/logging.rs`: `production` disables the pretty logger and keeps JSON logs |
 
-`PORT`, `BODY_LIMIT` and `SESSION_TTL_MS` accept only a plain integer (`/^-?\d+$/` after trimming). A partial or
+`PORT`, `BODY_LIMIT` and `SESSION_TTL_MS` accept only a plain integer (`/^-?\d+$/` after trimming); `BODY_LIMIT` must be positive. A partial or
 unit-suffixed value such as `BODY_LIMIT=128MB`, `SESSION_TTL_MS=7d` or `PORT=20125abc` aborts the boot with an
 error naming the variable instead of being silently truncated to `128`/`7`, because the truncation would shrink
 the body limit to 128 bytes (resp. the cookie lifetime to 7 ms). `TRUST_PROXY` rejects numeric hop counts
@@ -250,6 +259,12 @@ continuously at `rpm/60` per second, treats `0` as unlimited and resets when the
 an off-list model is refused with `403` code `model_not_allowed` (`permission_error`, OpenAI-shaped envelope)
 before any provider is selected, so it burns no attempt and no cooldown and still writes one log row. A model
 that is not in the registry stays a `404 model_not_found` — the registry check wins.
+`api_keys.allowed_cidrs` (canonical CIDR/IP list, empty = any client) is enforced pre-body after key lookup;
+an out-of-range client IP is refused `403` code `ip_not_allowed`, and an unknown client IP fails closed when
+the list is non-empty. `api_keys.allowed_surfaces` (subset of `chat`, `responses`, `messages`, `embeddings`,
+`models`; empty = all) is enforced against the route: audio and legacy Chat-family routes map to `chat`,
+`/v1/models*` maps to `models`; disallowed surfaces answer `403 surface_not_allowed`. Both rejections write
+exactly one request log row and still carry the normal security/CORS headers.
 
 Unknown `/v1/*` paths (and bare `/v1`) are **not** handled by the root not-found handler: an authenticated
 catch-all inside the gateway scope requires a key, writes exactly one `request_logs` row/event pair and
@@ -271,6 +286,9 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
 | `POST /v1/embeddings` | OpenAI Embeddings, buffered pass-through (see §2.1a) |
 | `POST /v1/moderations` | OpenAI Moderations buffered pass-through |
 | `POST /v1/images/generations` | OpenAI Images generations buffered pass-through |
+| `POST /v1/audio/speech` | OpenAI Audio speech buffered pass-through (JSON body; surface `chat`) |
+| `POST /v1/audio/transcriptions` | OpenAI Audio transcription buffered raw-multipart pass-through (forwarded byte-for-byte with request `content-type`/boundary; no JSON model validation; surface `chat`; log `model=null`) |
+| `POST /v1/audio/translations` | OpenAI Audio translation buffered raw-multipart pass-through (same rules as transcriptions) |
 | `GET /v1/models` | OpenAI list built from enabled DB models (see §2.4); the Anthropic list shape when the request carries `anthropic-version` |
 | `GET /v1/models/:id` | single model or `404 model_not_found` (Anthropic model object with `anthropic-version`) |
 | `ALL /v1`, `ALL /v1/*` | authenticated catch-all for unknown endpoints (see § Auth) |
@@ -328,8 +346,13 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
    `max_retries × request_timeout_ms` plus the body reads: an operator who needs a hard ceiling lowers one
    of those two settings.
    A timed-out provider is logged as a real attempt, put into cooldown and failed over like any other
-   retryable failure; the aggregated `504 upstream_timeout` is only returned after every candidate is
-   exhausted, and the log row/attempts are attributed to the provider that timed out. Any terminal
+   retryable failure (each attempt has its own abort/timeout state, so one timeout or error-body timeout does
+   not stop the next candidate; error-body timeouts are classified as timeout failures). The aggregated
+   `504 upstream_timeout` is only returned after every candidate timed out, and the log row/attempts are
+   attributed to the provider that timed out. A provider skipped because it is at `maxConcurrency` does not
+   consume an attempt/retry-budget slot and no `request_attempts` row is written for it; when every candidate
+   is busy the response is `503` code `provider_busy` with `attempts=0`. The in-flight bulkhead guard stays
+   held until the buffered body or SSE stream completes, not just until headers arrive. Any terminal
    failure reached after at least one real upstream call is attributed to the last attempted provider
    (`provider_id`/`provider_name` in the log row plus the `x-opencode-router-*` headers below); only
    pre-attempt rejections carry the request id alone. A client that disconnects while the upstream body is
@@ -370,7 +393,8 @@ No enabled provider, or zero enabled models → `503` `api_error` code `no_provi
     `upstream_response_max_bytes` while being read (a declared oversized `content-length` is refused before the
     first byte).
     A failure that happens before any upstream header/body byte is written to the client (including a failed
-    write of the response head) is answered `502 response_write_failed`, never with the upstream `2xx` status.
+    write of the response head, buffered or streaming) is answered `502 response_write_failed`, never with the
+    upstream `2xx` status; buffered success is logged only after the head is written successfully.
 11. A request that exceeds `BODY_LIMIT` is rejected with `413`, code `payload_too_large` (framework-internal
     error text is never exposed).
 12. A known `/v1/*` path called with an unsupported method answers `405` with an `Allow` header listing the
@@ -406,15 +430,19 @@ surfaces, and the row is written with `surface = 'embeddings'`. The upstream cal
 forwarded byte-for-byte (no reasoning normalization applies, because embeddings has no reasoning concept).
 
 The surface is **buffered-only**: the gateway never negotiates SSE for it. An upstream `2xx` whose body is
-`text/event-stream` (or that carries no readable JSON body) is the documented **retryable**
+`text/event-stream` (or that carries no readable JSON body after `x_opencode` stripping) is the documented **retryable**
 `502 upstream_unexpected_stream`, so the request fails over to the next provider instead of handing the SDK a
 stream it cannot parse. Usage is read from `usage.prompt_tokens` → `input_tokens` and `usage.total_tokens` →
 `total_tokens`; there are no completion tokens, so `output_tokens` stays `0` (as do the reasoning/cached
 columns unless the provider reports them).
+The same unreadable-JSON validation applies to every buffered JSON proxy surface, not only embeddings.
 
 ### 2.2 Rotation (round-robin + failover)
-- `rotation_strategy` selects the order: `round-robin` (default, in-memory cursor advanced per request),
-  `priority` (stable `priority` asc then `created_at` asc, cursor unused) or `random` (shuffled candidates).
+- `rotation_strategy` selects the order: `round-robin` (default, in-memory cursor advanced per request; provider
+  `weight` 1..100 normalizes the cursor slots so higher-weight providers are selected proportionally while
+  equal weights keep plain round-robin), `priority` (stable `priority` asc then `created_at` asc, cursor unused),
+  `random` (weighted shuffle when weights differ; uniform shuffle when equal) or `health` (success rate desc,
+  then higher `weight`, then lower latency, then `priority`).
 - Candidate set: enabled providers, ordered by `priority` asc then `created_at` asc.
 - Maintain an in-memory round-robin cursor; each request starts at the next provider (round-robin only).
 - Skip providers whose `cooldown_until > now`.
@@ -464,6 +492,18 @@ columns unless the provider reports them).
 - Increment/decrement `incActiveRequests()/decActiveRequests()` once around the whole client request, for
   every gateway route (`GET /v1/models*` and pre-attempt rejections included), so the dashboard's
   active-request counter matches the requests actually in flight.
+
+### 2.2a Exact-match response cache (opt-in)
+When `response_cache_enabled=true` (default `false`), buffered non-streaming JSON proxy responses are cached
+in memory keyed by `method + path/query + trimmed model + normalized request body` SHA-256, bounded by
+`response_cache_max_entries` (default `256`, LRU) and `response_cache_ttl_ms` (default `60000`). The cache is
+bypassed for streaming requests, count-tokens/multipart routes, `Cache-Control: no-store` requests, error
+responses, and when TTL/max entries are zero. A hit returns the stored status/body/headers with a fresh
+`x-opencode-router-request-id`, `x-opencode-router-cache: hit`, `x-opencode-router-attempts: 0`, the cached
+provider attribution, and writes exactly one `ok=true` log row (`attempts=0`, `ttfb_ms=0`, cached usage); it
+does not contact an upstream. Cache hits increment the process metric
+`opencode_router_response_cache_hits_total`. Entries are evicted on TTL expiry, LRU capacity, or settings
+reload; failed/error responses are never cached.
 
 ### 2.3 Reasoning effort normalization
 - chat: `body.reasoning_effort`
@@ -557,6 +597,8 @@ the OpenAI (`chat`) surface — with:
 `provider_id`/`provider_name` (winning provider), `model`, `surface` (`chat`/`responses`/`messages`/
 `embeddings`), `stream`, `status`, `ok`,
 `error_code`, `error_message`, `latency_ms`, `ttfb_ms`, token fields, `attempts`, `client_ip`, `user_agent`.
+Cached responses log the cached provider and usage with `attempts=0` and `ttfb_ms=0`; the response carries
+`x-opencode-router-cache: hit`.
 Emit `ctx.events.emitRequestStart(...)` right after auth and `ctx.events.emitRequestEnd({log})` at the end.
 Event emission is guarded centrally in `EventBus`: each listener runs in its own try/catch and a throwing
 dashboard/SSE listener is logged as a warning without preventing later listeners or failing the caller. The
@@ -713,12 +755,13 @@ errors are masked as `invalid_request` where the admin scope owns them.
 - `GET /admin/api/activity?limit=20` → merged recent log rows + provider state changes. `limit` is validated
   like the logs route (`1..500`; a non-integer or out-of-range value is `400 invalid_request`).
 - `GET /admin/api/diagnostics` → self-check report:
-  `{scheduler:{running,lastSyncAt,lastSyncError,nextSyncInMs,lastRecoveryAt},
+  `{scheduler:{running,lastSyncAt,lastSyncError,nextSyncInMs,lastRecoveryAt,lastBackupAt,lastBackupError},
   storage:{dbPath,walSizeBytes,dbSizeBytes,busyTimeoutMs,logRows,attemptRows,sessionRows,oldestLogTs},
   checks:[{id,status:'ok'|'warn'|'fail',detail}]}`. Check ids: `password.default` (warn while the shipped
   literal `123456` is in use — a custom `DASHBOARD_PASSWORD` bootstrap is not flagged), `providers.enabled`,
   `keys.active`, `models.enabled`, `version.schema`
-  (`PRAGMA user_version` vs `SCHEMA_VERSION` **and** the presence of every expected table; a `user_version`
+  (`PRAGMA user_version` vs `SCHEMA_VERSION` **and** the presence of every expected table, including
+  `schema_meta`, `request_logs_archive`, `api_key_usage` and `request_attempts`; a `user_version`
   **newer** than this build is reported as the mismatch, because the data file was written by a newer
   release), `clock.skew` (newest log/audit timestamp more than 60 s in
   the future) and `providers.cooldown`. `scheduler.nextSyncInMs` is `null` when the scheduler is stopped or
@@ -799,16 +842,19 @@ errors are masked as `invalid_request` where the admin scope owns them.
   become `null`), and capabilities/reasoning are salvaged into canonical, re-importable values.
 
 **API keys**
-- `GET /admin/api/keys` → `{keys:[{id,name,prefix,suffix,enabled,requestCount,lastUsedAt,createdAt,revokedAt,rateLimitRpm,allowedModels,expiresAt}]}`; `expiresAt` is epoch ms or `null` (never expires).
-- `POST /admin/api/keys {name, rateLimitRpm?, allowedModels?, expiresAt?}` → `{key, plaintext}` — plaintext returned
+- `GET /admin/api/keys` → `{keys:[{id,name,prefix,suffix,enabled,requestCount,lastUsedAt,createdAt,revokedAt,rateLimitRpm,allowedModels,allowedCidrs,allowedSurfaces,expiresAt,...quota limits/usage}]}`; `expiresAt` is epoch ms or `null` (never expires).
+- `POST /admin/api/keys {name, rateLimitRpm?, allowedModels?, allowedCidrs?, allowedSurfaces?, expiresAt?, dailyRequestLimit?, dailyTokenLimit?, monthlyTokenLimit?}` → `{key, plaintext}` — plaintext returned
   **once** (`name` ≤ 120 characters). `rateLimitRpm` is an integer `0`…`100000` (`0` = unlimited) and
   `allowedModels` is an array of at most 200 non-empty exact model ids of at most 200 characters each with no
-  control characters and with duplicates collapsed; an empty array means every model. Invalid values are
+  control characters and with duplicates collapsed; an empty array means every model. `allowedCidrs` is an
+  array of at most 64 IP/CIDR strings of at most 64 characters (bare IPs canonicalize to `/32` or `/128`,
+  duplicates collapse; empty = any client) and `allowedSurfaces` is an array of at most 8 distinct values
+  from `chat`, `responses`, `messages`, `embeddings`, `models` (empty = all). Invalid values are
   `400 invalid_request` and are never echoed back. Defaults: `rateLimitRpm: 0`, `allowedModels: []`,
   `expiresAt: null`. `expiresAt` accepts an ISO timestamp or epoch milliseconds and must be in the future on
   create/update (`null`/omitted = never expires); malformed, non-finite or past values are `400`.
-- `PATCH /admin/api/keys/:id {name?, enabled?, rateLimitRpm?, allowedModels?, expiresAt?}` → `{key}`. An omitted field
-  keeps its stored value; `allowedModels: []` clears the allowlist (back to every model) and `expiresAt: null`
+- `PATCH /admin/api/keys/:id {name?, enabled?, rateLimitRpm?, allowedModels?, allowedCidrs?, allowedSurfaces?, expiresAt?, quota limits?}` → `{key}`. An omitted field
+  keeps its stored value; `allowedModels: []`/`allowedCidrs: []`/`allowedSurfaces: []` clear the corresponding allowlist and `expiresAt: null`
   clears expiry. Setting `enabled: true` on a revoked key is `409 key_revoked` (a revoked key can never
   authenticate again); create a new key instead.
 - `POST /admin/api/keys/:id/revoke` → `{key}` (sets `revokedAt`, disables).
@@ -830,14 +876,20 @@ errors are masked as `invalid_request` where the admin scope owns them.
 - `DELETE /admin/api/logs` → `{ok:true, removed}`; `POST /admin/api/logs/prune {days}` → `{removed}`.
   `days` is a strict integer `1..3650`: fractional values, `"1e2"` and partial strings are `400`, not
   truncated.
-- `GET /admin/api/logs/export?format=json|csv` → file download of the current filter. Exports are capped at
-  500 rows; when the cap truncates the result the response carries `X-Export-Truncated`. CSV cells starting
-  with a formula trigger (`=`, `+`, `-`, `@`, tab, CR) are prefixed with `'` before quoting. A repeated
-  `format` parameter is `400 invalid_request` (same repeated-query rule as the other filters).
+- `GET /admin/api/logs/export?format=json|csv|ndjson` → file download of the current filter. `json` and
+  `csv` are capped at 500 rows; when the cap truncates the result the response carries
+  `X-Export-Truncated`. CSV cells starting with a formula trigger (`=`, `+`, `-`, `@`, tab, CR) are
+  prefixed with `'` before quoting. `ndjson` streams every matching row without the 500-row cap:
+  `content-type: application/x-ndjson; charset=utf-8`, `content-disposition: attachment;
+  filename="opencode-router-logs-<stamp>.ndjson"`, `cache-control: no-store`, one JSON log object per
+  line, read in 500-row pages until the filter is exhausted (a page read error ends the stream); it
+  carries no `X-Export-Truncated` header and audits `log.export` with `format=ndjson streaming`.
+  A repeated `format` parameter is `400 invalid_request` (same repeated-query rule as the other filters).
 
 **Settings**
 - `GET /admin/api/settings` → `{settings, passwordSet, sessions:[{id,createdAt,expiresAt,lastSeenAt,clientIp,userAgent,current}], dbPath, dataDir, version, uptimeMs, counts}`
   (`sessions` lists at most the 50 newest sessions; `passwordSet` reports whether a dashboard password hash exists).
+  The response also includes `scheduler` (`{running,lastSyncAt,lastSyncError,nextSyncInMs,lastRecoveryAt,lastBackupAt,lastBackupError}`).
   `counts` is the documented dashboard contract — exactly `{providers, models, modelsEnabled, keys, logs,
   sessions, audit}`: every provider/model row, the enabled-model count, every gateway key row, every
   `request_logs` row, the number of **unexpired** session rows (`countActiveSessions()`, not the 50-row page)
@@ -847,7 +899,10 @@ errors are masked as `invalid_request` where the admin scope owns them.
   inherited object properties such as `constructor` included — are reported as `ignored`;
   `log_store_bodies` no longer exists and is also reported as `ignored`. Ranges include
   `audit_retention_days` 1..3650, `stream_idle_timeout_ms` 1000..3600000 and
-  `upstream_response_max_bytes` exactly `0` or 1024..1073741824; `upstream_user_agent` rejects
+  `upstream_response_max_bytes` exactly `0` or 1024..1073741824; `response_cache_ttl_ms` 1000..86400000,
+  `response_cache_max_entries` 1..10000, `backup_interval_ms` 60000..2592000000, `backup_keep` 1..100,
+  `alert_error_rate_threshold_percent` 0..100; boolean settings `response_cache_enabled`,
+  `auto_backup_enabled`, `alert_event_quota`, `alert_event_rate_limit`; `upstream_user_agent` rejects
   control characters. Integer settings use strict parsing: fractions, `"1e2"`, partial strings and unsafe
   values are `400` instead of being truncated. The route body is capped at 64 KiB; a patch with more than
   128 entries, or more than 32 unknown/ignored keys (or over 1024 ignored-key characters total), is
@@ -869,10 +924,16 @@ errors are masked as `invalid_request` where the admin scope owns them.
   `mode` option only applies when the file is created. Gateway key hashes are sha256 of the plaintext, so
   existing keys keep working.
 - `POST /admin/api/alerts/test` → `{ok:true}` sends a signed test payload to the configured alert webhook;
-  `400 invalid_request` when no webhook URL is configured. Webhook settings are `alert_webhook_url`,
-  `alert_webhook_secret` and `alert_min_severity`; payloads contain sanitized metadata only and are
-  HMAC-SHA256 signed in `x-opencode-router-signature` when a secret is set. The GET settings view never
-  returns the webhook secret, only `alertWebhookSecretSet`.
+  `400 invalid_request` when no webhook URL is configured; a transport failure or non-2xx delivery answer is
+  `502 alert_delivery_failed` and is audited as `alerts.test.failed`. Webhook settings are `alert_webhook_url`,
+  `alert_webhook_secret`, `alert_min_severity`, `alert_event_quota`, `alert_event_rate_limit` and
+  `alert_error_rate_threshold_percent`; the URL passes the DNS-resolved SSRF guard on save and again before
+  delivery. Payloads contain sanitized metadata only and are HMAC-SHA256 signed in
+  `x-opencode-router-signature` when a secret is set. Events: provider state changes/all-providers-failed
+  (existing), `key.quota.exhausted` (gated by `alert_event_quota`, severity error), `key.rate_limited` and
+  `provider.rate_limited` (gated by `alert_event_rate_limit`, severity warn), and `request.error_rate` when the
+  rolling 5-minute error rate strictly exceeds `alert_error_rate_threshold_percent` (`0` disables; 60s dedupe).
+  The GET settings view never returns the webhook secret, only `alertWebhookSecretSet`.
 - `GET /admin/api/audit?limit&offset&action&actor&since&until` → `{items, total, limit, offset}`.
   `limit` is `1..500` (default `100`) and `offset` `0..1000000` (default `0`), both strict integers; a repeated
   filter parameter or an out-of-range value is `400 invalid_request`. `action` is a literal **prefix** match
@@ -894,13 +955,14 @@ errors are masked as `invalid_request` where the admin scope owns them.
   all **known** settings (`DEFAULT_SETTINGS_ENTRIES` + the two internal model-sync keys) **including
   `dashboard_password_hash`**, every provider (with its plaintext `apiKey`), every
   model and every gateway key row (with `keyHash`, since the plaintext exists only at creation, plus
-  `rateLimitRpm`, `allowedModels` and `expiresAt`). Request
+  `rateLimitRpm`, `allowedModels`, `allowedCidrs`, `allowedSurfaces`, quota limits and `expiresAt`). Request
   logs, audit rows and sessions are never exported. Requires a valid dashboard session and the password
   again (`401 invalid_password` otherwise); after 10 wrong passwords in 5 minutes one session gets
   `429 too_many_attempts` (with `Retry-After`) on both transfer routes, so the endpoints cannot be used as a
   password oracle; the bucket is the same per-session limiter `POST /admin/api/settings/password` uses and a
   success clears it; the action is audited as `settings.export`.
-  With `encrypt:true` the response is an AES-256-GCM envelope
+  Encryption is the default: omitting `encrypt` (or `encrypt:true`) returns an AES-256-GCM envelope; only an
+  explicit `encrypt:false` returns the plaintext snapshot. The envelope is
   `{kind:'opencode-router.settings.encrypted', version:1, kdf:{name:'scrypt',N,r,p,salt}, cipher:'aes-256-gcm', iv, tag, data}`
   whose key is derived from the dashboard password; `import` accepts either the plain snapshot or this
   envelope (decrypting it with the supplied password) and rejects tampering/wrong passwords with 400.
@@ -932,7 +994,8 @@ errors are masked as `invalid_request` where the admin scope owns them.
   `baseUrl` http(s) without userinfo and ≤ 2000 chars, provider `id` ≤ 64 / `name` ≤ 120,
   `priority` an integer `0`…`10000`, model `id`/`name` ≤ 200, key `name` ≤ 120 and the key request
   budget/allowlist (`rateLimitRpm` `0`…`100000`, `allowedModels` ≤ 200 exact ids — so an exported snapshot always
-  re-imports and nothing is more permissive), and imported numeric fields
+  re-imports and nothing is more permissive), key restrictions (`allowedCidrs` ≤ 64, `allowedSurfaces` ≤ 8 from
+  the canonical surface list), and imported numeric fields
   must be non-negative integers — a fractional or present-but-unparsable value is a `400` (absent/`null` is
   still allowed). An exported snapshot therefore always re-imports, and no import path is more permissive than
   the route it mirrors; a snapshot written before generation 3 may omit the two key-limit fields, which then
@@ -1004,6 +1067,11 @@ latencies, so the scrape interval should be ≥ 15 s.
   cooldown). Failed sync logs and provider audit details use `redactUrl` for provider URLs, so userinfo and
   query-string tokens never reach the log or audit trail;
 - purges expired sessions every 10 minutes;
+- runs a verified online SQLite backup when `auto_backup_enabled=true` (off by default), at most once per
+  `backup_interval_ms` (default 24h, clamped 60s..30d), retaining `backup_keep` (default 14, 1..100) newest
+  copies under `<dataDir>/backups` via `okr_db::backup_database` in a blocking task with an overlap guard;
+  success/failure is audited as `settings.backup` (target `auto`) and exposed as
+  `scheduler.lastBackupAt`/`lastBackupError` (and in `/admin/api/settings`);
 - never throws out of the interval callback (log warnings instead);
 - is owned by the returned handle (keep it alive until shutdown; the tasks stop on `stop()`/drop).
 
@@ -1041,6 +1109,13 @@ shell assets from `crates/okr-web/public` are copied to `web/dist` root: `favico
 `favicon.ico`) is the shortcut icon, `apple-touch-icon-v3.png` the apple-touch icon and the brand mark used
 by the sidebar and the login card. `crates/okr-web/index.html` links both explicitly and must not fall back to an
 inline data-URI icon.
+
+Static serving accepts GET/HEAD only (other methods on `/assets/*` or static paths answer `405`/`404`), rejects
+dotfiles, empty/dot-leading path segments, `CurDir`/`ParentDir`/`RootDir`, backslashes and non-regular or
+escaping symlink targets, and never serves `index.html` directly (shell paths go through the session gate).
+Assets are read asynchronously, carry an ETag derived from length+mtime (with `If-None-Match`/weak/`*` → `304`),
+`Last-Modified`, `Vary: Accept-Encoding` and a precompressed sibling `.br`/`.gz` when `Accept-Encoding` accepts
+it; `/assets/*` is `public, max-age=31536000, immutable`, root assets `max-age=3600`, and HTML shells `no-store`.
 
 Routes: `/` → always `302` to `/dashboard`, which redirects to `/login` when there is no valid session;
 `/login`; `/dashboard/overview`, `/dashboard/keys`, `/dashboard/providers`, `/dashboard/models`,
@@ -1081,7 +1156,8 @@ server-side session gate first.
   enable/disable, revoke, delete, per-key request counts, and an optional local `datetime-local` expiry
   field on create/edit (sent as epoch ms; blank clears to never-expiring). The table shows `Never`, the
   formatted expiry or an `Expired` badge, and active counts exclude expired keys. Revoked keys surface the
-  documented `409 key_revoked` instead of appearing usable.
+  documented `409 key_revoked` instead of appearing usable. Create/edit forms include `allowedCidrs` and
+  `allowedSurfaces` fields (comma/newline separated; mirrored validation limits) and a Restrictions column.
 - Providers: card/table list with status pill, cooldown countdown, latency, success/failure counters,
   add/edit modal (id, name, baseUrl, apiKey, priority, enabled), test connection, test-before-save,
   sync models, delete confirm.
@@ -1099,6 +1175,9 @@ server-side session gate first.
   JSON/CSV export (warning when the 5000-row cap truncates), system info/diagnostics (version, uptime, db
   path, counts) refreshed through the typed API with retry/error states, and a
   **Backup & restore** card that downloads/imports the JSON snapshot through a password-confirmed modal.
+  It also exposes Response cache (`response_cache_enabled/ttl_ms/max_entries`), Automatic backups
+  (`auto_backup_enabled/backup_interval_ms/backup_keep`, plus last backup time/error), and alert event toggles
+  (`alert_event_quota`, `alert_event_rate_limit`, `alert_error_rate_threshold_percent`).
 - Global: sidebar nav with active indicator, topbar with readiness pill (`Gateway ready` / `Setup needed`),
   live active-request counter, theme toggle, logout. All UI copy is English.
 - Everything must degrade gracefully when the gateway has no provider/key/model yet: prominent
@@ -1112,7 +1191,9 @@ server-side session gate first.
 - A modal **or drawer** is dismissed by a target-guarded click on the covering layer, Escape (unless `busy`) or
   the close button; a modal showing a one-time secret (a freshly created/rotated gateway key) is opened `busy`,
   so the only way out is the explicit "I copied it" action — and that action only reports success when the
-  clipboard write actually succeeded (a failed copy shows an error and keeps the dialog open).
+  clipboard write actually succeeded (or the operator explicitly ticks the saved-elsewhere fallback checkbox);
+  a failed copy shows a persistent error and keeps the dialog open. The same gate applies to the one-time
+  rotated signing-secret modal.
 - Data tables are keyboard-operable: a Logs row is clickable for pointer users and the row's details button is
   the single keyboard/AT entry point (no `role="button"`/`tabIndex` on the `<tr>`, so a row never nests
   interactive controls), charts expose their values without hover (bar/slice points are focusable and carry a
@@ -1145,7 +1226,8 @@ server-side session gate first.
   (`0` = unlimited, otherwise `1024`…`1073741824`).
 
 ### Response security headers
-`crates/okr-server/src/security.rs` applies the static header set to dashboard shell, static assets and
+The canonical implementation lives in `crates/okr-core/src/security_headers.rs`; the server and gateway
+wrappers share its single CSP hash store. `crates/okr-server/src/security.rs` applies the static header set to dashboard shell, static assets and
 `/admin/api/*` responses; `crates/okr-gateway/src/security_headers.rs` writes the same set on every `/v1/*`
 response, including buffered and streamed proxied replies, so a proxied response cannot carry a weaker header
 policy than the shell. The set is `x-content-type-options: nosniff`, `x-frame-options: DENY`,
@@ -1158,41 +1240,50 @@ bundle; there is no `'unsafe-eval'` and no remote origin. The server refreshes t
 hashes when the dashboard shell is read/changed. `/admin/api/*` responses also carry `cache-control: no-store`;
 the SSE `/admin/api/events` route writes its own transport headers and is unaffected.
 
-### Operational extensions (schema generation 5)
+### Operational extensions (schema generation 6)
 
 - **Key quotas and usage**: `api_keys` carries `daily_request_limit`, `daily_token_limit` and
   `monthly_token_limit` (`0` = unlimited). Requests and tokens are accumulated per UTC day/month in
   `api_key_usage`; pre-auth rejects exhausted request/token quotas with `429 quota_exceeded` and a
   `Retry-After` until the period resets. `GET /admin/api/keys` includes current `usage.day`/`usage.month`.
+  Key `allowed_cidrs`/`allowed_surfaces` restrictions are enforced pre-body as documented in § Auth.
 - **Long-window analytics**: retention archives raw rows into `request_logs_archive` before deleting them;
   `request_logs_all` unions raw + archive for stats so 7d/30d windows survive the 3-day raw retention.
   `rollup_retention_days` (default 90) bounds the archive. When the runtime SQLite provides FTS5, an optional
   index accelerates log model/provider/key/error search; runtimes without FTS5 (some Linux builds) fall back
   to LIKE without failing boot. Log export accepts `format=ndjson` for streaming pages without the 500-row cap.
 - **Gateway reliability**: provider rows support validated custom `headers`, `modelAliases`,
-  `maxConcurrency` (in-flight bulkhead, 0 = unlimited) and `weight`; rotation also supports `health`.
+  `maxConcurrency` (in-flight bulkhead held through response completion, 0 = unlimited) and `weight`
+  (honoured by round-robin/random/health ordering); rotation also supports `health`.
   `prompt_cache_key` or `x-opencode-router-sticky` pins a request to the last healthy provider for a bounded
   TTL. `request_total_timeout_ms` bounds all attempts; provider generation smoke tests use
   `/providers/:id/test-model` (and draft `/providers/test-model`) with minimal non-streaming requests.
-  Legacy `/v1/completions`, buffered `/v1/moderations` and `/v1/images/generations` are pass-throughs.
+  Legacy `/v1/completions`, buffered `/v1/moderations`, `/v1/images/generations` and audio
+  speech/transcriptions/translations are pass-throughs. An opt-in exact-match response cache is documented in
+  §2.2a (`response_cache_*` settings, `x-opencode-router-cache: hit`, cache-hit Prometheus counter).
 - **Observability and operations**: upstream `x-request-id`/`request-id` values are persisted on attempts and
   request logs (CSV includes `upstreamRequestId`); `/metrics` adds process-lifetime request/token/attempt
-  counters and a request-duration histogram; `/ready` reports readiness/draining. Provider transitions and
-  all-providers-failed events can call an opt-in HMAC-signed webhook (`alert_webhook_url`,
-  `alert_webhook_secret`, `alert_min_severity`); `POST /admin/api/alerts/test` sends a test payload.
-- **Backup/restore**: `POST /admin/api/settings/export {password, encrypt:true}` emits an AES-256-GCM
-  envelope whose scrypt-derived key comes from the dashboard password; import decrypts it. Export refuses
+  counters, the response-cache hit counter and a request-duration histogram; `/ready` reports readiness/draining.
+  Provider transitions, all-providers-failed, key quota/rate-limit, provider 429 and rolling request-error-rate
+  events can call an opt-in HMAC-signed webhook (`alert_webhook_url`, `alert_webhook_secret`,
+  `alert_min_severity`, event toggles/threshold); `POST /admin/api/alerts/test` sends a test payload and
+  reports delivery failures (`502 alert_delivery_failed`).
+- **Backup/restore**: `POST /admin/api/settings/export {password, encrypt?}` encrypts by default into an
+  AES-256-GCM envelope whose scrypt-derived key comes from the dashboard password (explicit `encrypt:false`
+  is the plaintext opt-out); import decrypts it. Export refuses
   snapshots over the import count/16 MiB caps with `413 payload_too_large`. `cargo xtask backup` (or
-  `okr-tools backup` in the container) runs `VACUUM INTO` + `PRAGMA integrity_check`, prints size/SHA-256
-  and keeps the newest 14 copies.
+  `okr-tools backup` in the container) runs `VACUUM INTO` a `.db.tmp` file, `PRAGMA integrity_check`,
+  streaming SHA-256, then an atomic rename to the final `.db` name (a failed step removes the temp file;
+  rotation ignores temps), prints size/SHA-256 and keeps the newest 14 copies. The scheduler can run the same
+  verified backup automatically (`auto_backup_enabled`/`backup_interval_ms`/`backup_keep`).
 - **CI supply chain**: external GitHub Actions are pinned to full commit SHAs (enforced by
   `cargo xtask check-workflows`), `Cargo.lock` is committed, the publish workflow runs the full
   `cargo xtask verify` gate on the tagged commit before pushing, and the optional `Browser UI smoke` job runs
   the screenshot harness only on manual dispatch.
 
 ## 5. Verification requirements
-- `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` clean; `cargo test` green
-  (workspace unit/integration suite; `cargo test -p okr-web` covers the dashboard crate).
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` clean;
+  `cargo test --workspace` green (including the dashboard crate `okr-web`).
   `cargo xtask build` produces `target/release/okr`, `target/release/okr-tools` and `web/dist/`.
 - `cargo run -p okr-server` (or `target/release/okr`) starts on 20125; `GET /health` → `{status:'ok'}` with a real
   `uptimeMs`; `GET /` always `302`-redirects to `/dashboard`; `/dashboard` without a session `302`s to
@@ -1203,7 +1294,9 @@ the SSE `/admin/api/events` route writes its own transport headers and is unaffe
   (`cargo xtask build` or `cargo build -p okr-server`); a missing binary exits 1 with a build hint unless
   `--skip-if-missing` or `E2E_SKIP_MISSING_BINARY=1` makes it print SKIP and exit 0. The harness checks 148
   named checks with a completeness floor (`MIN_E2E_CHECKS`); `--filter <substr>` is a debugging aid that
-  disables the floor. Every fixed-port override (`E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT`/`E2E_ALT_PORT`)
+  disables the floor. `E2E_ALT_PORT` pins the auxiliary servers used by the SSRF, brute-force and
+  secondary-server scenarios; boot-failure checks always use a free ephemeral port. Every fixed-port
+  override (`E2E_PORT`/`E2E_MOCK_A_PORT`/`E2E_MOCK_B_PORT`/`E2E_ALT_PORT`)
   is validated as a digits-only port, so a non-numeric value fails with a message naming the knob instead of
   booting a server on `NaN`; the same validated parser covers `LIVE_PORT`, `MOCK_PORT` and the screenshot
   `--port`/`--mockPort`/`--cdpPort` flags (digits only, naming the bad knob). Every spawned server runs from its
@@ -1224,8 +1317,9 @@ the SSE `/admin/api/events` route writes its own transport headers and is unaffe
   forwarded `content-encoding`, and the security headers on buffered **and** streamed proxied replies are
   covered too. Every HTTP call goes through a helper that applies `E2E_REQUEST_TIMEOUT_MS` (default `30000`) so
   a wedged server fails with the phase and URL instead of stalling until the CI timeout; the long-lived SSE
-  feeds opt out of the deadline. The harness installs its own idempotent `SIGINT`/`SIGTERM` teardown, so a
-  killed run never leaves the server or the mock upstreams holding the fixed ports.
+  feeds opt out of the deadline. The harness installs its own idempotent `SIGINT`/`SIGTERM` teardown: a
+  signal during setup or the run calls `Harness::shutdown` before exiting (code 130), so a killed run
+  never leaves the server or the mock upstreams holding the fixed ports.
 - Tooling checks: `cargo xtask check-docs` diffs every server env var read in `crates/okr-core/src/config.rs`,
   the registered routes (method included: a documented `GET` never matches a registered `POST`) and the
   default settings keys *and literal values* (`crates/okr-core/src/settings.rs`) against this file and
@@ -1254,9 +1348,11 @@ the SSE `/admin/api/events` route writes its own transport headers and is unaffe
   `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer in `PR_BODY`, and a missing/empty body is treated as no footer
   (matching the squash-commit body linted on `main`).
   `cargo xtask screenshots --strict` runs the headless-Chrome UI check and fails instead of skipping when Chrome
-  is missing (`CHROME_PATH` overrides the binary); without `--strict` it prints SKIP and exits 0.
-- `cargo xtask verify` runs `fmt`, `clippy`, `test`, `check-docs`, `check-env-example`, `self-test-docs`,
-  `self-test-commits`, `lint-commits`, `build`, `smoke` and `e2e` in order, stopping at the first failure
+  is missing (`CHROME_PATH` overrides the binary and is validated like the default: a regular executable
+  that answers `--version` as a Chromium browser); without `--strict` it prints SKIP and exits 0.
+- `cargo xtask verify` runs `fmt`, `clippy`, `test`, `check-docs`, `check-env-example`, `check-workflows`,
+  `self-test-docs`, `self-test-commits`, `lint-commits`, `build`, `smoke` and `e2e` in order, stopping at the first failure
+  (`clippy` and `test` cover the whole workspace with `--workspace`, including `okr-web`)
   (`--fast` skips `build` and `e2e`; `smoke` stays in the fast gate and prints SKIP when the `okr` binary is
   absent, and `--fast` skips it with a logged reason when the binary is older than `Cargo.toml`, `Cargo.lock`,
   `rust-toolchain.toml` or any `crates/**/*.rs` or `Cargo.toml`; a missing binary still prints SKIP). It is the
@@ -1280,7 +1376,10 @@ the SSE `/admin/api/events` route writes its own transport headers and is unaffe
   and `cargo xtask smoke` to catch process-spawning, CRLF and signal-handling failures a Linux-only CI cannot
   see. No Node.js or pnpm is installed in CI.
 - `cargo xtask live-check` applies `LIVE_REQUEST_TIMEOUT_MS` (default `60000`) to every request, so a wedged
-  real provider cannot hang the smoke check; an upstream `429` reports SKIP instead of failing.
+  real provider cannot hang the smoke check; an upstream `429` reports SKIP instead of failing. It refuses
+  to start when `LIVE_PORT` is already bound and fails fast (with the child's output tail) when the
+  spawned server exits before `/health`; `screenshots` applies the same port-free check and
+  child-liveness-aware readiness to its `--port`, `--mockPort` and `--cdpPort` children.
 - CI also runs a non-required `Docker image` job: it validates `docker-compose.yml` with
   `docker compose config -q`, builds the shipped `Dockerfile` and boots a container against a throw-away
   volume, asserting `/health` returns `"status":"ok"`, `/dashboard` answers `302` to `/login`, and the image
@@ -1345,9 +1444,9 @@ the SSE `/admin/api/events` route writes its own transport headers and is unaffe
   (`["CMD", "/usr/local/bin/okr", "healthcheck"]`), and documented optional environment variables
   (`DASHBOARD_PASSWORD`, `ROUTER_SECRET`, `TRUST_PROXY`, `PUBLIC_URL`, `PROVIDER_ALLOW_PRIVATE_HOSTS`,
   `GATEWAY_CORS_ORIGINS`, `METRICS_TOKEN`); `NODE_ENV` is pinned to `production`.
-- `.dockerignore` keeps the build context minimal and secret-free: `node_modules`, `dist`, `web/dist`,
-  `target`, `data`, `tmp`, `.git`, `.env*` (except `.env.example`), database files, logs, coverage and docs
-  are never sent to the daemon.
+- `.dockerignore` keeps the build context minimal and secret-free: `dist`, `web/dist`, `target`, `data`,
+  `tmp`, `.git`, `.env*` (except `.env.example`), database files, logs, coverage, tests and docs are
+  never sent to the daemon.
 - Published images reuse the same `Dockerfile` and carry the OCI source/revision/version/license labels; the
   released tags are `<namespace>/opencode-router:<version>` and, for the highest stable release,
   `<namespace>/opencode-router:latest`.

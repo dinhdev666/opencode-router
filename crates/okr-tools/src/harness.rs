@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Every env key the server reads (the documented server variables stripped from harness children).
@@ -103,6 +104,76 @@ pub fn free_loopback_port() -> std::io::Result<u16> {
     Ok(port)
 }
 
+/// Fails when a fixed loopback port is already bound, naming the knob to override.
+pub fn assert_port_free(port: u16, knob: &str) -> Result<(), String> {
+    match std::net::TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(_) => Err(format!(
+            "port {port} is already in use; stop that process or override {knob}"
+        )),
+    }
+}
+
+/// Captured stdout/stderr of a spawned child, tailed on boot failures.
+#[derive(Clone)]
+pub struct ChildLogs {
+    buf: Arc<Mutex<String>>,
+}
+
+impl ChildLogs {
+    /// Takes the child's piped stdout/stderr and starts draining them.
+    pub fn attach(child: &mut tokio::process::Child) -> Self {
+        let logs = Self {
+            buf: Arc::new(Mutex::new(String::new())),
+        };
+        if let Some(stdout) = child.stdout.take() {
+            logs.spawn_reader(stdout);
+        }
+        if let Some(stderr) = child.stderr.take() {
+            logs.spawn_reader(stderr);
+        }
+        logs
+    }
+
+    fn spawn_reader<R>(&self, mut reader: R)
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        let buf = self.buf.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut buf) = buf.lock() {
+                            buf.push_str(&text);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Last `limit` bytes, walked back to a UTF-8 character boundary.
+    pub fn tail(&self, limit: usize) -> String {
+        let text = self.buf.lock().map(|buf| buf.clone()).unwrap_or_default();
+        if text.len() <= limit {
+            return text;
+        }
+        let mut start = text.len() - limit;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        text[start..].to_string()
+    }
+}
+
 /// Candidate binary under the workspace target directory (release first).
 pub fn find_binary(root: &Path, name: &str) -> Option<PathBuf> {
     let exe = if cfg!(windows) {
@@ -190,22 +261,31 @@ pub async fn stop_child(child: &mut tokio::process::Child, grace_ms: u64) {
     let _ = child.wait().await;
 }
 
-/// Polls an HTTP URL until it answers 2xx or the deadline expires.
+/// Polls an HTTP URL until it answers 2xx, failing fast if the child exits first.
 pub async fn wait_for_http_ok(
     client: &reqwest::Client,
     url: &str,
+    child: &mut tokio::process::Child,
+    logs: &ChildLogs,
     timeout: std::time::Duration,
     poll_ms: u64,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "child exited (code={:?}) before {url} was ready\n{}",
+                status.code(),
+                logs.tail(2_000)
+            ));
+        }
         if let Ok(response) = client.get(url).send().await {
             if response.status().is_success() {
                 return Ok(());
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!("{url} not ready"));
+            return Err(format!("{url} not ready\n{}", logs.tail(2_000)));
         }
         sleep_ms(poll_ms).await;
     }
@@ -255,5 +335,24 @@ mod tests {
         assert!(path.exists());
         drop(dir);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn assert_port_free_rejects_a_bound_port() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let err = assert_port_free(port, "LIVE_PORT").unwrap_err();
+        assert!(err.contains(&format!("port {port} is already in use")));
+        assert!(err.contains("LIVE_PORT"));
+    }
+
+    #[test]
+    fn child_logs_tail_is_char_boundary_safe() {
+        let logs = ChildLogs {
+            buf: Arc::new(Mutex::new("khởi động thất bại — 失敗".to_string())),
+        };
+        let tail = logs.tail(4);
+        assert!(tail.chars().count() <= 4);
+        assert!(tail.ends_with('敗'));
     }
 }

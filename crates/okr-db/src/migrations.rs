@@ -39,6 +39,11 @@ const API_KEY_COLUMNS: &[(&str, &str)] = &[
         "monthly_token_limit",
         "monthly_token_limit INTEGER NOT NULL DEFAULT 0",
     ),
+    ("allowed_cidrs", "allowed_cidrs TEXT NOT NULL DEFAULT '[]'"),
+    (
+        "allowed_surfaces",
+        "allowed_surfaces TEXT NOT NULL DEFAULT '[]'",
+    ),
 ];
 
 const PROVIDER_COLUMNS: &[(&str, &str)] = &[
@@ -161,19 +166,47 @@ fn initialize(
     migrate_api_key_columns(&conn)?;
     ensure_column(&conn, "request_logs", "upstream_request_id", "TEXT")?;
     ensure_column(&conn, "request_attempts", "upstream_request_id", "TEXT")?;
+    ensure_column(&conn, "request_logs_archive", "upstream_request_id", "TEXT")?;
     for (name, definition) in PROVIDER_COLUMNS {
         ensure_column(&conn, "providers", name, definition)?;
     }
+    // Recreate the union view so upgraded databases gain the archived correlation id
+    // and deduplicate legacy rows that were archived but not yet deleted.
+    conn.execute_batch(
+        "DROP VIEW IF EXISTS request_logs_all;
+         CREATE VIEW request_logs_all AS
+           SELECT id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream,
+                  status, ok, error_code, error_message, latency_ms, ttfb_ms, input_tokens,
+                  output_tokens, total_tokens, reasoning_tokens, cached_tokens, attempts, client_ip, user_agent,
+                  upstream_request_id
+           FROM request_logs
+           UNION
+           SELECT id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream,
+                  status, ok, error_code, error_message, latency_ms, ttfb_ms, input_tokens,
+                  output_tokens, total_tokens, reasoning_tokens, cached_tokens, attempts, client_ip, user_agent,
+                  upstream_request_id
+           FROM request_logs_archive;",
+    )?;
     let current = schema_user_version(&conn);
     if current.is_none_or(|version| version < SCHEMA_VERSION) {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
-    let secret = resolve_secret(data_dir, configured_secret)?;
-    Ok(Opened {
-        conn,
-        secret,
-        log_fts,
-    })
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let secret_result = resolve_secret(data_dir, configured_secret);
+    match secret_result {
+        Ok(secret) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(Opened {
+                conn,
+                secret,
+                log_fts,
+            })
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 /// Opens (creating if needed) the sqlite database, applies the schema and makes sure a
@@ -229,9 +262,11 @@ fn resolve_secret(data_dir: Option<&Path>, configured: &str) -> Result<String, D
         return Ok(secret);
     };
     let secret_file = data_dir.join(".secret");
+    if secret_file.exists() {
+        chmod_600(&secret_file);
+    }
     if secret.is_empty() && secret_file.exists() {
         secret = fs::read_to_string(&secret_file)?.trim().to_string();
-        chmod_600(&secret_file);
     }
     if secret.is_empty() {
         let candidate = random_hex(32);
@@ -248,7 +283,7 @@ fn resolve_secret(data_dir: Option<&Path>, configured: &str) -> Result<String, D
                     let mut existing = fs::read_to_string(&secret_file)?.trim().to_string();
                     if existing.is_empty() {
                         write_private(&secret_file, &candidate)?;
-                        existing = candidate.clone();
+                        existing = fs::read_to_string(&secret_file)?.trim().to_string();
                     }
                     Ok(existing)
                 }

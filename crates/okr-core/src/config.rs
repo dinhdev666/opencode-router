@@ -59,27 +59,62 @@ fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
     if key.is_empty() {
         return None;
     }
-    let mut value = value.trim().to_string();
-    if value.len() >= 2 {
-        let bytes = value.as_bytes();
-        if (bytes[0] == b'"' && bytes[value.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[value.len() - 1] == b'\'')
-        {
-            let quote = bytes[0] as char;
-            value = value[1..value.len() - 1].to_string();
-            if quote == '"' {
-                value = value
-                    .replace("\\n", "\n")
-                    .replace("\\r", "\r")
-                    .replace("\\t", "\t")
-                    .replace("\\\"", "\"")
-                    .replace("\\\\", "\\");
-            }
-        }
-    } else if let Some(hash) = value.find(" #") {
-        value = value[..hash].trim().to_string();
-    }
+    let raw = value.trim();
+    let value = if let Some(rest) = raw.strip_prefix('"') {
+        parse_quoted_dotenv(rest, '"').unwrap_or_else(|| raw.to_string())
+    } else if let Some(rest) = raw.strip_prefix('\'') {
+        parse_quoted_dotenv(rest, '\'').unwrap_or_else(|| raw.to_string())
+    } else {
+        strip_dotenv_comment(raw)
+    };
     Some((key.to_string(), value))
+}
+
+fn strip_dotenv_comment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
+            return raw[..index].trim_end().to_string();
+        }
+    }
+    raw.trim().to_string()
+}
+
+fn parse_quoted_dotenv(rest: &str, quote: char) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            closed = true;
+            break;
+        }
+        if quote == '"' && ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if !closed {
+        return None;
+    }
+    let trailing = chars.collect::<String>();
+    let trailing = trailing.trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return None;
+    }
+    Some(out)
 }
 
 /// Parses <cwd>/.env without overriding variables already present in the process env.
@@ -332,6 +367,11 @@ pub fn load_config() -> Result<AppConfig, String> {
         return Err(format!("PORT must be between 0 and 65535, got {port}"));
     }
     let body_limit = env_int("BODY_LIMIT", 128 * 1024 * 1024)?;
+    if body_limit <= 0 {
+        return Err(format!(
+            "BODY_LIMIT must be a positive integer, got {body_limit}"
+        ));
+    }
     let session_ttl_ms = env_int("SESSION_TTL_MS", 7 * 24 * 60 * 60 * 1000)?;
     let web_dist_dir = match env_nonempty("WEB_DIST_DIR") {
         Some(v) => resolve_from_cwd(v.trim()),
@@ -344,7 +384,7 @@ pub fn load_config() -> Result<AppConfig, String> {
         data_dir,
         db_path,
         log_level: std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
-        body_limit: body_limit.max(0) as u64,
+        body_limit: body_limit as u64,
         default_dashboard_password: env_dashboard_password(),
         secret: std::env::var("ROUTER_SECRET")
             .unwrap_or_default()
@@ -367,4 +407,31 @@ pub fn load_config() -> Result<AppConfig, String> {
 #[allow(dead_code)]
 pub fn env_map() -> HashMap<String, String> {
     std::env::vars().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_dotenv_line;
+
+    #[test]
+    fn parses_values_with_inline_comments_and_quotes() {
+        assert_eq!(
+            parse_dotenv_line("PORT=20125 # dev"),
+            Some(("PORT".into(), "20125".into()))
+        );
+        assert_eq!(
+            parse_dotenv_line("export A=\"x # y\" # note"),
+            Some(("A".into(), "x # y".into()))
+        );
+        assert_eq!(
+            parse_dotenv_line("B='raw # text' # note"),
+            Some(("B".into(), "raw # text".into()))
+        );
+        assert_eq!(parse_dotenv_line("C=a#b"), Some(("C".into(), "a#b".into())));
+        assert_eq!(
+            parse_dotenv_line("D=\"a\\n\\\"b\""),
+            Some(("D".into(), "a\n\"b".into()))
+        );
+        assert_eq!(parse_dotenv_line("# comment"), None);
+    }
 }

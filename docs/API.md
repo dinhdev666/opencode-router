@@ -20,6 +20,7 @@ Response headers:
 | `x-opencode-router-provider` | proxied/failed-attempt responses | id of the provider that served (or failed) the request |
 | `x-opencode-router-name` | proxied/failed-attempt responses | display name of that provider |
 | `x-opencode-router-attempts` | proxied/failed-attempt responses | number of upstream attempts (1 = first provider worked) |
+| `x-opencode-router-cache` | response-cache hits | `hit` when the response came from the opt-in exact-match response cache (`attempts: 0`) |
 | `retry-after` | `429 all_providers_rate_limited` | seconds to wait before retrying (min 1) |
 | `x-opencode-router-cooldown-until` | `429 all_providers_rate_limited` | epoch milliseconds when the smallest provider cooldown expires |
 
@@ -55,8 +56,11 @@ for chat/responses/embeddings, Anthropic style `{"type":"error","error":{"type",
 | 401 | `no_api_key_configured` | no usable gateway key exists (none created, or all are disabled/revoked/expired) → create one in the dashboard |
 | 401 | `invalid_api_key` | unknown, disabled or revoked key |
 | 401 | `key_expired` | the key is valid but its `expiresAt` deadline has passed (`expiresAt <= now`); the rejection still writes one Logs row. If no usable key exists at all (for example the only key expired), the active-key pre-check answers `no_api_key_configured` instead |
+| 403 | `ip_not_allowed` | the key's `allowedCidrs` allowlist does not include the resolved client IP (or the IP is unknown); no provider attempt |
+| 403 | `surface_not_allowed` | the key's `allowedSurfaces` allowlist does not include the route surface (`chat`, `responses`, `messages`, `embeddings`, `models`); no provider attempt |
 | 429 | `too_many_requests` | authentication-failure throttle: this IP sent too many rejected requests (carries `Retry-After`; no Logs row is written) |
 | 429 | `rate_limit_exceeded` | the API key exhausted its configured per-minute request budget (carries `Retry-After`; one Logs row) |
+| 429 | `quota_exceeded` | the API key exhausted its configured daily request/token or monthly token quota (carries `Retry-After`; one Logs row) |
 | 403 | `model_not_allowed` | the API key's model allowlist does not include the requested model (no provider attempt) |
 | 400 | `model_required` | request body has no `model` |
 | 400 | `invalid_stream` | `stream` is present but not a boolean (`"true"`, `1`, …) |
@@ -64,14 +68,14 @@ for chat/responses/embeddings, Anthropic style `{"type":"error","error":{"type",
 | 404 | `unknown_endpoint` | authenticated request to an unknown `/v1/*` path |
 | 405 | `method_not_allowed` | known `/v1/*` path called with an unsupported method (carries `Allow`) |
 | 413 | `payload_too_large` | request body exceeds `BODY_LIMIT` |
-| 415 | `invalid_request` | unsupported request `content-type`; the internal `FST_ERR_*` code is never exposed |
 | 503 | `no_provider_configured` | no enabled provider |
 | 503 | `no_models_configured` | model registry empty |
+| 503 | `provider_busy` | every candidate provider was at its `maxConcurrency` limit; no upstream call was made (`attempts: 0`) |
 | 429 | `all_providers_rate_limited` | every attempt hit a rate limit (carries `Retry-After`) |
 | 502 | `all_providers_failed` | every attempt failed (network/5xx) |
 | 502 | `upstream_body_failed` | a `2xx` upstream body could not be read (truncated/RST) |
 | 502 | `upstream_not_streaming` | a streaming request got a `2xx` upstream body that is not `text/event-stream`, a bodyless `2xx` (e.g. `204`), or an event stream that closed before forwarding a single frame |
-| 502 | `upstream_unexpected_stream` | a buffered request got a `2xx` upstream body that is `text/event-stream` |
+| 502 | `upstream_unexpected_stream` | a buffered request got a `2xx` upstream body that is `text/event-stream` or carries no readable JSON body (for example an HTML error page or truncated JSON) |
 | 502 | `response_write_failed` | the upstream response could not be written to the client before any byte was sent |
 | 502 | `upstream_frame_too_large` | an unterminated SSE frame exceeded the 1 MiB cap |
 | 502 | `upstream_response_too_large` | a buffered response exceeded `upstream_response_max_bytes` |
@@ -99,6 +103,15 @@ answers `429 too_many_requests` with `Retry-After` and deliberately writes **no*
 Each gateway key can also carry a per-minute request budget and a model allowlist (Dashboard → API Keys).
 A key over its budget answers `429 rate_limit_exceeded` with `Retry-After`; a model outside its allowlist
 answers `403 model_not_allowed` before any provider is contacted. Both still write exactly one Logs row.
+Keys also support `allowedCidrs` (canonical IP/CIDR list; empty = any client) and `allowedSurfaces` (subset of
+`chat`, `responses`, `messages`, `embeddings`, `models`; empty = all); audio routes map to `chat` and
+`/v1/models*` to `models`. Rejections use `403 ip_not_allowed`/`surface_not_allowed` and still write one Logs row.
+
+**Response cache.** When `response_cache_enabled=true` (Settings), buffered non-streaming JSON responses are
+cached (bounded LRU+TTL: `response_cache_max_entries`, `response_cache_ttl_ms`) by method/path/model/normalized
+body hash; streaming, count-tokens/multipart routes, `Cache-Control: no-store`, and errors bypass it. A hit
+returns the cached status/body/headers with a fresh request id, `x-opencode-router-cache: hit` and
+`x-opencode-router-attempts: 0`, does not contact an upstream, and logs one `ok=true` row with `attempts=0`.
 
 **Key expiry.** A key created or edited with `expiresAt` (ISO timestamp or epoch ms; `null`/omitted means
 never expires) is rejected once `expiresAt <= Date.now()` with `401 key_expired`, message `This API key has
@@ -333,6 +346,16 @@ Buffered JSON pass-through to the provider's moderation endpoint (no streaming n
 
 Buffered JSON pass-through to the provider's image-generation endpoint (no streaming negotiation).
 
+## `POST /v1/audio/speech`
+
+Buffered JSON pass-through to the provider's audio speech endpoint (surface `chat`).
+
+## `POST /v1/audio/transcriptions` and `POST /v1/audio/translations`
+
+Buffered raw-multipart pass-through: the request body bytes (including the multipart boundary) and request
+`content-type` are forwarded unchanged; the gateway does not JSON-parse the body, apply model allowlist
+validation or cache these routes, and logs the request with `model=null` on the `chat` surface.
+
 ## Token usage accounting
 
 Token columns are extracted from whichever surface answered and are logged independently:
@@ -391,8 +414,9 @@ longer cooldown is never shortened by a later failure.
 
 Prometheus text-format metrics are served at the root path, not under `/v1`, and are **opt-in**: set
 `METRICS_TOKEN` and scrape with `Authorization: Bearer <token>` (or `X-Metrics-Token`). Without the token the
-endpoint answers `404`; with it configured, a missing/wrong token answers `401` with `WWW-Authenticate`.
+endpoint answers `404`; when set the token must be at least 16 characters or boot aborts; with it configured,
+a missing/wrong token answers `401` with `WWW-Authenticate`.
 The payload carries process gauges, per-surface request/error/token/latency series, provider health, cooldown
 and lifetime success/failure counters, process-lifetime request/token/attempt counters, a request-duration
-histogram, registry sizes and stored row counts. Scrapes are not gateway requests
+  histogram, the response-cache hit counter (`opencode_router_response_cache_hits_total`), registry sizes and stored row counts. Scrapes are not gateway requests
 and never write a `request_logs` row; see `docs/SPEC.md` → *Metrics* for the full family list.

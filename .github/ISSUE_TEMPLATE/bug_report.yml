@@ -32,7 +32,7 @@ body:
       label: Reproduction steps
       description: Minimal steps, request payloads and configuration needed to reproduce. Say which surface you used (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) and whether streaming was on.
       placeholder: |
-        1. pnpm install && pnpm build && pnpm start
+        1. cargo xtask build && target/release/okr
         2. Providers → add provider <base URL>
         3. API Keys → create key
         4. curl -sS -X POST .../v1/chat/completions -H 'authorization: Bearer okr-...' -d '{...}'

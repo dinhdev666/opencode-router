@@ -321,6 +321,19 @@ impl Repo {
         Ok(self.get_setting(key)?.as_deref() == Some("true"))
     }
 
+    /// Returns only the persisted value from the `settings` table, without default fallback.
+    pub fn get_stored_setting(&self, key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.lock();
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?",
+                params![key],
+                |row| Ok(col_string(row, "value")),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
     pub fn get_int(&self, key: &str, fallback: i64) -> Result<i64, DbError> {
         let Some(raw) = self.get_setting(key)? else {
             return Ok(fallback);
@@ -470,8 +483,10 @@ impl Repo {
 
             for key in &data.api_keys {
                 let allowed = serde_json::to_string(&key.allowed_models)?;
+                let allowed_cidrs = serde_json::to_string(&key.allowed_cidrs)?;
+                let allowed_surfaces = serde_json::to_string(&key.allowed_surfaces)?;
                 conn.execute(
-                    "INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count,\n           last_used_at, created_at, revoked_at, rate_limit_rpm, allowed_models, expires_at,\n           daily_request_limit, daily_token_limit, monthly_token_limit)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, enabled, request_count,\n           last_used_at, created_at, revoked_at, rate_limit_rpm, allowed_models, expires_at,\n           daily_request_limit, daily_token_limit, monthly_token_limit, allowed_cidrs, allowed_surfaces)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         key.id,
                         key.name,
@@ -489,6 +504,8 @@ impl Repo {
                         key.daily_request_limit,
                         key.daily_token_limit,
                         key.monthly_token_limit,
+                        allowed_cidrs,
+                        allowed_surfaces,
                     ],
                 )?;
             }

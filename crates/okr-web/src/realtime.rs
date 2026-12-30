@@ -83,7 +83,7 @@ pub fn use_realtime(enabled: impl Fn() -> bool + 'static, poll_ms: u32) -> Realt
             let weak = Rc::downgrade(&inner);
             let callback = Closure::<dyn FnMut(Event)>::new(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    rt_visibility(inner, ctx);
+                    rt_visibility(inner, ctx, poll_ms);
                 }
             });
             let _ = document.add_event_listener_with_callback(
@@ -420,7 +420,7 @@ fn rt_poll_once(inner: Rc<RefCell<RtInner>>, ctx: RealtimeCtx, poll_ms: u32) {
     });
 }
 
-fn rt_visibility(inner: Rc<RefCell<RtInner>>, ctx: RealtimeCtx) {
+fn rt_visibility(inner: Rc<RefCell<RtInner>>, ctx: RealtimeCtx, poll_ms: u32) {
     let (disposed, wanted) = {
         let st = inner.borrow();
         (st.disposed, st.polling_wanted)
@@ -431,7 +431,7 @@ fn rt_visibility(inner: Rc<RefCell<RtInner>>, ctx: RealtimeCtx) {
     if document_hidden() {
         rt_stop_polling(inner);
     } else if wanted {
-        rt_start_polling(inner, ctx, 5_000);
+        rt_start_polling(inner, ctx, poll_ms);
     }
 }
 

@@ -30,6 +30,8 @@ fn api_key_view(row: &ApiKeyRow) -> Value {
         "dailyRequestLimit": row.daily_request_limit,
         "dailyTokenLimit": row.daily_token_limit,
         "monthlyTokenLimit": row.monthly_token_limit,
+        "allowedCidrs": row.allowed_cidrs,
+        "allowedSurfaces": row.allowed_surfaces,
     })
 }
 
@@ -69,6 +71,9 @@ pub async fn create_key(
     let rate_limit_rpm = key_rate_limit_create_from(body.get("rateLimitRpm"), "rateLimitRpm")?;
     let allowed_models =
         key_allowed_models_create_from(body.get("allowedModels"), "allowedModels")?;
+    let allowed_cidrs = key_allowed_cidrs_create_from(body.get("allowedCidrs"), "allowedCidrs")?;
+    let allowed_surfaces =
+        key_allowed_surfaces_create_from(body.get("allowedSurfaces"), "allowedSurfaces")?;
     let expires_at = key_expires_at_create_from(body.get("expiresAt"), "expiresAt")?;
     let daily_request_limit = key_quota_limit_from(
         body.get("dailyRequestLimit"),
@@ -102,6 +107,8 @@ pub async fn create_key(
                 daily_request_limit: Some(daily_request_limit),
                 daily_token_limit: Some(daily_token_limit),
                 monthly_token_limit: Some(monthly_token_limit),
+                allowed_cidrs: Some(allowed_cidrs),
+                allowed_surfaces: Some(allowed_surfaces),
             },
         )
         .or500()?;
@@ -149,6 +156,16 @@ pub async fn patch_key(
     {
         patch.allowed_models = Some(allowed_models);
         fields.push("allowedModels");
+    }
+    if let Some(allowed_cidrs) = key_allowed_cidrs_from(body.get("allowedCidrs"), "allowedCidrs")? {
+        patch.allowed_cidrs = Some(allowed_cidrs);
+        fields.push("allowedCidrs");
+    }
+    if let Some(allowed_surfaces) =
+        key_allowed_surfaces_from(body.get("allowedSurfaces"), "allowedSurfaces")?
+    {
+        patch.allowed_surfaces = Some(allowed_surfaces);
+        fields.push("allowedSurfaces");
     }
     if let Some(expires_at) = key_expires_at_from(body.get("expiresAt"), "expiresAt")? {
         patch.expires_at = Some(expires_at);

@@ -347,7 +347,14 @@ pub const MAX_SETTINGS_PATCH_KEYS: usize = 128;
 pub const MAX_IGNORED_SETTING_KEYS: usize = 32;
 pub const MAX_IGNORED_SETTING_KEY_CHARS: usize = 1024;
 
-const BOOL_SETTINGS: &[&str] = &["auto_sync_models", "model_allow_unknown"];
+const BOOL_SETTINGS: &[&str] = &[
+    "auto_sync_models",
+    "model_allow_unknown",
+    "response_cache_enabled",
+    "auto_backup_enabled",
+    "alert_event_quota",
+    "alert_event_rate_limit",
+];
 
 struct IntSetting {
     min: i64,
@@ -368,6 +375,11 @@ fn int_setting(key: &str) -> Option<IntSetting> {
         "audit_retention_days" => (1, 3_650, None),
         "stream_idle_timeout_ms" => (1_000, 3_600_000, None),
         "upstream_response_max_bytes" => (0, 1_073_741_824, Some(1_024)),
+        "response_cache_ttl_ms" => (1_000, 86_400_000, None),
+        "response_cache_max_entries" => (1, 10_000, None),
+        "backup_interval_ms" => (60_000, 2_592_000_000, None),
+        "backup_keep" => (1, 100, None),
+        "alert_error_rate_threshold_percent" => (0, 100, None),
         _ => return None,
     };
     Some(IntSetting {
@@ -566,7 +578,14 @@ const RESERVED_PROVIDER_HEADERS: &[&str] = &[
     "host",
     "content-length",
     "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
     "transfer-encoding",
+    "upgrade",
     "cookie",
 ];
 
@@ -873,6 +892,151 @@ pub fn key_allowed_models_import_from(
     Ok(parse_key_allowed_models(value, field, true)?.unwrap_or(fallback))
 }
 
+const MAX_KEY_ALLOWED_CIDRS: usize = 64;
+const MAX_KEY_ALLOWED_CIDR_CHARS: usize = 64;
+const MAX_KEY_ALLOWED_SURFACES: usize = 8;
+pub const KEY_SURFACES: &[&str] = &["chat", "responses", "messages", "embeddings", "models"];
+
+fn parse_key_allowed_cidrs(
+    value: Option<&Value>,
+    field: &str,
+    allow_null: bool,
+) -> AdminResult<Option<Vec<String>>> {
+    match value {
+        None => return Ok(None),
+        Some(Value::Null) if allow_null => return Ok(None),
+        _ => {}
+    }
+    let Some(arr) = value.and_then(|v| v.as_array()) else {
+        return fail(400, "invalid_request", format!("{field} must be an array"));
+    };
+    if arr.len() > MAX_KEY_ALLOWED_CIDRS {
+        return fail(
+            400,
+            "invalid_request",
+            format!("{field} must contain at most {MAX_KEY_ALLOWED_CIDRS} CIDRs"),
+        );
+    }
+    let mut seen = HashSet::new();
+    let mut cidrs = Vec::new();
+    for (index, entry) in arr.iter().enumerate() {
+        let at = format!("{field}[{index}]");
+        let Some(s) = entry.as_str() else {
+            return fail(400, "invalid_request", format!("{at} must be a string"));
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return fail(400, "invalid_request", format!("{at} must not be empty"));
+        }
+        assert_no_control_chars(trimmed, &at)?;
+        assert_max_chars(trimmed, &at, MAX_KEY_ALLOWED_CIDR_CHARS)?;
+        let network = match trimmed.parse::<ipnet::IpNet>() {
+            Ok(net) => net.trunc(),
+            Err(_) => match trimmed.parse::<IpAddr>() {
+                Ok(addr) => ipnet::IpNet::from(addr),
+                Err(_) => {
+                    return fail(
+                        400,
+                        "invalid_request",
+                        format!("{at} must be an IP address or CIDR"),
+                    )
+                }
+            },
+        };
+        let canonical = network.to_string();
+        if seen.insert(canonical.clone()) {
+            cidrs.push(canonical);
+        }
+    }
+    Ok(Some(cidrs))
+}
+
+pub fn key_allowed_cidrs_from(
+    value: Option<&Value>,
+    field: &str,
+) -> AdminResult<Option<Vec<String>>> {
+    parse_key_allowed_cidrs(value, field, false)
+}
+
+pub fn key_allowed_cidrs_create_from(
+    value: Option<&Value>,
+    field: &str,
+) -> AdminResult<Vec<String>> {
+    Ok(parse_key_allowed_cidrs(value, field, false)?.unwrap_or_default())
+}
+
+pub fn key_allowed_cidrs_import_from(
+    value: Option<&Value>,
+    field: &str,
+    fallback: Vec<String>,
+) -> AdminResult<Vec<String>> {
+    Ok(parse_key_allowed_cidrs(value, field, true)?.unwrap_or(fallback))
+}
+
+fn parse_key_allowed_surfaces(
+    value: Option<&Value>,
+    field: &str,
+    allow_null: bool,
+) -> AdminResult<Option<Vec<String>>> {
+    match value {
+        None => return Ok(None),
+        Some(Value::Null) if allow_null => return Ok(None),
+        _ => {}
+    }
+    let Some(arr) = value.and_then(|v| v.as_array()) else {
+        return fail(400, "invalid_request", format!("{field} must be an array"));
+    };
+    if arr.len() > MAX_KEY_ALLOWED_SURFACES {
+        return fail(
+            400,
+            "invalid_request",
+            format!("{field} must contain at most {MAX_KEY_ALLOWED_SURFACES} surfaces"),
+        );
+    }
+    let mut seen = HashSet::new();
+    let mut surfaces = Vec::new();
+    for (index, entry) in arr.iter().enumerate() {
+        let at = format!("{field}[{index}]");
+        let Some(s) = entry.as_str() else {
+            return fail(400, "invalid_request", format!("{at} must be a string"));
+        };
+        let trimmed = s.trim();
+        if !KEY_SURFACES.contains(&trimmed) {
+            return fail(
+                400,
+                "invalid_request",
+                format!("{at} must be one of {}", KEY_SURFACES.join(", ")),
+            );
+        }
+        if seen.insert(trimmed.to_string()) {
+            surfaces.push(trimmed.to_string());
+        }
+    }
+    Ok(Some(surfaces))
+}
+
+pub fn key_allowed_surfaces_from(
+    value: Option<&Value>,
+    field: &str,
+) -> AdminResult<Option<Vec<String>>> {
+    parse_key_allowed_surfaces(value, field, false)
+}
+
+pub fn key_allowed_surfaces_create_from(
+    value: Option<&Value>,
+    field: &str,
+) -> AdminResult<Vec<String>> {
+    Ok(parse_key_allowed_surfaces(value, field, false)?.unwrap_or_default())
+}
+
+pub fn key_allowed_surfaces_import_from(
+    value: Option<&Value>,
+    field: &str,
+    fallback: Vec<String>,
+) -> AdminResult<Vec<String>> {
+    Ok(parse_key_allowed_surfaces(value, field, true)?.unwrap_or(fallback))
+}
+
 pub const MAX_TIMESTAMP_MS: i64 = 253_402_300_799_999;
 
 fn parse_iso_ms(text: &str) -> Option<i64> {
@@ -1039,110 +1203,16 @@ pub fn query_timestamp(value: Option<&str>, field: &str) -> AdminResult<Option<i
 
 /* ---------------------------------------------------------------- SSRF guard */
 
-const PRIVATE_HOSTS: &[&str] = &[
-    "localhost",
-    "localhost.localdomain",
-    "ip6-localhost",
-    "ip6-loopback",
-];
-
-fn v4_blocked(bytes: [u8; 4]) -> bool {
-    let value = u32::from_be_bytes(bytes);
-    let matches = |prefix: [u8; 4], bits: u32| -> bool {
-        let mask = if bits == 0 {
-            0
-        } else {
-            u32::MAX << (32 - bits)
-        };
-        (value & mask) == (u32::from_be_bytes(prefix) & mask)
-    };
-    matches([0, 0, 0, 0], 8)
-        || matches([127, 0, 0, 0], 8)
-        || matches([169, 254, 0, 0], 16)
-        || matches([10, 0, 0, 0], 8)
-        || matches([172, 16, 0, 0], 12)
-        || matches([192, 168, 0, 0], 16)
-        || matches([100, 64, 0, 0], 10)
-        || matches([192, 0, 0, 0], 24)
-        || matches([198, 18, 0, 0], 15)
-}
-
-fn v6_blocked(addr: std::net::Ipv6Addr) -> bool {
-    let value = u128::from_be_bytes(addr.octets());
-    let matches = |prefix: &str, bits: u32| -> bool {
-        let p = prefix.parse::<std::net::Ipv6Addr>().expect("valid prefix");
-        let mask = if bits == 0 {
-            0
-        } else {
-            u128::MAX << (128 - bits)
-        };
-        (value & mask) == (u128::from_be_bytes(p.octets()) & mask)
-    };
-    if matches("::", 128)
-        || matches("::1", 128)
-        || matches("fc00::", 7)
-        || matches("fe80::", 10)
-        || matches("64:ff9b::", 96)
-        || matches("2002::", 16)
-    {
-        return true;
-    }
-    if let Some(v4) = addr.to_ipv4_mapped() {
-        if v4.octets().iter().any(|b| *b != 0) {
-            return v4_blocked(v4.octets());
-        }
-    }
-    if let Some(v4) = addr.to_ipv4() {
-        if v4.octets().iter().any(|b| *b != 0) {
-            return v4_blocked(v4.octets());
-        }
-    }
-    false
-}
-
 pub fn is_blocked_address(host: &str) -> bool {
-    let address = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    let Ok(ip) = address.parse::<IpAddr>() else {
-        if let Some((_, tail)) = address.rsplit_once(':') {
-            if let Ok(v4) = tail.parse::<std::net::Ipv4Addr>() {
-                return v4_blocked(v4.octets());
-            }
-        }
-        return false;
-    };
-    match ip {
-        IpAddr::V4(v4) => v4_blocked(v4.octets()),
-        IpAddr::V6(v6) => v6_blocked(v6),
-    }
+    okr_core::ssrf::is_blocked_host(host)
+}
+
+fn ssrf_fail(error: okr_core::ssrf::SsrfError) -> HttpError {
+    HttpError::new(400, "invalid_request", error.message())
 }
 
 pub fn assert_public_provider_url(raw_url: &str, allow_private: bool) -> AdminResult<()> {
-    let Ok(url) = Url::parse(raw_url) else {
-        return fail(400, "invalid_request", "baseUrl must be a valid URL");
-    };
-    if allow_private {
-        return Ok(());
-    }
-    let raw_host = url.host_str().unwrap_or_default();
-    let normalized = raw_host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    let normalized = normalized.trim_end_matches('.');
-    if PRIVATE_HOSTS.contains(&normalized)
-        || normalized.ends_with(".localhost")
-        || is_blocked_address(normalized)
-    {
-        return fail(
-            400,
-            "invalid_request",
-            "baseUrl must not point at a loopback, link-local or private network address (set PROVIDER_ALLOW_PRIVATE_HOSTS=true to allow)",
-        );
-    }
-    Ok(())
+    okr_core::ssrf::assert_public_provider_url(raw_url, allow_private).map_err(ssrf_fail)
 }
 
 /** DNS-aware companion: resolves the host and rejects if any address is blocked. */
@@ -1150,7 +1220,7 @@ pub async fn assert_public_provider_url_resolved(
     raw_url: &str,
     allow_private: bool,
 ) -> AdminResult<()> {
-    assert_public_provider_url(raw_url, allow_private)?;
+    okr_core::ssrf::assert_public_provider_url(raw_url, allow_private).map_err(ssrf_fail)?;
     if allow_private {
         return Ok(());
     }
@@ -1169,16 +1239,8 @@ pub async fn assert_public_provider_url_resolved(
     let Ok(addrs) = tokio::net::lookup_host((host.as_str(), 0)).await else {
         return Ok(());
     };
-    for addr in addrs {
-        if is_blocked_address(&addr.ip().to_string()) {
-            return fail(
-                400,
-                "invalid_request",
-                "baseUrl must not resolve to a loopback, link-local or private network address (set PROVIDER_ALLOW_PRIVATE_HOSTS=true to allow)",
-            );
-        }
-    }
-    Ok(())
+    okr_core::ssrf::check_resolved_addresses(addrs.map(|addr| addr.ip()).collect(), false)
+        .map_err(ssrf_fail)
 }
 
 /* ---------------------------------------------------------------- API keys / URL */
@@ -1639,7 +1701,7 @@ pub async fn read_json_body(body: Body, limit: usize) -> AdminResult<Map<String,
     }
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(map),
-        Ok(_) => Ok(Map::new()),
+        Ok(_) => fail(400, "invalid_request", "Request body must be a JSON object"),
         Err(_) => fail(400, "invalid_json", "Request body is not valid JSON"),
     }
 }

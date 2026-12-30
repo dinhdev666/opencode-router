@@ -55,6 +55,62 @@ fn shuffled(providers: &[ProviderRow], random: &mut dyn FnMut() -> f64) -> Vec<P
     items
 }
 
+fn weight_of(provider: &ProviderRow) -> usize {
+    provider.weight.clamp(1, 100) as usize
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 {
+        a.max(1)
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+fn normalized_weights(providers: &[ProviderRow]) -> Vec<usize> {
+    let mut divisor = 0usize;
+    for provider in providers {
+        divisor = gcd(divisor, weight_of(provider));
+    }
+    providers
+        .iter()
+        .map(|provider| weight_of(provider) / divisor.max(1))
+        .collect()
+}
+
+fn weighted_shuffle(
+    providers: &[ProviderRow],
+    random: &mut dyn FnMut() -> f64,
+) -> Vec<ProviderRow> {
+    let weights = normalized_weights(providers);
+    if weights.iter().all(|weight| *weight == weights[0]) {
+        return shuffled(providers, random);
+    }
+    let mut items: Vec<(ProviderRow, usize)> = providers.iter().cloned().zip(weights).collect();
+    let mut out = Vec::with_capacity(items.len());
+    while !items.is_empty() {
+        let total: usize = items.iter().map(|(_, weight)| *weight).sum();
+        let roll = random();
+        let mut pick = if roll <= 0.0 {
+            0
+        } else if roll >= 1.0 {
+            total - 1
+        } else {
+            ((roll * total as f64).floor() as usize).min(total - 1)
+        };
+        let mut index = 0usize;
+        for (position, (_, weight)) in items.iter().enumerate() {
+            if pick < *weight {
+                index = position;
+                break;
+            }
+            pick -= *weight;
+        }
+        out.push(items.remove(index).0);
+    }
+    out
+}
+
 fn ordered_providers(
     providers: &[ProviderRow],
     strategy: RotationStrategy,
@@ -65,7 +121,7 @@ fn ordered_providers(
         return Vec::new();
     }
     match strategy {
-        RotationStrategy::Random => shuffled(providers, random),
+        RotationStrategy::Random => weighted_shuffle(providers, random),
         RotationStrategy::Health => {
             let rate = |p: &ProviderRow| -> f64 {
                 let total = p.success_count + p.failure_count;
@@ -80,6 +136,7 @@ fn ordered_providers(
                 rate(b)
                     .partial_cmp(&rate(a))
                     .unwrap_or(Ordering::Equal)
+                    .then_with(|| weight_of(b).cmp(&weight_of(a)))
                     .then_with(|| {
                         let la = a.last_latency_ms.map(|v| v as f64).unwrap_or(f64::INFINITY);
                         let lb = b.last_latency_ms.map(|v| v as f64).unwrap_or(f64::INFINITY);
@@ -91,11 +148,22 @@ fn ordered_providers(
         }
         RotationStrategy::Priority => providers.to_vec(),
         RotationStrategy::RoundRobin => {
-            let start = cursor.cursor % providers.len();
-            cursor.cursor = (start + 1) % providers.len();
+            let weights = normalized_weights(providers);
+            let total: usize = weights.iter().sum();
+            let start = cursor.cursor % total.max(1);
+            cursor.cursor = (start + 1) % total.max(1);
+            let mut index = 0usize;
+            let mut remaining = start;
+            for (position, weight) in weights.iter().enumerate() {
+                if remaining < *weight {
+                    index = position;
+                    break;
+                }
+                remaining -= *weight;
+            }
             let mut out = Vec::with_capacity(providers.len());
-            out.extend_from_slice(&providers[start..]);
-            out.extend_from_slice(&providers[..start]);
+            out.extend_from_slice(&providers[index..]);
+            out.extend_from_slice(&providers[..index]);
             out
         }
     }

@@ -1,7 +1,7 @@
-//! SQLite schema ported verbatim from `src/db/schema.ts`.
+//! SQLite schema for OpenCode Router.
 
 /// Schema generation recorded in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub const SCHEMA_SQL: &str = r#"
 -- B-04: set before the WAL switch so lock contention during boot also waits.
@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
   revoked_at    INTEGER,
   -- C3: per-key request budget (0 = unlimited) and exact model allowlist as a JSON
   -- array (empty/invalid = every model). Existing files get both via the ALTER TABLE
-  -- migration in src/db/index.ts.
+  -- migration in crates/okr-db/src/migrations.rs.
   rate_limit_rpm INTEGER NOT NULL DEFAULT 0,
   allowed_models TEXT NOT NULL DEFAULT '[]',
   -- F-01: optional expiry (epoch ms); NULL means the key never expires.
@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
   ,daily_request_limit INTEGER NOT NULL DEFAULT 0
   ,daily_token_limit INTEGER NOT NULL DEFAULT 0
   ,monthly_token_limit INTEGER NOT NULL DEFAULT 0
+  ,allowed_cidrs TEXT NOT NULL DEFAULT '[]'
+  ,allowed_surfaces TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_active ON api_keys (enabled, revoked_at);
@@ -149,18 +151,21 @@ CREATE TABLE IF NOT EXISTS request_logs_archive (
   cached_tokens   INTEGER NOT NULL DEFAULT 0,
   attempts        INTEGER NOT NULL DEFAULT 0,
   client_ip       TEXT,
-  user_agent      TEXT
+  user_agent      TEXT,
+  upstream_request_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_logs_archive_ts ON request_logs_archive (ts DESC);
 CREATE VIEW IF NOT EXISTS request_logs_all AS
   SELECT id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream,
          status, ok, error_code, error_message, latency_ms, ttfb_ms, input_tokens,
          output_tokens, total_tokens, reasoning_tokens, cached_tokens, attempts, client_ip, user_agent
+         , upstream_request_id
   FROM request_logs
-  UNION ALL
+  UNION
   SELECT id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream,
          status, ok, error_code, error_message, latency_ms, ttfb_ms, input_tokens,
          output_tokens, total_tokens, reasoning_tokens, cached_tokens, attempts, client_ip, user_agent
+         , upstream_request_id
   FROM request_logs_archive;
 
 CREATE TABLE IF NOT EXISTS request_attempts (

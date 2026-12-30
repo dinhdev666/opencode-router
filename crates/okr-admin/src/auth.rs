@@ -200,7 +200,7 @@ pub fn record_login_failure(state: &AdminState, ip: &str) {
 pub fn touch_session_throttled(state: &AdminState, session_id: &str) {
     let now = now_ms();
     {
-        let touches = state
+        let mut touches = state
             .session_touch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -209,19 +209,23 @@ pub fn touch_session_throttled(state: &AdminState, session_id: &str) {
                 return;
             }
         }
+        if touches.len() > 512 {
+            touches.retain(|_, at| now - *at < SESSION_TOUCH_INTERVAL_MS);
+        }
+        // Reserve the sentinel before the DB write so concurrent requests for one session
+        // cannot all pass the window check; rolled back below if the write fails.
+        touches.insert(session_id.to_string(), now);
     }
     if let Err(error) = state.repo.touch_session(session_id) {
         tracing::warn!(error = %error, session_id, "failed to refresh the session last_seen_at");
-        return;
+        let mut touches = state
+            .session_touch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if touches.get(session_id) == Some(&now) {
+            touches.remove(session_id);
+        }
     }
-    let mut touches = state
-        .session_touch
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if touches.len() > 512 {
-        touches.retain(|_, at| now - *at < SESSION_TOUCH_INTERVAL_MS);
-    }
-    touches.insert(session_id.to_string(), now);
 }
 
 pub fn reset_session_touch_throttle(state: &AdminState) {

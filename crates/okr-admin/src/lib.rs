@@ -24,7 +24,9 @@ pub mod transfer;
 pub mod util;
 
 pub use alerts::{
-    notify_all_providers_failed, notify_provider_event, reset_alerts_for_tests, send_test_alert,
+    notify_all_providers_failed, notify_key_quota_exhausted, notify_key_rate_limited,
+    notify_provider_event, notify_provider_rate_limited, observe_request, reset_alerts_for_tests,
+    send_test_alert,
 };
 pub use auth::{
     check_login_rate_limit, finish_login_attempt, record_login_failure, reserve_login_attempt,
@@ -34,8 +36,8 @@ pub use config_gen::{bump_config_generation, current_config_generation};
 pub use diagnostics::{build_diagnostics, build_diagnostics_async, DiagnosticsReport};
 pub use events::{EventBus, ProviderEvent, RequestEndEvent, RequestStartEvent, Subscription};
 pub use metrics::{
-    record_request_metrics, render_prometheus_metrics, reset_runtime_metrics, METRICS_CONTENT_TYPE,
-    METRICS_WINDOW_MS,
+    record_cache_hit_metric, record_request_metrics, render_prometheus_metrics,
+    reset_runtime_metrics, METRICS_CONTENT_TYPE, METRICS_WINDOW_MS,
 };
 pub use retention::{
     checkpoint_wal, ms_until_next_local_midnight, start_retention_sweeper, sweep_retention,

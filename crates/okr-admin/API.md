@@ -1,7 +1,6 @@
 # okr-admin public API
 
-Rust port of `src/admin/*.ts` and `src/core/{seed,retention,events}.ts`. Axum 0.8 handlers,
-session/CSRF guard, operations and background tasks. DB access is direct through
+Axum 0.8 handlers, session/CSRF guard, operations and background tasks. DB access is direct through
 `okr_db::Repo` (no adapter trait). Everything is re-exported from the crate root.
 
 ## State and wiring (for okr-server / okr-gateway)
@@ -39,7 +38,7 @@ okr_admin::record_request_metrics(&state, &row);   // process counters for /metr
   `Subscription` that unsubscribes on drop. Event payloads serialize camelCase:
   `RequestStartEvent { id, ts, surface, model, stream, keyName }`,
   `RequestEndEvent { log }`, `ProviderEvent { providerId, state, status, message, ts }`.
-  Listener panics are caught/logged, matching the TS safe-emit behavior.
+  Listener panics are caught/logged (safe-emit behavior).
 
 ### Request metadata (IP / protocol / User-Agent)
 
@@ -90,7 +89,7 @@ list/export.
 ## Operations / helpers
 
 ```rust
-// Seeding & credentials (src/core/seed.ts)
+// Seeding & credentials
 pub fn seed_defaults(state: &AdminState) -> AdminResult<()>;
 pub fn migrate_legacy_defaults(state: &AdminState) -> AdminResult<Vec<String>>;
 pub fn prune_logs(state: &AdminState) -> AdminResult<i64>;
@@ -98,16 +97,16 @@ pub fn verify_dashboard_password(state: &AdminState, password: &str) -> bool;
 pub async fn verify_dashboard_password_async(state: &AdminState, password: &str) -> bool;
 pub fn set_dashboard_password(state: &AdminState, password: &str) -> AdminResult<()>;
 
-// Retention (src/core/retention.ts)
+// Retention
 pub fn ms_until_next_local_midnight(now_ms: i64) -> i64;
 pub fn checkpoint_wal(state: &AdminState) -> WalCheckpointResult;
 pub fn sweep_retention(state: &AdminState) -> i64; // never throws; logs outcome
 pub fn start_retention_sweeper(state: AdminState, on_sweep: Option<Arc<dyn Fn(i64)+Send+Sync>>) -> RetentionSweeper; // stop()/Drop aborts
 // boot order: seed_defaults -> sweep_retention once -> start_retention_sweeper
 
-// Scheduler (src/admin/scheduler.ts)
+// Scheduler
 pub fn start_scheduler(state: &AdminState) -> SchedulerHandle; // stop()/Drop aborts tasks
-pub fn get_scheduler_status(state: &AdminState) -> SchedulerStatus;
+pub fn get_scheduler_status(state: &AdminState) -> SchedulerStatus; // includes lastBackupAt/lastBackupError
 pub fn reset_scheduler_status(state: &AdminState);
 // call start_scheduler(state) at boot; keep the handle alive until shutdown
 
@@ -140,6 +139,10 @@ pub use okr_admin::stats::{
 // Alerts
 pub fn notify_provider_event(state: &AdminState, event: &ProviderEvent);
 pub fn notify_all_providers_failed(state: &AdminState, status: i64, message: &str);
+pub fn notify_key_quota_exhausted(state: &AdminState, key_id: &str, key_name: &str, period: &str, retry_after_seconds: i64);
+pub fn notify_key_rate_limited(state: &AdminState, key_id: &str, key_name: &str, retry_after_seconds: i64);
+pub fn notify_provider_rate_limited(state: &AdminState, provider_id: &str, provider_name: &str, status: i64);
+pub fn observe_request(state: &AdminState, log: &RequestLogRow);
 pub async fn send_test_alert(state: &AdminState) -> AdminResult<()>;
 pub fn reset_alerts_for_tests(state: &AdminState);
 
@@ -147,6 +150,7 @@ pub fn reset_alerts_for_tests(state: &AdminState);
 pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 pub const METRICS_WINDOW_MS: i64 = 3_600_000;
 pub fn record_request_metrics(state: &AdminState, log: &RequestLogRow);
+pub fn record_cache_hit_metric(state: &AdminState);
 pub fn reset_runtime_metrics(state: &AdminState);
 pub fn render_prometheus_metrics(state: &AdminState, now: Option<i64>) -> AdminResult<String>; // Some(now) bypasses 2s cache
 
@@ -154,7 +158,7 @@ pub fn render_prometheus_metrics(state: &AdminState, now: Option<i64>) -> AdminR
 pub fn build_diagnostics(state: &AdminState) -> DiagnosticsReport; // sync, for startup/tests
 pub async fn build_diagnostics_async(state: &AdminState) -> DiagnosticsReport;
 
-// Transfer / snapshots (src/admin/transfer.ts)
+// Transfer / snapshots
 pub fn encrypt_snapshot_json(snapshot: &serde_json::Value, password: &str) -> AdminResult<Value>;
 pub fn decrypt_snapshot_envelope(envelope: &Value, password: &str) -> AdminResult<Value>;
 pub fn parse_snapshot(state: &AdminState, raw: &Value) -> AdminResult<okr_db::SnapshotData>;
@@ -162,7 +166,7 @@ pub fn build_snapshot(state: &AdminState) -> AdminResult<Value>;
 pub fn reset_transfer_attempts(state: &AdminState);
 pub fn transfer_attempt_count(state: &AdminState) -> usize;
 
-// Provider sync (src/admin/sync.ts)
+// Provider sync
 pub const DEFAULT_PROBE_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub fn probe_max_bytes(state: &AdminState) -> usize;
 pub async fn probe_provider(creds: &ProviderCredentials, timeout_ms: Option<i64>, max_bytes: usize) -> ProviderProbe;

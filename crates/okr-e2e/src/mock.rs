@@ -1,6 +1,6 @@
 //! Deterministic mock upstream (OpenAI chat/responses/embeddings/completions/
-//! moderations/images + Anthropic messages), mirroring scripts/mock-upstream.ts plus
-//! extra OpenAI surfaces. Test-only; behaviour is injectable through /__control and
+//! moderations/images + Anthropic messages) with extra OpenAI surfaces.
+//! Test-only; behaviour is injectable through /__control and
 //! observable through /__stats.
 //!
 //! Env for standalone mode: MOCK_PORT (20196), MOCK_NAME (mock), MOCK_KEY (sk-dummy-123).

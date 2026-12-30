@@ -38,8 +38,9 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
 
 - **Native API surfaces**: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`,
   `POST /v1/embeddings`, plus legacy `/v1/completions` and buffered `/v1/moderations` /
-  `/v1/images/generations` pass-throughs (+ `POST /v1/messages/count_tokens`, `POST /v1/responses/input_tokens`,
-  `GET /v1/models`). Embeddings/moderation/image routes are buffered-only.
+  `/v1/images/generations` pass-throughs, audio `/v1/audio/speech` and multipart
+  `/v1/audio/transcriptions`/`translations` (+ `POST /v1/messages/count_tokens`, `POST /v1/responses/input_tokens`,
+  `GET /v1/models`). Embeddings/moderation/image/audio routes are buffered-only.
 - **Full pass-through fidelity**: tool calling, vision/image/video/audio/PDF content parts, and reasoning
   (`reasoning_effort`, `reasoning.effort`, Anthropic `thinking`) are preserved end-to-end.
 - **Byte-level pass-through**: request bodies are forwarded unchanged unless reasoning or
@@ -54,13 +55,17 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
   once without that hint, so standard OpenAI clients keep working against providers without prompt caching.
   Prompt-cache/session affinity (`prompt_cache_key` or `x-opencode-router-sticky`) keeps repeated requests on
   the same healthy provider. Providers also support custom headers, model aliases, concurrency bulkheads and
-  weights; the whole-request deadline (`request_total_timeout_ms`) bounds failover time.
+  weights (honoured by round-robin/random/health ordering; the bulkhead is held through streaming); the
+  whole-request deadline (`request_total_timeout_ms`) bounds failover time. An optional exact-match response
+  cache (`response_cache_enabled`) returns buffered JSON responses with `x-opencode-router-cache: hit` and
+  records hits in Prometheus.
 - **Gateway API keys are mandatory** (`okr-…`, accepted as `Authorization: Bearer` or `x-api-key`; other
   `Authorization` schemes are rejected). Rotate a key without changing its id or counters, or give it an
   optional **expiry** (`401 key_expired` afterwards); revoked keys cannot be re-enabled or rotated
   (`409 key_revoked`). Each key can carry a **per-minute request budget** (`429 rate_limit_exceeded` +
-  `Retry-After`), **daily/monthly request and token quotas** (`429 quota_exceeded`) and a **model allowlist**
-  (`403 model_not_allowed` before any provider is called). Rejected
+  `Retry-After`), **daily/monthly request and token quotas** (`429 quota_exceeded`), a **model allowlist**
+  (`403 model_not_allowed` before any provider is called), **CIDR/IP restrictions** (`403 ip_not_allowed`) and
+  **surface restrictions** (`403 surface_not_allowed`). Rejected
   credentials are token-bucketed per client IP (`429` past the budget, without inflating the log), and the
   upstream answer must match the negotiated shape — a JSON body on a streaming call (or an event stream on a
   buffered call) fails over instead of leaving the SDK with an empty completion.
@@ -83,14 +88,17 @@ client (OpenAI SDK / Anthropic SDK / curl) ──▶ OpenCode Router :20125 ─�
   Both windows stay configurable in Settings (`log_retention_days`, `audit_retention_days`,
   `rollup_retention_days`, optional `log_max_rows` cap).
 - **Settings backup & restore**: export every setting, provider, model and gateway key (plus the dashboard
-  password hash) to a JSON file — optionally encrypted with AES-256-GCM from the dashboard password — and
-  import it back. Logs are never included, and both directions re-ask for the dashboard password.
-  `cargo xtask backup` creates a verified online SQLite copy under `<DATA_DIR>/backups`.
+  password hash) to a JSON file — encrypted with AES-256-GCM from the dashboard password by default (explicit
+  `encrypt:false` opts into plaintext) — and import it back. Logs are never included, and both directions
+  re-ask for the dashboard password. `cargo xtask backup` creates a verified online SQLite copy under
+  `<DATA_DIR>/backups`; the scheduler can run the same verified backup automatically (`auto_backup_enabled`,
+  `backup_interval_ms`, `backup_keep`).
 - **Optional CORS** for browser clients (`GATEWAY_CORS_ORIGINS`, exact origins only) and **Prometheus
-  metrics** (`GET /metrics`, token-gated by `METRICS_TOKEN`, never a logged request; native counters and a
-  request-duration histogram alongside trailing-window gauges).
+  metrics** (`GET /metrics`, token-gated by `METRICS_TOKEN` (≥16 chars when set), never a logged request; native
+  counters, a response-cache hit counter and a request-duration histogram alongside trailing-window gauges).
 - **Operations**: `GET /ready` readiness/draining, provider generation smoke tests, HMAC-signed incident
-  webhooks, upstream request correlation IDs, and provider concurrency/weight controls.
+  webhooks (provider failures, key quota/rate limits, provider 429s and optional rolling error-rate alerts),
+  upstream request correlation IDs, and provider concurrency/weight controls.
 - **SQLite** storage via bundled `rusqlite` — no external SQLite library or Node runtime required.
 
 ## Requirements
@@ -111,7 +119,7 @@ target/release/okr    # http://127.0.0.1:20125
 
 # development loop
 cargo run -p okr-server    # debug build; serves web/dist (run cargo xtask build first for dashboard assets)
-cargo test                 # default workspace members' tests (okr-web: cargo test -p okr-web)
+cargo test --workspace     # all workspace crates, including okr-web
 
 # before opening a pull request
 cargo xtask verify         # fmt -> clippy -> tests -> docs drift -> env-template parity -> checker self-tests -> commit lint -> build -> boot smoke -> e2e
@@ -139,14 +147,14 @@ enabled provider, one enabled model *and* one API key exist (the dashboard shows
 | `PORT` | `20125` | HTTP port |
 | `DATA_DIR` | `./data` | SQLite database + persisted signing secret |
 | `LOG_LEVEL` | `info` | Log level (`tracing` filter) |
-| `BODY_LIMIT` | `134217728` | Max request body in bytes (base64 media) |
+| `BODY_LIMIT` | `134217728` | Max request body in bytes (base64 media); must be a positive integer |
 | `DASHBOARD_PASSWORD` | `123456` | Only used when the password hash is first created; trimmed, and empty/whitespace falls back to the shipped `123456` |
 | `ROUTER_SECRET` | generated in `<DATA_DIR>/.secret` | HMAC secret for dashboard sessions; trimmed, and whitespace-only counts as unset. When set, rotation is refused with `409 secret_from_env` |
 | `SESSION_TTL_MS` | `604800000` | Dashboard session lifetime (7 days) |
-| `TRUST_PROXY` | `false` | Trust `X-Forwarded-*` for `request.ip` (login brute-force guard + `client_ip` logs). Accepts `true`/`false` (also `yes`/`no`/`on`/`off`) or a comma-separated list of proxy IPs/CIDRs; numeric hop counts and malformed entries abort the boot. Enable only behind a trusted proxy |
+| `TRUST_PROXY` | `false` | Trust `X-Forwarded-*` for `request.ip` (login brute-force guard + `client_ip` logs). Accepts `true`/`false` (also `yes`/`no`/`on`/`off`) or a comma-separated list of proxy IPs/CIDRs; numeric hop counts and malformed entries abort the boot. `X-Forwarded-For` resolves right-to-left, skipping trusted hops, and `X-Forwarded-Proto` is trusted only from a trusted peer. Enable only behind a trusted proxy |
 | `PROVIDER_ALLOW_PRIVATE_HOSTS` | `false` | Allow provider test/sync to reach loopback/link-local/private hosts (SSRF guard off) |
 | `GATEWAY_CORS_ORIGINS` | unset | Comma-separated exact browser origins allowed to call `/v1/*` (CORS); unset = disabled. Never `*`; a malformed entry aborts the boot |
-| `METRICS_TOKEN` | unset | Bearer token for the Prometheus `GET /metrics` endpoint; unset = the endpoint answers `404` |
+| `METRICS_TOKEN` | unset | Bearer token for the Prometheus `GET /metrics` endpoint; unset = the endpoint answers `404`; when set must be at least 16 characters |
 | `WEB_DIST_DIR` | `<repo>/web/dist` | Directory served as the dashboard build |
 | `PUBLIC_URL` | unset | Optional absolute public base URL of this deployment; trimmed, empty counts as unset, and a malformed or non-http(s) value aborts the boot. An `https://` value also forces `Secure` session cookies |
 | `NODE_ENV` | `development` | Read by the server logger (`crates/okr-server/src/logging.rs`): `production` disables the pretty logger and keeps JSON logs (not read by config) |
@@ -161,16 +169,17 @@ live on the same machine or LAN (`http://127.0.0.1:…`) additionally need
 or when a documented default contradicts the code.
 
 Runtime settings (rotation strategy, retry budget, provider cooldown, request timeout, SSE idle timeout,
-automatic model sync — **off by default**, every three hours once enabled — log retention, audit retention, …)
+automatic model sync — **off by default**, every three hours once enabled — log retention, audit retention,
+response cache, automatic backups, alert event thresholds, …)
 live in **Dashboard → Settings**.
 
 ## Docker
 
-The image is a multi-stage Rust build: the `builder` stage uses `rust:1-bookworm`, installs the pinned
+The image is a multi-stage Rust build: the `builder` stage uses a digest-pinned `rust:1-bookworm`, installs the pinned
 `wasm32-unknown-unknown` target from `rust-toolchain.toml`, the pinned standalone Tailwind CLI and a prebuilt
-Trunk binary for the target architecture, then runs the same release build as `cargo xtask build`
+Trunk binary for the target architecture (both release downloads are SHA-256 verified), then runs the same release build as `cargo xtask build`
 (`cargo build --release --bin okr --bin okr-tools`, Tailwind, Trunk → `web/dist`). The `runtime` stage is
-`debian:bookworm-slim` with CA certificates only; it runs as the unprivileged `okr` user (**uid/gid 1000**)
+a digest-pinned `debian:bookworm-slim` with CA certificates only; it runs as the unprivileged `okr` user (**uid/gid 1000**)
 and ships `/usr/local/bin/okr`, `/usr/local/bin/okr-tools` and `/app/web/dist`. The same Dockerfile builds
 `linux/amd64` and `linux/arm64` (Tailwind and Trunk assets follow `TARGETARCH`). No Node, pnpm, build tools,
 dev dependencies or `.env` file end up in the final image.
@@ -363,10 +372,10 @@ docs/                      SPEC.md (contract), API.md (gateway reference), scree
 
 ```bash
 cargo xtask verify          # ordered gate mirroring CI: fmt -> clippy -> test -> check-docs -> check-env-example
-                            # -> checker self-tests -> commit lint -> build -> smoke -> e2e
+                            # -> check-workflows -> checker self-tests -> commit lint -> build -> smoke -> e2e
 cargo xtask verify --fast   # same gate without build + e2e; smoke is skipped when the okr binary is older than its sources
 cargo xtask verify --list   # print the ordered stages and their commands
-cargo test                  # default workspace members' tests (okr-web: cargo test -p okr-web)
+cargo test --workspace      # all workspace crates, including okr-web
 cargo xtask check-docs      # doc drift: env vars, routes, settings, .env.example and documented defaults
 cargo xtask check-env-example  # .env.example <-> server config env parity + documented-default comparison
 cargo xtask check-workflows # GitHub Actions must stay pinned to full commit SHAs
@@ -477,8 +486,9 @@ Report vulnerabilities privately — see [SECURITY.md](SECURITY.md); do not open
 - Change the dashboard password and rotate the signing secret after first login (*Settings → Security*).
 - Gateway keys are stored as SHA-256 hashes; the plaintext is shown exactly once at creation. Set an optional
   expiry to retire long-lived keys automatically, and remember that a revoked key cannot be re-enabled or
-  rotated — create a replacement.
-- Provider API keys are never returned through the dashboard API (masked only).
+  rotated — create a replacement. Use per-key CIDR and surface restrictions to scope a key further.
+- Provider API keys are masked in provider views; configuration snapshots include them encrypted by default
+  (`encrypt:false` is an explicit plaintext opt-out).
 - Bind to `127.0.0.1` (or place behind a reverse proxy with TLS) when exposing the dashboard.
 - Leave `TRUST_PROXY=false` unless you run behind a reverse proxy you control: the login brute-force guard
   and logged `client_ip` key on the socket address until it is enabled.

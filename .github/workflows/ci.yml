@@ -18,6 +18,11 @@ permissions:
 env:
   TAILWIND_VERSION: v4.1.14
   TRUNK_VERSION: v0.22.3
+  # SHA-256 of the pinned release assets (keep in sync with the Dockerfile).
+  TAILWIND_SHA256_LINUX_X64: bc34c301b080b6e6b98ed24118419833f966f6f347e556945d6557d36a44a56e
+  TAILWIND_SHA256_WINDOWS_X64: ae892cdb0817fbe6b692fc67bb1339a728f21116020e620bc4b94d87d6ba1fee
+  TRUNK_SHA256_LINUX_X64: 755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797
+  TRUNK_SHA256_WINDOWS_X64: 6ad38793f25fc47ca1c7c9722a944b0708a9faaa2207b1e51dc37d31476545ac
 
 jobs:
   commit-messages:
@@ -107,8 +112,10 @@ jobs:
         shell: pwsh
         run: |
           curl.exe -fsSL "https://github.com/trunk-rs/trunk/releases/download/${env:TRUNK_VERSION}/trunk-x86_64-pc-windows-msvc.zip" -o trunk.zip
+          if ((Get-FileHash trunk.zip -Algorithm SHA256).Hash.ToLower() -ne $env:TRUNK_SHA256_WINDOWS_X64) { throw "Trunk SHA-256 mismatch" }
           Expand-Archive -Path trunk.zip -DestinationPath "$env:RUNNER_TEMP\trunk" -Force
           curl.exe -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${env:TAILWIND_VERSION}/tailwindcss-windows-x64.exe" -o tailwindcss.exe
+          if ((Get-FileHash tailwindcss.exe -Algorithm SHA256).Hash.ToLower() -ne $env:TAILWIND_SHA256_WINDOWS_X64) { throw "Tailwind SHA-256 mismatch" }
           echo "$env:RUNNER_TEMP\trunk" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           echo "$PWD" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
@@ -133,9 +140,12 @@ jobs:
 
       - name: Install Trunk and Tailwind
         run: |
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xzf - -C "$RUNNER_TEMP"
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" -o "$RUNNER_TEMP/trunk.tar.gz"
+          echo "${TRUNK_SHA256_LINUX_X64}  $RUNNER_TEMP/trunk.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$RUNNER_TEMP"
           chmod +x "$RUNNER_TEMP/trunk"
           curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64" -o "$RUNNER_TEMP/tailwindcss"
+          echo "${TAILWIND_SHA256_LINUX_X64}  $RUNNER_TEMP/tailwindcss" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/tailwindcss"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
@@ -148,7 +158,7 @@ jobs:
           cargo xtask verify 2>&1 | tee "$RUNNER_TEMP/verify.log"
 
       - name: Upload build artifacts
-        # Always upload so a failing run still leaves the built artifacts for debugging.
+        # Upload on success; a failing run leaves its artifacts to the step below.
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -281,7 +291,7 @@ jobs:
 
   ui-smoke:
     name: Browser UI smoke
-    # Optional scheduled/manual browser pass; kept out of the required PR gate until
+    # Optional manual (workflow_dispatch) browser pass; kept out of the required PR gate until
     # the Chrome harness is stable on hosted runners.
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -297,9 +307,12 @@ jobs:
 
       - name: Install Trunk and Tailwind
         run: |
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xzf - -C "$RUNNER_TEMP"
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" -o "$RUNNER_TEMP/trunk.tar.gz"
+          echo "${TRUNK_SHA256_LINUX_X64}  $RUNNER_TEMP/trunk.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$RUNNER_TEMP"
           chmod +x "$RUNNER_TEMP/trunk"
           curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64" -o "$RUNNER_TEMP/tailwindcss"
+          echo "${TAILWIND_SHA256_LINUX_X64}  $RUNNER_TEMP/tailwindcss" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/tailwindcss"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 

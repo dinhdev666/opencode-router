@@ -62,46 +62,48 @@ fn usage_periods(ts_ms: i64) -> (String, String) {
 
 impl Repo {
     pub fn insert_log(&self, entry: &RequestLogRow) -> Result<(), DbError> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO request_logs (id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream,\n           status, ok, error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,\n           reasoning_tokens, cached_tokens, attempts, client_ip, user_agent, upstream_request_id)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                entry.id.as_str(),
-                entry.ts,
-                entry.key_id.as_deref(),
-                entry.key_name.as_deref(),
-                entry.provider_id.as_deref(),
-                entry.provider_name.as_deref(),
-                entry.model.as_deref(),
-                entry.surface.as_str(),
-                if entry.stream { 1 } else { 0 },
-                entry.status,
-                if entry.ok { 1 } else { 0 },
-                entry.error_code.as_deref(),
-                entry.error_message.as_deref(),
-                entry.latency_ms,
-                entry.ttfb_ms,
-                entry.input_tokens,
-                entry.output_tokens,
-                entry.total_tokens,
-                entry.reasoning_tokens,
-                entry.cached_tokens,
-                entry.attempts,
-                entry.client_ip.as_deref(),
-                entry.user_agent.as_deref(),
-                entry.upstream_request_id.as_deref(),
-            ],
-        )?;
-        if let Some(key_id) = entry.key_id.as_deref() {
-            let (day, month) = usage_periods(entry.ts);
-            for period in [day, month] {
-                conn.execute(
-                    "INSERT INTO api_key_usage (key_id, period, requests, tokens) VALUES (?, ?, 1, ?)\n           ON CONFLICT(key_id, period) DO UPDATE SET requests = requests + 1, tokens = tokens + excluded.tokens",
-                    params![key_id, period, entry.total_tokens],
-                )?;
+        self.transaction(|repo| {
+            let conn = repo.lock();
+            conn.execute(
+                "INSERT INTO request_logs (id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream,\n           status, ok, error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,\n           reasoning_tokens, cached_tokens, attempts, client_ip, user_agent, upstream_request_id)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    entry.id.as_str(),
+                    entry.ts,
+                    entry.key_id.as_deref(),
+                    entry.key_name.as_deref(),
+                    entry.provider_id.as_deref(),
+                    entry.provider_name.as_deref(),
+                    entry.model.as_deref(),
+                    entry.surface.as_str(),
+                    if entry.stream { 1 } else { 0 },
+                    entry.status,
+                    if entry.ok { 1 } else { 0 },
+                    entry.error_code.as_deref(),
+                    entry.error_message.as_deref(),
+                    entry.latency_ms,
+                    entry.ttfb_ms,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    entry.total_tokens,
+                    entry.reasoning_tokens,
+                    entry.cached_tokens,
+                    entry.attempts,
+                    entry.client_ip.as_deref(),
+                    entry.user_agent.as_deref(),
+                    entry.upstream_request_id.as_deref(),
+                ],
+            )?;
+            if let Some(key_id) = entry.key_id.as_deref() {
+                let (day, month) = usage_periods(entry.ts);
+                for period in [day, month] {
+                    conn.execute(
+                        "INSERT INTO api_key_usage (key_id, period, requests, tokens) VALUES (?, ?, 1, ?)\n           ON CONFLICT(key_id, period) DO UPDATE SET requests = requests + 1, tokens = tokens + excluded.tokens",
+                        params![key_id, period, entry.total_tokens],
+                    )?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn insert_attempt(&self, entry: &AttemptRow) -> Result<(), DbError> {
@@ -276,7 +278,7 @@ impl Repo {
     pub fn archive_logs_before(&self, ts: i64) -> Result<i64, DbError> {
         let conn = self.lock();
         let changed = conn.execute(
-            "INSERT OR IGNORE INTO request_logs_archive\n         (id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream, status, ok,\n          error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,\n          reasoning_tokens, cached_tokens, attempts, client_ip, user_agent)\n       SELECT id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream, status, ok,\n          error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,\n          reasoning_tokens, cached_tokens, attempts, client_ip, user_agent\n       FROM request_logs WHERE ts < ?",
+            "INSERT OR IGNORE INTO request_logs_archive\n         (id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream, status, ok,\n          error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,\n          reasoning_tokens, cached_tokens, attempts, client_ip, user_agent, upstream_request_id)\n       SELECT id, ts, key_id, key_name, provider_id, provider_name, model, surface, stream, status, ok,\n          error_code, error_message, latency_ms, ttfb_ms, input_tokens, output_tokens, total_tokens,\n          reasoning_tokens, cached_tokens, attempts, client_ip, user_agent, upstream_request_id\n       FROM request_logs WHERE ts < ?",
             params![ts],
         )?;
         Ok(changed as i64)

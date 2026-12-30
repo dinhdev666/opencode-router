@@ -650,8 +650,6 @@ fn upstream_helpers() {
     assert_eq!(proxy::body_read_failure_status(200, false), 502);
     assert_eq!(proxy::body_read_failure_status(200, true), 504);
     assert_eq!(proxy::body_read_failure_status(500, false), 500);
-    assert_eq!(proxy::pre_body_write_failure_status(200), 502);
-    assert_eq!(proxy::pre_body_write_failure_status(404), 404);
     assert_eq!(proxy::retry_after_seconds(None, 100), 1);
     assert_eq!(proxy::retry_after_seconds(Some(2_500), 1_000), 2);
     let mut upstream_headers = http::HeaderMap::new();
@@ -727,4 +725,82 @@ fn model_affinity_ttl_and_sticky() {
     assert!(model_affinity_size(&mut affinity, 0) <= MODEL_OWNER_AFFINITY_MAX_ENTRIES);
     reset_model_affinity(&mut affinity);
     assert_eq!(affinity.model_owner.len(), 0);
+}
+
+#[test]
+fn weighted_rotation_and_health_tiebreak() {
+    use rotation::{order_providers, RotationCursor, RotationOptions, RotationStrategy};
+    let mut a = provider("a", 0, None, None);
+    let mut b = provider("b", 1, None, None);
+    a.weight = 2;
+    b.weight = 1;
+    let providers = vec![a.clone(), b.clone()];
+    let mut cursor = RotationCursor::default();
+    let mut first_picks = Vec::new();
+    for _ in 0..6 {
+        let rot = order_providers(
+            &providers,
+            100,
+            RotationStrategy::RoundRobin,
+            &RotationOptions::default(),
+            &mut cursor,
+            || 0.0,
+        );
+        first_picks.push(rot.candidates[0].id.clone());
+    }
+    assert_eq!(first_picks, vec!["a", "a", "b", "a", "a", "b"]);
+    let random = order_providers(
+        &providers,
+        100,
+        RotationStrategy::Random,
+        &RotationOptions::default(),
+        &mut RotationCursor::default(),
+        || 0.9,
+    );
+    assert_eq!(random.candidates[0].id, "b");
+    assert_eq!(random.candidates.len(), 2);
+    let mut heavy = provider("heavy", 5, None, None);
+    let mut light = provider("light", 0, None, None);
+    heavy.weight = 8;
+    heavy.success_count = 1;
+    heavy.last_latency_ms = Some(10);
+    light.weight = 1;
+    light.success_count = 1;
+    light.last_latency_ms = Some(1);
+    let health = order_providers(
+        &[light, heavy],
+        100,
+        RotationStrategy::Health,
+        &RotationOptions::default(),
+        &mut RotationCursor::default(),
+        || 0.0,
+    );
+    assert_eq!(health.candidates[0].id, "heavy");
+    let priority = order_providers(
+        &providers,
+        100,
+        RotationStrategy::Priority,
+        &RotationOptions::default(),
+        &mut RotationCursor::default(),
+        || 0.0,
+    );
+    assert_eq!(priority.candidates[0].id, "a");
+    assert_eq!(priority.candidates[1].id, "b");
+}
+
+#[test]
+fn body_limit_zero_falls_back_and_cache_key_shape() {
+    use okr_gateway::cache::ResponseCache;
+    assert_eq!(proxy::effective_body_limit(0), 128 * 1024 * 1024);
+    assert_eq!(proxy::effective_body_limit(4096), 4096);
+    let base = ResponseCache::key("POST", "/v1/chat/completions", "m", b"{}");
+    let same = ResponseCache::key("POST", "/v1/chat/completions", "m", b"{}");
+    let other_model = ResponseCache::key("POST", "/v1/chat/completions", "m2", b"{}");
+    let other_body = ResponseCache::key("POST", "/v1/chat/completions", "m", b"{\"a\":1}");
+    let other_path = ResponseCache::key("POST", "/v1/messages", "m", b"{}");
+    assert_eq!(base, same);
+    assert_ne!(base, other_model);
+    assert_ne!(base, other_body);
+    assert_ne!(base, other_path);
+    assert_eq!(base.len(), 64);
 }

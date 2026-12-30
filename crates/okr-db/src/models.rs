@@ -73,12 +73,13 @@ impl Repo {
         input: &ModelUpsert,
         known: Option<&ModelRow>,
     ) -> Result<UpsertResult, DbError> {
-        let existing = match known {
-            Some(row) => Some(row.clone()),
-            None => self.get_model(&input.id)?,
-        };
-        let now = now_ms();
-        let Some(existing) = existing else {
+        self.transaction(|repo| {
+            let existing = match known {
+                Some(row) => Some(row.clone()),
+                None => repo.get_model(&input.id)?,
+            };
+            let now = now_ms();
+            let Some(existing) = existing else {
             let capabilities = input.capabilities.clone().unwrap_or_default();
             let reasoning = input.reasoning.clone().unwrap_or_default();
             let row = ModelRow {
@@ -96,7 +97,7 @@ impl Repo {
             };
             let capabilities_json = serde_json::to_string(&row.capabilities)?;
             let reasoning_json = serde_json::to_string(&row.reasoning)?;
-            let conn = self.lock();
+            let conn = repo.lock();
             conn.execute(
                 "INSERT INTO models (id, name, provider_id, context_length, max_output_tokens, capabilities, reasoning, enabled, source, created_at, updated_at)\n           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
@@ -114,8 +115,8 @@ impl Repo {
                 ],
             )?;
             return Ok(UpsertResult { row, created: true });
-        };
-        let row = ModelRow {
+            };
+            let row = ModelRow {
             id: existing.id,
             name: input.name.clone().unwrap_or(existing.name),
             provider_id: match &input.provider_id {
@@ -139,8 +140,7 @@ impl Repo {
         };
         let capabilities_json = serde_json::to_string(&row.capabilities)?;
         let reasoning_json = serde_json::to_string(&row.reasoning)?;
-        {
-            let conn = self.lock();
+            let conn = repo.lock();
             conn.execute(
                 "UPDATE models SET name=?, provider_id=?, context_length=?, max_output_tokens=?, capabilities=?, reasoning=?,\n           enabled=?, source=?, updated_at=? WHERE id=?",
                 params![
@@ -156,34 +156,35 @@ impl Repo {
                     row.id,
                 ],
             )?;
-        }
-        Ok(UpsertResult {
-            row,
-            created: false,
+            drop(conn);
+            Ok(UpsertResult {
+                row,
+                created: false,
+            })
         })
     }
 
     pub fn update_model(&self, id: &str, patch: &ModelPatch) -> Result<Option<ModelRow>, DbError> {
-        let Some(existing) = self.get_model(id)? else {
-            return Ok(None);
-        };
-        let name = patch.name.clone().unwrap_or(existing.name);
-        let enabled = patch.enabled.unwrap_or(existing.enabled);
-        let context_length = match patch.context_length {
-            Some(value) => value,
-            None => existing.context_length,
-        };
-        let max_output_tokens = match patch.max_output_tokens {
-            Some(value) => value,
-            None => existing.max_output_tokens,
-        };
-        let capabilities = patch.capabilities.clone().unwrap_or(existing.capabilities);
-        let reasoning = patch.reasoning.clone().unwrap_or(existing.reasoning);
-        let capabilities_json = serde_json::to_string(&capabilities)?;
-        let reasoning_json = serde_json::to_string(&reasoning)?;
-        let updated_at = now_ms();
-        {
-            let conn = self.lock();
+        self.transaction(|repo| {
+            let Some(existing) = repo.get_model(id)? else {
+                return Ok(None);
+            };
+            let name = patch.name.clone().unwrap_or(existing.name);
+            let enabled = patch.enabled.unwrap_or(existing.enabled);
+            let context_length = match patch.context_length {
+                Some(value) => value,
+                None => existing.context_length,
+            };
+            let max_output_tokens = match patch.max_output_tokens {
+                Some(value) => value,
+                None => existing.max_output_tokens,
+            };
+            let capabilities = patch.capabilities.clone().unwrap_or(existing.capabilities);
+            let reasoning = patch.reasoning.clone().unwrap_or(existing.reasoning);
+            let capabilities_json = serde_json::to_string(&capabilities)?;
+            let reasoning_json = serde_json::to_string(&reasoning)?;
+            let updated_at = now_ms();
+            let conn = repo.lock();
             conn.execute(
                 "UPDATE models SET name=?, enabled=?, context_length=?, max_output_tokens=?, capabilities=?, reasoning=?,\n           updated_at=? WHERE id=?",
                 params![
@@ -197,8 +198,9 @@ impl Repo {
                     id,
                 ],
             )?;
-        }
-        self.get_model(id)
+            drop(conn);
+            repo.get_model(id)
+        })
     }
 
     pub fn delete_model(&self, id: &str) -> Result<bool, DbError> {

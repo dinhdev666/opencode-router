@@ -33,7 +33,7 @@ For day-to-day work:
 
 ```bash
 cargo run -p okr-server   # debug build, serves web/dist on :20125 (run cargo xtask build first for assets)
-cargo test                # default workspace members' tests (okr-web: cargo test -p okr-web)
+cargo test --workspace    # all workspace tests (including okr-web)
 
 # dashboard-only rebuild while the server is running
 tailwindcss -i crates/okr-web/styles.css -o crates/okr-web/public/styles.css --minify
@@ -143,10 +143,11 @@ pull request that passes the required checks.
    cargo xtask verify
    # equivalent one-by-one:
    cargo fmt --all -- --check
-   cargo clippy --all-targets -- -D warnings
-   cargo test
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
    cargo xtask check-docs          # also checks .env.example and the documented defaults
    cargo xtask check-env-example   # the same parity check on its own
+   cargo xtask check-workflows     # enforce full commit-SHA pins on external GitHub Actions
    cargo xtask check-docs --self-test         # check-docs must still reject bad fixtures
    cargo xtask check-env-example --self-test  # env checker must still reject bad fixtures
    cargo xtask check-commits --self-test      # the commit linter must still reject bad messages
@@ -161,8 +162,9 @@ pull request that passes the required checks.
    list fails instead of reporting success vacuously. `--self-test-invert <case>` deliberately
    flips one case and must fail — that proves the self-test can still detect a regression.
    CI runs them in `Lint & test`, and `cargo xtask verify` runs them too so a broken checker fails locally.
-   CI's `Lint & test` job also runs `cargo xtask check-workflows` before the fast gate to keep every
-   external GitHub Actions `uses:` pinned to a full commit SHA.
+   `cargo xtask verify` now includes the `check-workflows` stage, and both clippy and tests run with
+   `--workspace` so `okr-web` is covered by the local gate and `Lint & test` (which also runs
+   `check-workflows` separately).
 4. Push the branch and open a PR:
    ```bash
    git push -u origin feat/provider-rotation

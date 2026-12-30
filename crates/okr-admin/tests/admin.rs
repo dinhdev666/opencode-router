@@ -9,7 +9,8 @@ use okr_admin::transfer::{
 };
 use okr_admin::util::{
     assert_public_provider_url, csv_escape, http_base_url, is_blocked_address,
-    key_allowed_models_from, key_expires_at_from, key_name_from, mask_api_key, validate_setting,
+    key_allowed_cidrs_from, key_allowed_models_from, key_allowed_surfaces_from,
+    key_expires_at_from, key_name_from, mask_api_key, provider_headers_from, validate_setting,
 };
 use okr_admin::{admin_router, metrics_router, AdminState};
 use okr_core::config::{AppConfig, TrustProxySetting};
@@ -133,6 +134,95 @@ async fn metrics_call(
     )
 }
 
+/// Minimal one-shot-per-connection HTTP server for webhook and provider-probe tests.
+async fn spawn_http_server(
+    status: u16,
+    response_body: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let addr = listener.local_addr().expect("local addr");
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_clone = captured.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = captured_clone.clone();
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let read = match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    data.extend_from_slice(&buf[..read]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&data[..pos]).to_string();
+                        let content_length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= pos + 4 + content_length {
+                            let body =
+                                String::from_utf8_lossy(&data[pos + 4..pos + 4 + content_length])
+                                    .to_string();
+                            captured
+                                .lock()
+                                .unwrap()
+                                .push(format!("{head}\r\n\r\n{body}"));
+                            break;
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} TEST\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), captured)
+}
+
+fn request_log_row(ok: bool) -> okr_core::types::RequestLogRow {
+    okr_core::types::RequestLogRow {
+        id: format!("log-{}", now_ms()),
+        ts: now_ms(),
+        key_id: None,
+        key_name: None,
+        provider_id: None,
+        provider_name: None,
+        model: None,
+        surface: okr_core::types::Surface::Chat,
+        stream: false,
+        status: if ok { 200 } else { 502 },
+        ok,
+        error_code: None,
+        error_message: None,
+        latency_ms: None,
+        ttfb_ms: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        attempts: 1,
+        client_ip: None,
+        user_agent: None,
+        upstream_request_id: None,
+    }
+}
+
 #[tokio::test]
 async fn session_cookie_signs_verifies_and_rejects_tampering() {
     let state = state();
@@ -203,8 +293,111 @@ fn validates_settings_like_the_ts_table() {
     assert!(validate("upstream_user_agent", json!("caf\u{e9}")).is_err());
     assert!(validate("alert_min_severity", json!("debug")).is_err());
     assert!(validate("alert_webhook_url", json!("http://127.0.0.1/hook")).is_err());
+    assert_eq!(
+        validate("response_cache_enabled", json!("yes")).unwrap(),
+        Some("true".to_string())
+    );
+    assert!(validate("response_cache_ttl_ms", json!("999")).is_err());
+    assert_eq!(
+        validate("response_cache_ttl_ms", json!("1000")).unwrap(),
+        Some("1000".to_string())
+    );
+    assert!(validate("response_cache_max_entries", json!("0")).is_err());
+    assert!(validate("response_cache_max_entries", json!("10001")).is_err());
+    assert_eq!(
+        validate("auto_backup_enabled", json!(false)).unwrap(),
+        Some("false".to_string())
+    );
+    assert!(validate("backup_interval_ms", json!("59999")).is_err());
+    assert_eq!(
+        validate("backup_interval_ms", json!("60000")).unwrap(),
+        Some("60000".to_string())
+    );
+    assert!(validate("backup_keep", json!("0")).is_err());
+    assert!(validate("backup_keep", json!("101")).is_err());
+    assert_eq!(
+        validate("backup_keep", json!("14")).unwrap(),
+        Some("14".to_string())
+    );
+    assert_eq!(
+        validate("alert_event_quota", json!("off")).unwrap(),
+        Some("false".to_string())
+    );
+    assert_eq!(
+        validate("alert_event_rate_limit", json!("1")).unwrap(),
+        Some("true".to_string())
+    );
+    assert!(validate("alert_error_rate_threshold_percent", json!("101")).is_err());
+    assert_eq!(
+        validate("alert_error_rate_threshold_percent", json!("0")).unwrap(),
+        Some("0".to_string())
+    );
     assert_eq!(validate("log_store_bodies", json!("1")).unwrap(), None);
     assert_eq!(validate("constructor", json!("x")).unwrap(), None);
+}
+
+#[test]
+fn provider_headers_reject_hop_by_hop_and_reserved_names() {
+    for name in [
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "connection",
+        "host",
+        "content-length",
+        "authorization",
+        "x-api-key",
+    ] {
+        let value = json!({ name: "x" });
+        assert!(
+            provider_headers_from(Some(&value)).is_err(),
+            "expected {name} to be rejected"
+        );
+    }
+    let ok = provider_headers_from(Some(&json!({ "X-Custom-Header": "value" }))).unwrap();
+    assert_eq!(
+        ok.unwrap().get("x-custom-header").map(String::as_str),
+        Some("value")
+    );
+}
+
+#[test]
+fn key_cidr_and_surface_validators_normalise_and_reject_bad_values() {
+    let cidrs = key_allowed_cidrs_from(
+        Some(&json!([
+            "10.0.0.1/8",
+            "10.0.0.0/8",
+            "192.168.1.5",
+            "2001:db8::1/32"
+        ])),
+        "allowedCidrs",
+    )
+    .unwrap();
+    assert_eq!(
+        cidrs,
+        Some(vec![
+            "10.0.0.0/8".to_string(),
+            "192.168.1.5/32".to_string(),
+            "2001:db8::/32".to_string()
+        ])
+    );
+    assert!(key_allowed_cidrs_from(Some(&json!(["not-a-cidr"])), "allowedCidrs").is_err());
+    assert!(key_allowed_cidrs_from(Some(&json!([1])), "allowedCidrs").is_err());
+    assert!(key_allowed_cidrs_from(Some(&json!([" "])), "allowedCidrs").is_err());
+    let surfaces =
+        key_allowed_surfaces_from(Some(&json!(["chat", "models", "chat"])), "allowedSurfaces")
+            .unwrap();
+    assert_eq!(
+        surfaces,
+        Some(vec!["chat".to_string(), "models".to_string()])
+    );
+    assert!(key_allowed_surfaces_from(Some(&json!(["admin"])), "allowedSurfaces").is_err());
+    assert!(key_allowed_surfaces_from(Some(&json!([1])), "allowedSurfaces").is_err());
 }
 
 #[test]
@@ -521,7 +714,13 @@ async fn providers_models_and_keys_crud() {
         Method::POST,
         "/admin/api/keys",
         &[("cookie", &cookie)],
-        Some(json!({ "name": "k1", "allowedModels": ["m", "m"], "rateLimitRpm": 5 })),
+        Some(json!({
+            "name": "k1",
+            "allowedModels": ["m", "m"],
+            "rateLimitRpm": 5,
+            "allowedCidrs": ["10.0.0.1/8", "10.0.0.0/8", "192.168.1.5"],
+            "allowedSurfaces": ["chat", "models", "chat"],
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -529,6 +728,42 @@ async fn providers_models_and_keys_crud() {
     let key_id = created["key"]["id"].as_str().unwrap().to_string();
     assert!(created["plaintext"].as_str().unwrap().starts_with("okr-"));
     assert_eq!(created["key"]["allowedModels"], json!(["m"]));
+    assert_eq!(
+        created["key"]["allowedCidrs"],
+        json!(["10.0.0.0/8", "192.168.1.5/32"])
+    );
+    assert_eq!(created["key"]["allowedSurfaces"], json!(["chat", "models"]));
+
+    let (status, _, body) = raw_call(
+        &state,
+        Method::PATCH,
+        &format!("/admin/api/keys/{key_id}"),
+        &[("cookie", &cookie)],
+        Some(json!({ "allowedCidrs": ["bad-cidr"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, body) = raw_call(
+        &state,
+        Method::PATCH,
+        &format!("/admin/api/keys/{key_id}"),
+        &[("cookie", &cookie)],
+        Some(json!({ "allowedSurfaces": ["admin"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, body) = raw_call(
+        &state,
+        Method::PATCH,
+        &format!("/admin/api/keys/{key_id}"),
+        &[("cookie", &cookie)],
+        Some(json!({ "allowedCidrs": ["192.168.0.0/16"], "allowedSurfaces": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let patched = json_of(&body)["key"].clone();
+    assert_eq!(patched["allowedCidrs"], json!(["192.168.0.0/16"]));
+    assert_eq!(patched["allowedSurfaces"], json!([]));
 
     let (status, _, body) = raw_call(
         &state,
@@ -747,7 +982,11 @@ async fn export_import_snapshot_roundtrip_and_validation() {
         Method::POST,
         "/admin/api/keys",
         &[("cookie", &cookie)],
-        Some(json!({ "name": "k1" })),
+        Some(json!({
+            "name": "k1",
+            "allowedCidrs": ["10.0.0.0/8"],
+            "allowedSurfaces": ["chat", "models"],
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -762,6 +1001,22 @@ async fn export_import_snapshot_roundtrip_and_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let default_envelope = json_of(&body);
+    assert_eq!(
+        default_envelope["kind"], "opencode-router.settings.encrypted",
+        "encryption must be the default when encrypt is omitted"
+    );
+
+    // Explicit encrypt:false keeps the backward-compatible plaintext snapshot.
+    let (status, _, body) = raw_call(
+        &state,
+        Method::POST,
+        "/admin/api/settings/export",
+        &[("cookie", &cookie)],
+        Some(json!({ "password": "123456", "encrypt": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let snapshot = json_of(&body);
     assert_eq!(snapshot["kind"], "opencode-router.settings");
     assert_eq!(snapshot["version"], 1);
@@ -769,6 +1024,14 @@ async fn export_import_snapshot_roundtrip_and_validation() {
     assert_eq!(snapshot["providers"][0]["apiKey"], "sk-secret-123456");
     assert_eq!(snapshot["apiKeys"][0]["id"], key_id);
     assert_eq!(snapshot["apiKeys"][0]["name"], "k1");
+    assert_eq!(
+        snapshot["apiKeys"][0]["allowedCidrs"],
+        json!(["10.0.0.0/8"])
+    );
+    assert_eq!(
+        snapshot["apiKeys"][0]["allowedSurfaces"],
+        json!(["chat", "models"])
+    );
 
     // Encrypted export round-trips through import.
     let (status, _, body) = raw_call(
@@ -853,11 +1116,17 @@ async fn export_import_snapshot_roundtrip_and_validation() {
     let parsed = parse_snapshot(&state, &direct).unwrap();
     assert_eq!(parsed.providers.len(), 1);
     assert_eq!(parsed.api_keys.len(), 1);
+    assert_eq!(parsed.api_keys[0].allowed_cidrs, vec!["10.0.0.0/8"]);
+    assert_eq!(
+        parsed.api_keys[0].allowed_surfaces,
+        vec!["chat".to_string(), "models".to_string()]
+    );
 }
 
 #[test]
 fn metrics_exposition_is_parseable_and_gated() {
     let state = state();
+    okr_admin::record_cache_hit_metric(&state);
     let text = okr_admin::render_prometheus_metrics(&state, Some(now_ms())).expect("metrics");
     assert!(text.ends_with('\n'));
     assert!(!text.contains("\n\n"));
@@ -866,6 +1135,7 @@ fn metrics_exposition_is_parseable_and_gated() {
     assert!(text.contains("opencode_router_gateway_ready 0"));
     assert!(!text.contains("NaN"));
     assert!(!text.contains("Infinity"));
+    assert!(text.contains("opencode_router_response_cache_hits_total 1"));
     let again = okr_admin::render_prometheus_metrics(&state, Some(1_700_000_000_000)).unwrap();
     assert!(again.contains("opencode_router_up 1"));
 }
@@ -1116,4 +1386,329 @@ async fn events_stream_sends_initial_stats_frame_and_releases_slot() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&body)["error"]["code"], "too_many_streams");
     okr_admin::reset_event_streams(&state);
+}
+
+#[tokio::test]
+async fn alert_delivery_failures_surface_in_test_endpoint_and_audit() {
+    let (failing_base, _) = spawn_http_server(500, "fail").await;
+    let state = state();
+    state
+        .repo
+        .set_setting("alert_webhook_url", &format!("{failing_base}/hook"))
+        .unwrap();
+    state
+        .repo
+        .set_setting("alert_webhook_secret", "secret")
+        .unwrap();
+    let error = okr_admin::send_test_alert(&state).await.unwrap_err();
+    assert_eq!(error.status, 502);
+    assert_eq!(error.code, "alert_delivery_failed");
+
+    let cookie = login(&state).await;
+    let (status, _, body) = raw_call(
+        &state,
+        Method::POST,
+        "/admin/api/alerts/test",
+        &[("cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(state
+        .repo
+        .list_audit(50)
+        .unwrap()
+        .iter()
+        .any(|a| a.action == "alerts.test.failed"));
+
+    let (ok_base, captured) = spawn_http_server(200, "ok").await;
+    state
+        .repo
+        .set_setting("alert_webhook_url", &format!("{ok_base}/hook"))
+        .unwrap();
+    let (status, _, body) = raw_call(
+        &state,
+        Method::POST,
+        "/admin/api/alerts/test",
+        &[("cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(state
+        .repo
+        .list_audit(50)
+        .unwrap()
+        .iter()
+        .any(|a| a.action == "alerts.test"));
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    let lower = requests[0].to_ascii_lowercase();
+    assert!(lower.contains("x-opencode-router-signature: sha256="));
+    assert!(requests[0].contains("\"type\":\"test\""));
+}
+
+#[tokio::test]
+async fn alert_events_respect_gates_and_error_rate_threshold() {
+    let (base, captured) = spawn_http_server(200, "ok").await;
+    let state = state();
+    state
+        .repo
+        .set_setting("alert_webhook_url", &format!("{base}/hook"))
+        .unwrap();
+    okr_admin::reset_alerts_for_tests(&state);
+
+    state
+        .repo
+        .set_setting("alert_event_quota", "false")
+        .unwrap();
+    okr_admin::notify_key_quota_exhausted(&state, "k1", "Key One", "day", 60);
+    assert!(state.alerts.lock().unwrap().recent.is_empty());
+    state.repo.set_setting("alert_event_quota", "true").unwrap();
+    okr_admin::notify_key_quota_exhausted(&state, "k1", "Key One", "day", 60);
+    assert!(state
+        .alerts
+        .lock()
+        .unwrap()
+        .recent
+        .contains_key("key.quota.exhausted:k1:day"));
+    // Same event within the 60s dedupe window is dropped.
+    let before = state.alerts.lock().unwrap().recent.len();
+    okr_admin::notify_key_quota_exhausted(&state, "k1", "Key One", "day", 60);
+    assert_eq!(state.alerts.lock().unwrap().recent.len(), before);
+
+    state
+        .repo
+        .set_setting("alert_event_rate_limit", "false")
+        .unwrap();
+    okr_admin::notify_key_rate_limited(&state, "k1", "Key One", 10);
+    assert!(!state
+        .alerts
+        .lock()
+        .unwrap()
+        .recent
+        .contains_key("key.rate_limited:k1"));
+    state
+        .repo
+        .set_setting("alert_event_rate_limit", "true")
+        .unwrap();
+    okr_admin::notify_key_rate_limited(&state, "k1", "Key One", 10);
+    okr_admin::notify_provider_rate_limited(&state, "p1", "Provider One", 429);
+    assert!(state
+        .alerts
+        .lock()
+        .unwrap()
+        .recent
+        .contains_key("key.rate_limited:k1"));
+    assert!(state
+        .alerts
+        .lock()
+        .unwrap()
+        .recent
+        .contains_key("provider.rate_limited:p1:429"));
+
+    // Error-rate alerting is disabled at threshold 0 and fires above the threshold.
+    okr_admin::reset_alerts_for_tests(&state);
+    state
+        .repo
+        .set_setting("alert_error_rate_threshold_percent", "0")
+        .unwrap();
+    okr_admin::observe_request(&state, &request_log_row(false));
+    assert!(state.alerts.lock().unwrap().recent.is_empty());
+    state
+        .repo
+        .set_setting("alert_error_rate_threshold_percent", "50")
+        .unwrap();
+    okr_admin::observe_request(&state, &request_log_row(true));
+    assert!(state.alerts.lock().unwrap().recent.is_empty());
+    okr_admin::observe_request(&state, &request_log_row(false));
+    okr_admin::observe_request(&state, &request_log_row(false));
+    assert!(state
+        .alerts
+        .lock()
+        .unwrap()
+        .recent
+        .contains_key("request.error_rate"));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while captured.lock().unwrap().len() < 4 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let requests = captured.lock().unwrap().clone();
+    assert!(requests
+        .iter()
+        .any(|r| r.contains("\"type\":\"key.quota.exhausted\"") && r.contains("\"keyId\":\"k1\"")));
+    assert!(requests
+        .iter()
+        .any(|r| r.contains("\"type\":\"request.error_rate\"")
+            && r.contains("\"thresholdPercent\":50")));
+}
+
+#[tokio::test]
+async fn alert_delivery_uses_resolved_ssrf_guard() {
+    let (base, _) = spawn_http_server(200, "ok").await;
+    let state = state();
+    state
+        .repo
+        .set_setting("alert_webhook_url", &format!("{base}/hook"))
+        .unwrap();
+    assert!(okr_admin::send_test_alert(&state).await.is_ok());
+
+    let mut cfg = config();
+    cfg.provider_allow_private_hosts = false;
+    let strict = state_with(cfg);
+    strict
+        .repo
+        .set_setting("alert_webhook_url", &format!("{base}/hook"))
+        .unwrap();
+    let error = okr_admin::send_test_alert(&strict).await.unwrap_err();
+    assert_eq!(error.status, 400);
+    assert!(
+        okr_admin::util::assert_public_provider_url_resolved("http://127.0.0.1/hook", false)
+            .await
+            .is_err()
+    );
+    assert!(
+        okr_admin::util::assert_public_provider_url_resolved("http://127.0.0.1/hook", true)
+            .await
+            .is_ok()
+    );
+    let cookie = login(&strict).await;
+    let (status, _, _) = raw_call(
+        &strict,
+        Method::PATCH,
+        "/admin/api/settings",
+        &[("cookie", &cookie)],
+        Some(json!({ "alert_webhook_url": "http://127.0.0.1/hook" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn transfer_password_limiter_reservation_is_atomic() {
+    use std::sync::{Arc, Barrier};
+    let state = state();
+    okr_admin::transfer::reset_transfer_attempts(&state);
+    let burst = 24;
+    let barrier = Arc::new(Barrier::new(burst));
+    let mut handles = Vec::new();
+    for _ in 0..burst {
+        let state = state.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            okr_admin::transfer::reserve_password_attempt(
+                &state,
+                Some("sess-1"),
+                "settings.export",
+                None,
+            )
+            .is_ok()
+        }));
+    }
+    let mut allowed = 0;
+    for handle in handles {
+        if handle.join().unwrap() {
+            allowed += 1;
+        }
+    }
+    assert_eq!(allowed, okr_admin::TRANSFER_MAX_ATTEMPTS as usize);
+}
+
+#[tokio::test]
+async fn scheduler_recovery_probe_records_health_metadata() {
+    let (base, _) = spawn_http_server(200, r#"{"data":[{"id":"m1"}]}"#).await;
+    let state = state();
+    let created = state
+        .repo
+        .create_provider(&okr_db::NewProvider::new(
+            "p",
+            format!("{base}/v1"),
+            "sk-test",
+        ))
+        .unwrap();
+    state
+        .repo
+        .record_provider_failure(&created.id, Some(429), "rate limited", 0)
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    okr_admin::scheduler::recover_cooldowns_once(&state).await;
+    let after = state.repo.get_provider(&created.id).unwrap().unwrap();
+    assert!(after.success_count >= 1, "success_count not incremented");
+    assert!(after.last_latency_ms.is_some());
+    assert!(after.last_checked_at.is_some());
+    assert_eq!(after.cooldown_until, None);
+    assert_eq!(after.status, okr_core::types::ProviderStatus::Ok);
+    let status = okr_admin::get_scheduler_status(&state);
+    assert!(status.last_recovery_at.is_some());
+    assert_eq!(status.last_backup_at, None);
+}
+
+#[tokio::test]
+async fn scheduled_backup_writes_verified_copy_and_audits() {
+    let dir = std::env::temp_dir().join(format!("okr-admin-backup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("router.db");
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let mut cfg = config();
+    cfg.db_path = db_path.to_string_lossy().to_string();
+    cfg.data_dir = data_dir.to_string_lossy().to_string();
+    let repo = okr_db::Repo::open_paths(&db_path, &data_dir, "test-secret").unwrap();
+    let state = AdminState::new(cfg, repo);
+    state
+        .repo
+        .set_setting("auto_backup_enabled", "true")
+        .unwrap();
+    okr_admin::scheduler::run_backup_tick(&state).await;
+    let status = okr_admin::get_scheduler_status(&state);
+    assert!(status.last_backup_at.is_some());
+    assert_eq!(status.last_backup_error, None);
+    let backups: Vec<_> = std::fs::read_dir(data_dir.join("backups"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".db"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert!(state
+        .repo
+        .list_audit(50)
+        .unwrap()
+        .iter()
+        .any(|a| a.action == "settings.backup"));
+
+    let mut missing_cfg = state.config().clone();
+    missing_cfg.db_path = dir.join("missing.db").to_string_lossy().to_string();
+    let failing = AdminState::new(missing_cfg, okr_db::Repo::open_in_memory().unwrap());
+    failing
+        .repo
+        .set_setting("auto_backup_enabled", "true")
+        .unwrap();
+    okr_admin::scheduler::run_backup_tick(&failing).await;
+    let status = okr_admin::get_scheduler_status(&failing);
+    assert!(status.last_backup_error.is_some());
+    assert!(failing
+        .repo
+        .list_audit(50)
+        .unwrap()
+        .iter()
+        .any(|a| a.action == "settings.backup"
+            && a.detail.as_deref().unwrap_or_default().contains("failed")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diagnostics_warns_when_a_required_table_is_missing() {
+    let state = state();
+    let report = okr_admin::build_diagnostics(&state);
+    assert_eq!(report.checks[4].id, "version.schema");
+    assert_eq!(report.checks[4].status, "ok");
+    state
+        .repo
+        .execute_batch("DROP TABLE api_key_usage")
+        .unwrap();
+    let report = okr_admin::build_diagnostics(&state);
+    assert_eq!(report.checks[4].status, "warn");
+    assert!(report.checks[4].detail.contains("api_key_usage"));
 }

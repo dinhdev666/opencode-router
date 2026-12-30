@@ -48,12 +48,12 @@ No Node.js or pnpm anywhere. Default port **20125**. Single native binary `okr` 
 cargo xtask build          # release build of workspace binaries, standalone Tailwind, Trunk -> web/dist
 cargo run -p okr-server    # run the debug server (port 20125, serves web/dist); binary target/debug/okr
 target/release/okr         # run the release server
-cargo test                 # default workspace members' unit/integration tests (okr-web: cargo test -p okr-web)
-cargo xtask verify         # one local gate mirroring CI (fmt -> clippy -> test -> check-docs -> check-env-example -> self-tests -> commit lint -> build -> smoke -> e2e)
+cargo test --workspace     # all workspace unit/integration tests (including okr-web)
+cargo xtask verify         # one local gate mirroring CI (fmt -> clippy -> test -> check-docs -> check-env-example -> check-workflows -> self-tests -> commit lint -> build -> smoke -> e2e)
 cargo xtask verify --fast  # same gate without build + e2e (pre-commit loop; smoke prints SKIP without a binary and is skipped when the okr binary is older than its sources)
 cargo xtask verify --list  # print ordered stages and their commands
 cargo fmt --all -- --check # rustfmt
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask check-docs     # doc-drift check: env vars, routes, settings vs docs/SPEC.md + docs/API.md + .env.example
 cargo xtask check-env-example  # .env.example <-> server config env parity + documented-default comparison
 cargo xtask check-workflows    # enforce full commit-SHA pins on external GitHub Actions
@@ -113,7 +113,7 @@ Every knob read by a tool or harness (this list is complete; defaults in parenth
 | `okr-e2e` | `E2E_PORT` (20197) | Gateway port of the main harness |
 | `okr-e2e` | `E2E_MOCK_A_PORT` (20196) | Mock upstream A port |
 | `okr-e2e` | `E2E_MOCK_B_PORT` (20195) | Mock upstream B port |
-| `okr-e2e` | `E2E_ALT_PORT` | Fixed port for auxiliary servers (SSRF, brute-force, boot failures, secondary server); default: free ephemeral port |
+| `okr-e2e` | `E2E_ALT_PORT` | Fixed port for auxiliary servers (SSRF, brute-force, secondary server); default: free ephemeral port (boot failures use ephemeral ports) |
 | `okr-e2e` | `E2E_REQUEST_TIMEOUT_MS` (30000) | Per-request deadline applied to every harness HTTP call |
 | `okr-e2e` | `OKR_BIN` | Path to the built `okr` binary (default: `$CARGO_TARGET_DIR/{debug,release}/okr`, else `target/{debug,release}/okr`) |
 | `okr-e2e` | `E2E_SKIP_MISSING_BINARY` (unset) | `1`/`true` = exit 0 with `SKIP:` when the binary is missing |
@@ -135,7 +135,7 @@ Every knob read by a tool or harness (this list is complete; defaults in parenth
 (see `README.md` -> Verification).
 
 Before opening a PR run `cargo xtask verify` (or at least
-`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo xtask check-docs && cargo xtask build && cargo run -p okr-e2e`).
+`cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo xtask check-docs && cargo xtask check-workflows && cargo xtask build && cargo run -p okr-e2e`).
 
 ## Layout
 
@@ -161,7 +161,7 @@ Before opening a PR run `cargo xtask verify` (or at least
 
 ## Code conventions
 
-- Rust 2021 edition, `cargo fmt` clean, `cargo clippy --all-targets -- -D warnings` clean.
+- Rust 2021 edition, `cargo fmt` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean.
 - Keep Axum handlers small; push reusable logic into `okr-core`, `okr-gateway` or `okr-admin`. DB access
   goes through `okr_db::Repo` (or the gateway's `GatewayRepo` seam); no ad-hoc SQL in handlers.
 - DB transactions are synchronous and must never hold the connection lock across `.await`.

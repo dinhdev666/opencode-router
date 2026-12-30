@@ -110,6 +110,8 @@ pub struct ApiKey {
     pub revoked_at: Option<f64>,
     pub rate_limit_rpm: u64,
     pub allowed_models: Vec<String>,
+    pub allowed_cidrs: Vec<String>,
+    pub allowed_surfaces: Vec<String>,
     pub expires_at: Option<f64>,
     pub daily_request_limit: u64,
     pub daily_token_limit: u64,
@@ -456,6 +458,8 @@ pub struct DiagnosticsScheduler {
     pub last_sync_error: Option<String>,
     pub next_sync_in_ms: Option<f64>,
     pub last_recovery_at: Option<f64>,
+    pub last_backup_at: Option<f64>,
+    pub last_backup_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

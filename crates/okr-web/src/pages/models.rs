@@ -600,7 +600,7 @@ pub fn ModelsPage() -> impl IntoView {
                                         <tr>
                                             <th class="w-10">
                                                 <Checkbox
-                                                    checked=Signal::derive(move || all_page_selected())
+                                                    checked=Signal::derive(all_page_selected)
                                                     indeterminate=Some(Signal::derive(move || !all_page_selected() && some_page_selected()))
                                                     on_change=Callback::new(move |_: bool| toggle_page_selection.run(()))
                                                     aria_label="Select all models on this page".to_string()/>
@@ -702,7 +702,7 @@ pub fn ModelsPage() -> impl IntoView {
                             </div>
                             <div class="px-4 py-3" style="border-top: 1px solid var(--border)">
                                 <Pagination
-                                    page=Signal::derive(move || safe_page())
+                                    page=Signal::derive(safe_page)
                                     page_size=Signal::derive(move || page_size.get())
                                     total=Signal::derive(move || filtered().len() as u64)
                                     on_page_change=Callback::new(move |next: u32| page.set(next))
@@ -943,7 +943,7 @@ pub fn ModelsPage() -> impl IntoView {
                         let disabled = enabled.is_empty();
                         view! {
                             <FormField label="Provider" html_for=Some("sync-provider")
-                                hint=Some(Signal::derive(move || sync_hint()))>
+                                hint=Some(Signal::derive(sync_hint))>
                                 <select id="sync-provider" class="select" disabled=disabled
                                     aria-describedby="sync-provider-hint"
                                     prop:value=move || sync_provider.get()

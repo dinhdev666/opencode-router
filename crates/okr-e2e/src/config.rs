@@ -1,6 +1,5 @@
 //! Environment knobs and validation shared by the harness and the standalone mock.
 //!
-//! Mirrors scripts/lib/e2e-http.ts + scripts/lib/harness.ts:
 //! - E2E_PORT (20197), E2E_MOCK_A_PORT (20196), E2E_MOCK_B_PORT (20195), E2E_ALT_PORT (free)
 //! - E2E_REQUEST_TIMEOUT_MS (30000)
 //! - MOCK_PORT (20196), MOCK_NAME (mock), MOCK_KEY (sk-dummy-123)
@@ -15,7 +14,7 @@ pub const DEFAULT_MOCK_NAME: &str = "mock";
 pub const DEFAULT_MOCK_KEY: &str = "sk-dummy-123";
 pub const DEFAULT_E2E_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
-/// Every env key the server reads (src/config.ts + NODE_ENV in src/server.ts).
+/// Every env key the server reads (plus NODE_ENV).
 /// A harness child gets these stripped from its inherited environment before the pinned
 /// values and deliberate overrides are applied, so a developer shell export cannot alter
 /// a run.

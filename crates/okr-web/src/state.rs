@@ -249,7 +249,7 @@ where
         };
         let callback: Rc<dyn Fn()> = callback.clone();
         let handle: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
-        let slot: Rc<RefCell<Option<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(None));
+        let slot: IntervalClosure = Rc::new(RefCell::new(None));
         let start: Rc<dyn Fn()> = {
             let win = win.clone();
             let document = document.clone();
@@ -317,9 +317,10 @@ where
     });
 }
 
+type IntervalClosure = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
+
 pub fn debounced(value: Signal<String>, delay_ms: u32) -> RwSignal<String> {
     let out = RwSignal::new(value.get_untracked());
-    let value = value;
     Effect::new(move |_| {
         let next = value.get();
         let Some(win) = web_sys::window() else {
@@ -387,7 +388,7 @@ fn legacy_copy(text: &str) -> bool {
             }
         }
     }
-    let _ = area.remove();
+    area.remove();
     ok
 }
 

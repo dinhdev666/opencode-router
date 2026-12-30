@@ -608,7 +608,10 @@ pub fn SettingsPage() -> impl IntoView {
     // Sessions and signing secret
     let confirm_rotate = RwSignal::new(false);
     let rotating = RwSignal::new(false);
+    let rotating_ref = RwSignal::new(false);
     let new_secret = RwSignal::new(None::<String>);
+    let secret_copy_ok = RwSignal::new(false);
+    let secret_manual_confirm = RwSignal::new(false);
     let secret_info = RwSignal::new(None::<(Value, String)>);
     let confirm_revoke = RwSignal::new(false);
     let revoking = RwSignal::new(false);
@@ -616,6 +619,9 @@ pub fn SettingsPage() -> impl IntoView {
     let revoke_target = RwSignal::new(None::<SessionInfo>);
     let revoking_session = RwSignal::new(None::<String>);
     let revoke_session = move || {
+        if revoking_session.get_untracked().is_some() {
+            return;
+        }
         let Some(target) = revoke_target.get_untracked() else {
             return;
         };
@@ -671,12 +677,18 @@ pub fn SettingsPage() -> impl IntoView {
         });
     };
     let rotate_secret = move || {
+        if rotating_ref.get_untracked() {
+            return;
+        }
+        rotating_ref.set(true);
         api::set_unauthorized_redirects_suspended(true);
         rotating.set(true);
         spawn_local(async move {
             match api::settings_rotate_secret().await {
                 Ok(result) => {
                     confirm_rotate.set(false);
+                    secret_copy_ok.set(false);
+                    secret_manual_confirm.set(false);
                     new_secret.set(Some(result.secret));
                     secret_info.set(Some((result.sessions_revoked, result.notes)));
                     toast.warning("Secret rotated", Some("Every dashboard session was signed out. Store the secret, then sign in again."));
@@ -686,12 +698,15 @@ pub fn SettingsPage() -> impl IntoView {
                     toast.error("Rotation failed", Some(&extract_error_message(&err)));
                 }
             }
+            rotating_ref.set(false);
             rotating.set(false);
         });
     };
     let acknowledge_secret = move || {
         api::set_unauthorized_redirects_suspended(false);
         new_secret.set(None);
+        secret_copy_ok.set(false);
+        secret_manual_confirm.set(false);
         secret_info.set(None);
         spawn_local(async move {
             refresh_auth(auth).await;
@@ -702,6 +717,8 @@ pub fn SettingsPage() -> impl IntoView {
     // Catalog sync and test alert
     let syncing = RwSignal::new(false);
     let syncing_ref = RwSignal::new(false);
+    let testing_alert = RwSignal::new(false);
+    let testing_alert_ref = RwSignal::new(false);
     let sync_now = move || {
         if syncing_ref.get_untracked() {
             return;
@@ -728,11 +745,18 @@ pub fn SettingsPage() -> impl IntoView {
         });
     };
     let test_alert = move || {
+        if testing_alert_ref.get_untracked() {
+            return;
+        }
+        testing_alert_ref.set(true);
+        testing_alert.set(true);
         spawn_local(async move {
             match api::settings_test_alert().await {
                 Ok(_) => toast.success("Test alert sent", Some("Check the webhook receiver.")),
                 Err(err) => toast.error("Test alert failed", Some(&extract_error_message(&err))),
             }
+            testing_alert_ref.set(false);
+            testing_alert.set(false);
         });
     };
 
@@ -827,6 +851,9 @@ pub fn SettingsPage() -> impl IntoView {
         });
     };
     let export_snapshot = move || {
+        if transfer_busy.get_untracked() {
+            return;
+        }
         transfer_busy.set(true);
         transfer_error.set(None);
         transfer_form_error.set(None);
@@ -866,6 +893,9 @@ pub fn SettingsPage() -> impl IntoView {
         });
     };
     let import_snapshot = move || {
+        if transfer_busy.get_untracked() {
+            return;
+        }
         let Some(file) = transfer_file.get_untracked() else {
             return;
         };
@@ -1034,12 +1064,16 @@ pub fn SettingsPage() -> impl IntoView {
                         let err_stream = field_error_signal(field_errors, "stream_idle_timeout_ms");
                         let err_max_bytes = field_error_signal(field_errors, "upstream_response_max_bytes");
                         let err_agent = field_error_signal(field_errors, "upstream_user_agent");
+                        let err_error_rate = field_error_signal(field_errors, "alert_error_rate_threshold_percent");
                         let d_retries = default_of("max_retries");
                         let d_cooldown = default_of("provider_cooldown_ms");
                         let d_timeout = default_of("request_timeout_ms");
                         let d_stream = default_of("stream_idle_timeout_ms");
                         let d_max_bytes = default_of("upstream_response_max_bytes");
                         let d_agent = default_of("upstream_user_agent");
+                        let d_error_rate = default_of("alert_error_rate_threshold_percent");
+                        let d_alert_quota = default_of("alert_event_quota");
+                        let d_alert_rate = default_of("alert_event_rate_limit");
                         view! {
                             <div class="space-y-4">
                                 <FormField label="Rotation strategy" html_for=Some("set-rotation") hint=some_s("How providers are ordered for each request.")>
@@ -1127,8 +1161,42 @@ pub fn SettingsPage() -> impl IntoView {
                                             <option value="error">"Error"</option>
                                         </select>
                                     </FormField>
-                                    <button type="button" class="btn btn-secondary" on:click=move |_| test_alert()>"Send test alert"</button>
+                                    <button type="button" class="btn btn-secondary" disabled=move || testing_alert.get()
+                                        aria-busy=move || if testing_alert.get() { Some("true") } else { None }
+                                        on:click=move |_| test_alert()>
+                                        {move || if testing_alert.get() { view! { <Icon name="LoaderCircle" class="spin h-3.5 w-3.5"/> }.into_any() } else { ().into_any() }}
+                                        "Send test alert"
+                                    </button>
                                 </div>
+                                <div class="grid gap-3.5 sm:grid-cols-2">
+                                    <div class="flex items-start gap-2">
+                                        <div class="flex-1">
+                                            <Switch checked=Signal::derive(move || is_true(draft.get().and_then(|d| d.get("alert_event_quota").cloned()).as_deref()))
+                                                on_change=Callback::new(move |next: bool| patch("alert_event_quota", if next { "true".into() } else { "false".into() }))
+                                                label="Alert on quota exhausted" description=Some("Notify when a gateway key uses up its daily or monthly quota.")/>
+                                        </div>
+                                        <ResetFieldButton label="Alert on quota exhausted" disabled=Signal::derive(move || draft_value(draft, "alert_event_quota").get() == d_alert_quota)
+                                            on_reset=Callback::new(move |_| patch("alert_event_quota", default_of("alert_event_quota")))/>
+                                    </div>
+                                    <div class="flex items-start gap-2">
+                                        <div class="flex-1">
+                                            <Switch checked=Signal::derive(move || is_true(draft.get().and_then(|d| d.get("alert_event_rate_limit").cloned()).as_deref()))
+                                                on_change=Callback::new(move |next: bool| patch("alert_event_rate_limit", if next { "true".into() } else { "false".into() }))
+                                                label="Alert on rate limits" description=Some("Notify when a key or provider hits its rate limit.")/>
+                                        </div>
+                                        <ResetFieldButton label="Alert on rate limits" disabled=Signal::derive(move || draft_value(draft, "alert_event_rate_limit").get() == d_alert_rate)
+                                            on_reset=Callback::new(move |_| patch("alert_event_rate_limit", default_of("alert_event_rate_limit")))/>
+                                    </div>
+                                </div>
+                                <FormField label="Error-rate alert threshold" html_for=Some("set-alert-error-rate") error=err_error_rate
+                                    hint=some_s(field_hint("alert_error_rate_threshold_percent"))
+                                    action=children_opt(move || { let d = d_error_rate.clone(); let d2 = d.clone(); view! {
+                                        <ResetFieldButton label="Error-rate alert threshold" disabled=Signal::derive(move || draft_value(draft, "alert_error_rate_threshold_percent").get() == d2)
+                                            on_reset=Callback::new(move |_| patch("alert_error_rate_threshold_percent", d.clone()))/>
+                                    } })>
+                                    <SettingsInput id="set-alert-error-rate" value=draft_value(draft, "alert_error_rate_threshold_percent") numeric=true error=err_error_rate has_hint=true
+                                        on_input=Callback::new(move |value: String| patch("alert_error_rate_threshold_percent", value))/>
+                                </FormField>
                             </div>
                         }.into_any()
                     }}
@@ -1199,6 +1267,90 @@ pub fn SettingsPage() -> impl IntoView {
                     }}
                 </SectionCard>
 
+                <SectionCard title="Response cache" description=some_s("Opt-in exact-match cache for repeated non-streaming requests") icon=Some("Database")>
+                    {move || {
+                        if !draft_ready.get() { return view! { <SkeletonTable rows=3 cols=2/> }.into_any(); }
+                        let err_ttl = field_error_signal(field_errors, "response_cache_ttl_ms");
+                        let err_entries = field_error_signal(field_errors, "response_cache_max_entries");
+                        let d_ttl = default_of("response_cache_ttl_ms");
+                        let d_entries = default_of("response_cache_max_entries");
+                        let d_enabled = default_of("response_cache_enabled");
+                        view! {
+                            <div class="space-y-4">
+                                <div class="flex items-start gap-2">
+                                    <div class="flex-1">
+                                        <Switch checked=Signal::derive(move || is_true(draft.get().and_then(|d| d.get("response_cache_enabled").cloned()).as_deref()))
+                                            on_change=Callback::new(move |next: bool| patch("response_cache_enabled", if next { "true".into() } else { "false".into() }))
+                                            label="Enable response cache" description=Some("Cache identical non-streaming responses until their TTL expires.")/>
+                                    </div>
+                                    <ResetFieldButton label="Enable response cache" disabled=Signal::derive(move || draft_value(draft, "response_cache_enabled").get() == d_enabled)
+                                        on_reset=Callback::new(move |_| patch("response_cache_enabled", default_of("response_cache_enabled")))/>
+                                </div>
+                                <div class="grid gap-3.5 sm:grid-cols-2">
+                                    <FormField label="Cache TTL" html_for=Some("set-cache-ttl") error=err_ttl hint=some_s(field_hint("response_cache_ttl_ms"))
+                                        action=children_opt(move || { let d = d_ttl.clone(); let d2 = d.clone(); view! {
+                                            <ResetFieldButton label="Cache TTL" disabled=Signal::derive(move || draft_value(draft, "response_cache_ttl_ms").get() == d2)
+                                                on_reset=Callback::new(move |_| patch("response_cache_ttl_ms", d.clone()))/>
+                                        } })>
+                                        <SettingsInput id="set-cache-ttl" value=draft_value(draft, "response_cache_ttl_ms") numeric=true error=err_ttl has_hint=true
+                                            on_input=Callback::new(move |value: String| patch("response_cache_ttl_ms", value))/>
+                                    </FormField>
+                                    <FormField label="Max cached responses" html_for=Some("set-cache-max") error=err_entries hint=some_s(field_hint("response_cache_max_entries"))
+                                        action=children_opt(move || { let d = d_entries.clone(); let d2 = d.clone(); view! {
+                                            <ResetFieldButton label="Max cached responses" disabled=Signal::derive(move || draft_value(draft, "response_cache_max_entries").get() == d2)
+                                                on_reset=Callback::new(move |_| patch("response_cache_max_entries", d.clone()))/>
+                                        } })>
+                                        <SettingsInput id="set-cache-max" value=draft_value(draft, "response_cache_max_entries") numeric=true error=err_entries has_hint=true
+                                            on_input=Callback::new(move |value: String| patch("response_cache_max_entries", value))/>
+                                    </FormField>
+                                </div>
+                            </div>
+                        }.into_any()
+                    }}
+                </SectionCard>
+
+                <SectionCard title="Automatic backups" description=some_s("Scheduled verified SQLite backups in the data directory") icon=Some("HardDriveDownload")>
+                    {move || {
+                        if !draft_ready.get() { return view! { <SkeletonTable rows=3 cols=2/> }.into_any(); }
+                        let err_interval = field_error_signal(field_errors, "backup_interval_ms");
+                        let err_keep = field_error_signal(field_errors, "backup_keep");
+                        let d_interval = default_of("backup_interval_ms");
+                        let d_keep = default_of("backup_keep");
+                        let d_enabled = default_of("auto_backup_enabled");
+                        view! {
+                            <div class="space-y-4">
+                                <div class="flex items-start gap-2">
+                                    <div class="flex-1">
+                                        <Switch checked=Signal::derive(move || is_true(draft.get().and_then(|d| d.get("auto_backup_enabled").cloned()).as_deref()))
+                                            on_change=Callback::new(move |next: bool| patch("auto_backup_enabled", if next { "true".into() } else { "false".into() }))
+                                            label="Enable automatic backups" description=Some("Run a verified online SQLite backup on the scheduler interval.")/>
+                                    </div>
+                                    <ResetFieldButton label="Enable automatic backups" disabled=Signal::derive(move || draft_value(draft, "auto_backup_enabled").get() == d_enabled)
+                                        on_reset=Callback::new(move |_| patch("auto_backup_enabled", default_of("auto_backup_enabled")))/>
+                                </div>
+                                <div class="grid gap-3.5 sm:grid-cols-2">
+                                    <FormField label="Backup interval" html_for=Some("set-backup-interval") error=err_interval hint=some_s(field_hint("backup_interval_ms"))
+                                        action=children_opt(move || { let d = d_interval.clone(); let d2 = d.clone(); view! {
+                                            <ResetFieldButton label="Backup interval" disabled=Signal::derive(move || draft_value(draft, "backup_interval_ms").get() == d2)
+                                                on_reset=Callback::new(move |_| patch("backup_interval_ms", d.clone()))/>
+                                        } })>
+                                        <SettingsInput id="set-backup-interval" value=draft_value(draft, "backup_interval_ms") numeric=true error=err_interval has_hint=true
+                                            on_input=Callback::new(move |value: String| patch("backup_interval_ms", value))/>
+                                    </FormField>
+                                    <FormField label="Backups to keep" html_for=Some("set-backup-keep") error=err_keep hint=some_s(field_hint("backup_keep"))
+                                        action=children_opt(move || { let d = d_keep.clone(); let d2 = d.clone(); view! {
+                                            <ResetFieldButton label="Backups to keep" disabled=Signal::derive(move || draft_value(draft, "backup_keep").get() == d2)
+                                                on_reset=Callback::new(move |_| patch("backup_keep", d.clone()))/>
+                                        } })>
+                                        <SettingsInput id="set-backup-keep" value=draft_value(draft, "backup_keep") numeric=true error=err_keep has_hint=true
+                                            on_input=Callback::new(move |value: String| patch("backup_keep", value))/>
+                                    </FormField>
+                                </div>
+                            </div>
+                        }.into_any()
+                    }}
+                </SectionCard>
+
                 <SectionCard title="Security" description=some_s("Dashboard password and signing secret") icon=Some("KeyRound")>
                     <div class="space-y-4">
                         <div class="flex items-center justify-between gap-2">
@@ -1234,7 +1386,7 @@ pub fn SettingsPage() -> impl IntoView {
                         <div class="hair-t pt-4">
                             <p class="text-[12.5px] font-medium t-fg">"Rotate signing secret"</p>
                             <p class="hint mt-1">"Signs dashboard session cookies. Gateway API keys are hashed independently and keep working. Rotating signs every dashboard session out."</p>
-                            <button type="button" class="btn btn-danger mt-2.5" on:click=move |_| confirm_rotate.set(true)>
+                            <button type="button" class="btn btn-danger mt-2.5" disabled=move || rotating.get() on:click=move |_| confirm_rotate.set(true)>
                                 <Icon name="TriangleAlert" class="h-3.5 w-3.5"/>"Rotate secret"
                             </button>
                         </div>
@@ -1384,6 +1536,8 @@ pub fn SettingsPage() -> impl IntoView {
                                     <InfoRow label="Next sync in">{match scheduler.next_sync_in_ms { Some(ms) => format_duration(Some(ms)), None => "—".into() }}</InfoRow>
                                     <InfoRow label="Last recovery"><RelativeTime ts=scheduler.last_recovery_at fallback="never" interval_ms=60_000/></InfoRow>
                                     {scheduler.last_sync_error.clone().map(|error| view! { <InfoRow label="Last sync error"><span style="color: var(--err)">{error}</span></InfoRow> })}
+                                    <InfoRow label="Last backup"><RelativeTime ts=scheduler.last_backup_at fallback="never" interval_ms=60_000/></InfoRow>
+                                    {scheduler.last_backup_error.clone().map(|error| view! { <InfoRow label="Last backup error"><span style="color: var(--err)">{error}</span></InfoRow> })}
                                     <InfoRow label="Log rows"><span class="num">{format_number(Some(storage.log_rows.unwrap_or(0.0)))}</span></InfoRow>
                                     <InfoRow label="Attempt rows"><span class="num">{format_number(Some(storage.attempt_rows.unwrap_or(0.0)))}</span></InfoRow>
                                     <InfoRow label="Sessions"><span class="num">{format_number(Some(storage.session_rows.unwrap_or(0.0)))}</span></InfoRow>
@@ -1655,7 +1809,8 @@ pub fn SettingsPage() -> impl IntoView {
                 description=Some(s("Shown once. Store it in your deployment environment as ROUTER_SECRET."))
                 size="md" busy=Some(Signal::from(true))
                 footer=children_opt(move || view! {
-                    <button type="button" class="btn btn-primary" on:click=move |_| acknowledge_secret()>"I stored it"</button>
+                    <button type="button" class="btn btn-primary" disabled=move || !(secret_copy_ok.get() || secret_manual_confirm.get())
+                        on:click=move |_| acknowledge_secret()>"I stored it"</button>
                 })>
                 <div class="space-y-3">
                     <div class="flex items-start gap-2.5 rounded-xl border px-3.5 py-3" style="border-color: var(--err-border); background: var(--err-bg)">
@@ -1663,7 +1818,13 @@ pub fn SettingsPage() -> impl IntoView {
                         <p class="text-[12.5px] t-muted">"Sessions signed with the previous secret are invalid. Persist this value to "<code class="mono">"ROUTER_SECRET"</code>" or restarting the router may invalidate sessions again."</p>
                     </div>
                     <div class="code-block">{move || new_secret.get().unwrap_or_default()}</div>
-                    {move || new_secret.get().map(|secret| view! { <CopyButton value=secret label="Copy secret" size="md"/> })}
+                    {move || new_secret.get().map(|secret| view! { <CopyButton value=secret label="Copy secret" size="md"
+                        on_result=Callback::new(move |ok: bool| secret_copy_ok.set(ok))/> })}
+                    <label class="flex items-start gap-2 text-[12.5px] t-muted">
+                        <input type="checkbox" class="mt-0.5" prop:checked=move || secret_manual_confirm.get()
+                            on:change=move |ev| secret_manual_confirm.set(event_target_checked(&ev))/>
+                        <span>"I stored the secret somewhere else without copying it here."</span>
+                    </label>
                     {move || secret_info.get().map(|(sessions_revoked, notes)| {
                         let text = if let Some(count) = sessions_revoked.as_f64() {
                             format!("{} session(s) signed out.", format_number(Some(count)))
