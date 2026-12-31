@@ -16,7 +16,7 @@ use okr_core::crypto::is_valid_scrypt_hash;
 use okr_core::settings::known_setting_keys;
 use okr_core::types::*;
 use okr_db::SnapshotData;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -61,8 +61,8 @@ fn scrypt_key(password: &str, salt: &[u8]) -> AdminResult<Vec<u8>> {
 pub fn encrypt_snapshot_json(snapshot: &Value, password: &str) -> AdminResult<Value> {
     let mut salt = [0u8; 16];
     let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut salt);
-    rand::thread_rng().fill_bytes(&mut iv);
+    rand::rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut iv);
     let key = scrypt_key(password, &salt)?;
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|_| HttpError::new(500, "internal_error", "Internal server error"))?;

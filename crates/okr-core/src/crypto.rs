@@ -1,7 +1,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
+use rand::Rng;
 use scrypt::{scrypt, Params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -108,7 +108,7 @@ pub fn uuid() -> String {
 
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     hex::encode(buf)
 }
 
@@ -131,7 +131,7 @@ pub fn hash_api_key(key: &str) -> String {
 
 pub fn hash_password(password: &str) -> String {
     let mut salt = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut salt);
     let params = Params::new(14, SCRYPT_R, SCRYPT_P, KEY_LEN).expect("valid scrypt params");
     let mut derived = [0u8; KEY_LEN];
     scrypt(password.as_bytes(), &salt, &params, &mut derived).expect("scrypt derivation");
