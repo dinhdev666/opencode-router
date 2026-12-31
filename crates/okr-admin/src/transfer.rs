@@ -40,7 +40,7 @@ const BACKUP_AAD: &[u8] = b"opencode-router.settings.encrypted:1";
 /* ---------------------------------------------------------------- encryption */
 
 fn scrypt_key(password: &str, salt: &[u8]) -> AdminResult<Vec<u8>> {
-    let params = scrypt::Params::new(14, BACKUP_R, BACKUP_P, 32).map_err(|_| {
+    let params = scrypt::Params::new(14, BACKUP_R, BACKUP_P).map_err(|_| {
         HttpError::new(
             400,
             "invalid_request",

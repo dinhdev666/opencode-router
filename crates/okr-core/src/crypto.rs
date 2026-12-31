@@ -132,7 +132,7 @@ pub fn hash_api_key(key: &str) -> String {
 pub fn hash_password(password: &str) -> String {
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
-    let params = Params::new(14, SCRYPT_R, SCRYPT_P, KEY_LEN).expect("valid scrypt params");
+    let params = Params::new(14, SCRYPT_R, SCRYPT_P).expect("valid scrypt params");
     let mut derived = [0u8; KEY_LEN];
     scrypt(password.as_bytes(), &salt, &params, &mut derived).expect("scrypt derivation");
     let parts = [
@@ -151,7 +151,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
         return false;
     };
     let log_n = decoded.n.trailing_zeros() as u8;
-    let Ok(params) = Params::new(log_n, decoded.r, decoded.p, decoded.key.len()) else {
+    let Ok(params) = Params::new(log_n, decoded.r, decoded.p) else {
         return false;
     };
     let mut derived = vec![0u8; decoded.key.len()];
