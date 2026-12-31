@@ -291,8 +291,9 @@ jobs:
     needs: [version, verify]
     runs-on: ubuntu-latest
     # The arm64 leg is emulated through QEMU (a full Rust + Trunk dashboard build under
-    # emulation), so this job is far slower than the amd64-only CI `Docker image` job.
-    timeout-minutes: 60
+    # emulation), so this job is far slower than the amd64-only CI `Docker image` job and
+    # needs generous headroom for a cold multi-arch build.
+    timeout-minutes: 120
     steps:
       - name: Checkout
         # The build must come from the tagged commit. On a `workflow_dispatch` the default
