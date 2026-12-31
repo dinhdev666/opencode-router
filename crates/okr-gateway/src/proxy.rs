@@ -1735,8 +1735,8 @@ fn record_surface_failure(
 }
 
 fn rand_unit() -> f64 {
-    use rand::Rng;
-    rand::thread_rng().gen_range(0.0..1.0)
+    use rand::RngExt;
+    rand::rng().random_range(0.0..1.0)
 }
 
 /// Per-attempt abort handle bridged from the request-wide client-cancel handle, so an
