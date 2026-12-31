@@ -70,7 +70,7 @@ pub fn encrypt_snapshot_json(snapshot: &Value, password: &str) -> AdminResult<Va
         .map_err(|_| HttpError::new(500, "internal_error", "Internal server error"))?;
     let mut encrypted = cipher
         .encrypt(
-            Nonce::from_slice(&iv),
+            &Nonce::from(iv),
             Payload {
                 msg: &plaintext,
                 aad: BACKUP_AAD,
@@ -163,7 +163,7 @@ pub fn decrypt_snapshot_envelope(envelope: &Value, password: &str) -> AdminResul
     combined.extend_from_slice(&tag);
     let plaintext = cipher
         .decrypt(
-            Nonce::from_slice(&iv),
+            &Nonce::try_from(iv.as_slice()).map_err(|_| decrypt_error())?,
             Payload {
                 msg: &combined,
                 aad: BACKUP_AAD,
